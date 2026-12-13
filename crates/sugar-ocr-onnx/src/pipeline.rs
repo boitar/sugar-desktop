@@ -1,7 +1,8 @@
-use image::{
-    RgbImage,
-    imageops::{FilterType, crop_imm, resize},
-};
+pub(crate) mod ratio;
+mod resample;
+
+use image::RgbImage;
+use resample::Filter;
 use sugar_vision::{Crop, OcrLine, OcrResult, OcrSite};
 
 pub(crate) const MIN_CONFIDENCE: f32 = 0.85;
@@ -12,10 +13,14 @@ const MAX_DETECTOR_SIDE: u32 = 960;
 const MAX_LINE_SIDE: u32 = 2048;
 const MAX_BOXES: usize = 64;
 
-pub(crate) fn site_image(site: OcrSite, crop: Crop<'_>) -> RgbImage {
-    let mut image = RgbImage::from_fn(crop.width() as u32, crop.height() as u32, |x, y| {
+fn crop_image(crop: Crop<'_>) -> RgbImage {
+    RgbImage::from_fn(crop.width() as u32, crop.height() as u32, |x, y| {
         image::Rgb(crop.rgb(x as i32, y as i32))
-    });
+    })
+}
+
+pub(crate) fn site_image(site: OcrSite, crop: Crop<'_>) -> RgbImage {
+    let mut image = crop_image(crop);
     if matches!(site, OcrSite::GearMarkEffect | OcrSite::GearMarkEffectRaw) {
         // The rune is beside the first line. Wrapped letters can start underneath it.
         for x in 0..22.min(image.width()) {
@@ -40,7 +45,13 @@ pub(crate) fn site_image(site: OcrSite, crop: Crop<'_>) -> RgbImage {
         OcrSite::MemoryRefreshCount | OcrSite::ShopCredits => (280, 160),
         _ => (image.width() * 2, image.height() * 2),
     };
-    resize(&image, width, height, FilterType::CatmullRom)
+    resample::rgb(
+        &image,
+        TextBox::full(&image),
+        width,
+        height,
+        Filter::CatmullRom,
+    )
 }
 
 pub(crate) struct ImageTensor {
@@ -60,11 +71,13 @@ impl ImageTensor {
     fn fill(&mut self, image: &RgbImage, mean: [f32; 3], std: [f32; 3]) {
         let [_, _, height, width] = self.shape;
         let area = width * height;
-        for (x, y, pixel) in image.enumerate_pixels() {
-            let i = y as usize * width + x as usize;
-            for (channel, &intensity) in pixel.0.iter().rev().enumerate() {
-                self.data[channel * area + i] =
-                    (f32::from(intensity) / 255.0 - mean[channel]) / std[channel];
+        // Write one contiguous BGR plane at a time. Padded columns stay zero.
+        for (channel, plane) in self.data.chunks_exact_mut(area).enumerate() {
+            for (dst, src) in plane.chunks_exact_mut(width).zip(image.rows()) {
+                for (value, pixel) in dst.iter_mut().zip(src) {
+                    *value =
+                        (f32::from(pixel.0[2 - channel]) / 255.0 - mean[channel]) / std[channel];
+                }
             }
         }
     }
@@ -80,7 +93,7 @@ pub(crate) fn detector_tensor(
     let aligned = |n| ((f64::from(n) * scale / 32.0).round() as u32).max(1) * 32;
     let width = fixed_width.unwrap_or_else(|| aligned(image.width()));
     let height = fixed_height.unwrap_or_else(|| aligned(image.height()));
-    let fitted = resize(image, width, height, FilterType::Triangle);
+    let fitted = resample::rgb(image, TextBox::full(image), width, height, Filter::Triangle);
     let mut tensor = ImageTensor::empty(width, height);
     // Paddle's detector receives OpenCV channel order.
     tensor.fill(&fitted, [0.485, 0.456, 0.406], [0.229, 0.224, 0.225]);
@@ -96,6 +109,15 @@ pub(crate) struct TextBox {
 }
 
 impl TextBox {
+    pub(super) fn full(image: &RgbImage) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: image.width(),
+            bottom: image.height(),
+        }
+    }
+
     const fn width(self) -> u32 {
         self.right - self.left
     }
@@ -121,23 +143,16 @@ pub(crate) fn recognizer_tensor(
     fixed_width: Option<u32>,
     height: u32,
 ) -> ImageTensor {
-    let cropped = crop_imm(
-        image,
-        region.left,
-        region.top,
-        region.width(),
-        region.height(),
-    )
-    .to_image();
     let required_width = (u64::from(height) * u64::from(region.width()))
         .div_ceil(u64::from(region.height()))
         .clamp(1, u64::from(MAX_LINE_SIDE)) as u32;
     let width = fixed_width.unwrap_or_else(|| required_width.max(320));
-    let line = resize(
-        &cropped,
+    let line = resample::rgb(
+        image,
+        region,
         required_width.min(width),
         height,
-        FilterType::Triangle,
+        Filter::Triangle,
     );
     let mut tensor = ImageTensor::empty(width, height);
     tensor.fill(&line, [0.5; 3], [0.5; 3]);
@@ -235,6 +250,28 @@ pub(crate) fn detector_boxes(
     Some(boxes)
 }
 
+// For nonnegative probabilities, unsigned IEEE-754 bits have the same order.
+// A single reduction checks the range and finds the maximum. Keep the first tie.
+// Other inputs (including -0.0 and raw logits) need the full finite check.
+fn peak(row: &[f32]) -> Option<(usize, f32, bool)> {
+    let bits = row.iter().map(|x| x.to_bits()).max()?;
+    if bits <= 1.0_f32.to_bits() {
+        let score = f32::from_bits(bits);
+        return Some((row.iter().position(|&x| x == score)?, score, true));
+    }
+    let mut best = (0, f32::NEG_INFINITY, true);
+    for (index, &score) in row.iter().enumerate() {
+        if !score.is_finite() {
+            return None;
+        }
+        if score > best.1 {
+            (best.0, best.1) = (index, score);
+        }
+        best.2 &= (0.0..=1.0).contains(&score);
+    }
+    Some(best)
+}
+
 /// Greedy CTC decoding. Blank breaks a repeated run; consecutive duplicates do
 /// not contribute a second character or a second confidence observation.
 pub(crate) fn decode_ctc(shape: &[i64], data: &[f32], symbols: &[String]) -> Option<(String, f32)> {
@@ -254,43 +291,28 @@ pub(crate) fn decode_ctc(shape: &[i64], data: &[f32], symbols: &[String]) -> Opt
     let mut used = 0;
     let mut total = 0.0;
     for row in data.chunks_exact(classes) {
-        let mut best = (0, f32::NEG_INFINITY);
-        let mut sum = 0.0;
-        let mut probabilities = true;
-        for (index, &score) in row.iter().enumerate() {
-            if !score.is_finite() {
-                return None;
-            }
-            if score > best.1 {
-                best = (index, score);
-            }
-            probabilities &= (0.0..=1.0).contains(&score);
-            sum += score;
-        }
-        if best.0 != 0 && best.0 != previous {
-            let probability = if probabilities && (sum - 1.0).abs() < 0.005 {
-                best.1
+        let (index, score, in_range) = peak(row)?;
+        if index != 0 && index != previous {
+            let probability = if in_range && (row.iter().sum::<f32>() - 1.0).abs() < 0.005 {
+                score
             } else {
-                1.0 / row.iter().map(|&score| (score - best.1).exp()).sum::<f32>()
+                1.0 / row.iter().map(|&v| (v - score).exp()).sum::<f32>()
             };
             used += 1;
             total += probability;
-            text.push_str(&symbols[best.0]);
+            text.push_str(&symbols[index]);
         }
-        previous = best.0;
+        previous = index;
     }
     (used != 0).then(|| (text, total / used as f32))
 }
 
 pub(crate) fn site_result(site: OcrSite, lines: Vec<OcrLine>) -> Option<OcrResult> {
     match site {
-        OcrSite::MemoryRefreshCount | OcrSite::ShopCredits => {
+        OcrSite::MemoryRefreshCount => ratio::count(&lines).map(OcrResult::Number),
+        OcrSite::ShopCredits => {
             let text: String = lines.iter().map(|line| line.text.trim()).collect();
-            let number = match site {
-                OcrSite::MemoryRefreshCount => count_ratio(&text),
-                _ => credits(&text),
-            }?;
-            Some(OcrResult::Number(number))
+            Some(OcrResult::Number(credits(&text)?))
         }
         _ => Some(OcrResult::Text(lines)),
     }
@@ -298,21 +320,6 @@ pub(crate) fn site_result(site: OcrSite, lines: Vec<OcrLine>) -> Option<OcrResul
 
 fn ascii_digits(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
-}
-
-fn count_ratio(text: &str) -> Option<u32> {
-    let (remaining, maximum) = text.split_once('/')?;
-    let (remaining, maximum) = (remaining.trim_end(), maximum.trim_start());
-    if remaining.len() > 2
-        || maximum.len() > 2
-        || maximum.starts_with('0')
-        || !ascii_digits(remaining)
-        || !ascii_digits(maximum)
-    {
-        return None;
-    }
-    let (remaining, maximum) = (remaining.parse().ok()?, maximum.parse().ok()?);
-    (remaining <= maximum).then_some(remaining)
 }
 
 fn credits(text: &str) -> Option<u32> {
@@ -525,14 +532,46 @@ mod tests {
     }
 
     #[test]
+    fn ctc_reduction_preserves_ties_invalid_rows_and_threshold_edges() {
+        assert_eq!(peak(&[0.0, 0.5, 0.5]), Some((1, 0.5, true)));
+        assert_eq!(peak(&[-0.0, 0.0]), Some((0, -0.0, true)));
+        assert_eq!(peak(&[0.0, -1.0, 2.0]), Some((2, 2.0, false)));
+        for invalid in [f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(peak(&[1.0, 0.0, invalid]), None);
+        }
+        for classes in [6906, 18385] {
+            let mut symbols = vec![String::new(); classes];
+            symbols[classes - 1] = "尾".into();
+            let mut data = vec![0.0; classes * 3];
+            data[0] = 1.0;
+            for delta in [-1, 0, 1] {
+                let score = f32::from_bits(MIN_CONFIDENCE.to_bits().wrapping_add_signed(delta));
+                data[classes] = 1.0 - score;
+                data[classes * 2 - 1] = score;
+                data[classes * 3 - 1] = 1.0;
+                assert_eq!(
+                    decode_ctc(&[1, 3, classes as i64], &data, &symbols),
+                    Some(("尾".into(), score))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn numeric_sites_reject_malformed_or_ambiguous_values() {
+        let mut boxes = carried_lines(&[" 02 / ", " 9 "]);
+        boxes[1].rect = Some([4.0, 2.0, 6.0, 4.0]);
         assert_eq!(
-            site_result(
-                OcrSite::MemoryRefreshCount,
-                carried_lines(&[" 02 / ", " 9 "])
-            ),
+            site_result(OcrSite::MemoryRefreshCount, boxes.clone()),
             Some(OcrResult::Number(2))
         );
+        for invalid in [Some([4., 8., 6., 10.]), Some([0., 2., 1., 4.]), None] {
+            boxes[1].rect = invalid;
+            assert_eq!(
+                site_result(OcrSite::MemoryRefreshCount, boxes.clone()),
+                None
+            );
+        }
         assert_eq!(
             site_result(OcrSite::MemoryRefreshCount, carried_lines(&["0 / 8"])),
             Some(OcrResult::Number(0))
@@ -546,7 +585,18 @@ mod tests {
         for invalid in [
             "9 / 8", "1/0", "1/001", "1/03", "1/100", "１/２", "1/2/3", "PT 1/2", "1 2/3",
         ] {
-            assert_eq!(count_ratio(invalid), None, "{invalid}");
+            assert_eq!(
+                ratio::parse(invalid, ratio::COUNT_DIGITS),
+                None,
+                "{invalid}"
+            );
+        }
+        for mixed in [&["1", "2/30"][..], &["1/2", "3"], &["1/2", "/3"]] {
+            assert_eq!(
+                site_result(OcrSite::MemoryRefreshCount, carried_lines(mixed)),
+                None,
+                "unrelated number boxes must not form a ratio: {mixed:?}"
+            );
         }
         assert_eq!(
             site_result(OcrSite::ShopCredits, carried_lines(&[" 1, ", " 234 "])),

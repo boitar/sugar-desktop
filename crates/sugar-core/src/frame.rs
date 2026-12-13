@@ -28,7 +28,7 @@ pages! {
     MaskEngraving=58, DesireReward=59, MemoryOffer=60, PromiseOffer=61, Workshop=62,
     MemoryReplacement=63, MemoryUpgrade=64, Clinic=65, CodexEntry=66, CodexSynthesis=67,
     CodexChoice=68, CodexReward=69, GearEngraving=70, CardDetail=71, BossChoice=72,
-    TunnelMap=73, ExpandedMap=74,
+    TunnelMap=73, ExpandedMap=74, Sortie=75,
 }
 
 pub const fn is_interrupt_page(page: PageId) -> bool {
@@ -117,6 +117,15 @@ pub struct FrameSnapshot {
 }
 
 impl FrameSnapshot {
+    pub(crate) fn is_confirmation_dialog(self) -> bool {
+        !self.flags.network_retry
+            && match self.page {
+                PageId::Confirmation => true,
+                PageId::NetworkDialog => matches!(self.subtype, None | Some(0..=2)),
+                _ => false,
+            }
+    }
+
     pub const fn known(sequence: u64, page: PageId) -> Self {
         Self {
             sequence,
@@ -181,13 +190,72 @@ impl FrameSnapshot {
     }
 
     pub(crate) fn indicates_run(self) -> bool {
-        let id = self.page.raw();
-        id == 4
-            || id == 8
-            || id == 9
-            || id == 69
-            || (17..=43).contains(&id)
-            || (56..=65).contains(&id)
+        use PageId::*;
+        matches!(
+            self.page,
+            Story
+                | Route
+                | Escape
+                | Battle
+                | Event
+                | Safety
+                | Shop
+                | Settlement
+                | CheckpointNotice
+                | OpeningDestiny
+                | CharacterFlash
+                | CharacterCopy
+                | CardOffer
+                | TrainingCard
+                | CardRecipient
+                | FlashList
+                | Conversion
+                | Removal
+                | CopyList
+                | EquipmentOffer
+                | EquipmentRecipient
+                | FlashEffect
+                | FlashEffectNext
+                | Dice
+                | Waypoint44
+                | Waypoint45
+                | Waypoint46
+                | Waypoint47
+                | Waypoint48
+                | Waypoint49
+                | Waypoint50
+                | ClinicReport
+                | TabooOffer
+                | MaskOffer
+                | MaskEngraving
+                | DesireReward
+                | MemoryOffer
+                | PromiseOffer
+                | Workshop
+                | MemoryReplacement
+                | MemoryUpgrade
+                | Clinic
+                | GearEngraving
+                | BossChoice
+                | TunnelMap
+                | ExpandedMap
+        )
+    }
+
+    pub(crate) fn ends_run(self) -> bool {
+        use PageId::*;
+        matches!(
+            self.page,
+            Home | HomeAlternate
+                | EntryBranch
+                | OldEntry
+                | OldEntryAlternate
+                | Login
+                | SeasonActivity
+                | CodexEntry
+                | CodexSynthesis
+                | CodexChoice
+        ) || crate::rules_common::escape_destination(self.page)
     }
 }
 
@@ -200,6 +268,10 @@ pub(crate) struct FrameKey {
 }
 
 impl FrameKey {
+    pub fn story_arrow(self) -> bool {
+        self.page == PageId::Story && self.subtype.unwrap_or_default() == 0 && self.board.is_some()
+    }
+
     pub fn same_screen(self, other: Self) -> bool {
         (self.page, self.subtype, self.rotation) == (other.page, other.subtype, other.rotation)
     }

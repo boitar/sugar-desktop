@@ -152,6 +152,8 @@ pub struct NeutralCardGoal {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct RunSettings {
     pub route_priority: Vec<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_weights: Option<[u8; 8]>,
     pub opening_event: OpeningEvent,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub neutral_card_goals: Vec<NeutralCardGoal>,
@@ -171,6 +173,8 @@ pub struct RunSettings {
     pub action_evidence: bool,
     pub skip_removal_when_no_preset: bool,
     pub octopus_retry: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub octopus_pause_on_target: bool,
     pub octopus_missing_first_floor: bool,
     pub octopus_exit_mode: OctopusExit,
     pub collection_mode: bool,
@@ -196,6 +200,7 @@ impl Default for RunSettings {
     fn default() -> Self {
         Self {
             route_priority: Vec::new(),
+            route_weights: None,
             opening_event: OpeningEvent::Auto,
             neutral_card_goals: Vec::new(),
             destiny_priority: Vec::new(),
@@ -214,6 +219,7 @@ impl Default for RunSettings {
             action_evidence: false,
             skip_removal_when_no_preset: false,
             octopus_retry: false,
+            octopus_pause_on_target: false,
             octopus_missing_first_floor: false,
             octopus_exit_mode: OctopusExit::ByChapter,
             collection_mode: false,
@@ -263,6 +269,7 @@ impl RunSettings {
         let mut options: Self = serde_json::from_value(Value::Object(raw))
             .map_err(|_| SettingsError::Invalid("runOptions"))?;
         check_order(&options.route_priority)?;
+        check_weights(options.route_weights.iter())?;
         let neutral_names: Vec<_> = options
             .neutral_card_goals
             .iter()
@@ -333,11 +340,20 @@ pub(super) fn check_order(values: &[u8]) -> Result<()> {
     }
 }
 
+fn check_weights<'a>(values: impl Iterator<Item = &'a [u8; 8]>) -> Result<()> {
+    if values.flatten().any(|&weight| weight > 100) {
+        return Err(SettingsError::Invalid("route weights"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct S3Policy {
     pub route_style: StageStyle,
     pub stage_routes: BTreeMap<S3Stage, Vec<u8>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub stage_weights: BTreeMap<S3Stage, [u8; 8]>,
     pub reward_priority: RewardOrder,
     pub floor1_minimum: i8,
     pub waypoint2_minimum: i8,
@@ -353,6 +369,7 @@ impl Default for S3Policy {
         Self {
             route_style: StageStyle::Fixed,
             stage_routes: BTreeMap::new(),
+            stage_weights: BTreeMap::new(),
             reward_priority: RewardOrder::Order,
             floor1_minimum: 0,
             waypoint2_minimum: 0,
@@ -461,6 +478,7 @@ const S3_KEYS: &[&str] = &[
     "markStrict",
     "routeStyle",
     "stageRoutes",
+    "stageWeights",
     "rewardPriority",
     "floor1Minimum",
     "waypoint2Minimum",
@@ -556,6 +574,7 @@ impl S3Settings {
         for order in output.policy.stage_routes.values() {
             check_order(order)?;
         }
+        check_weights(output.policy.stage_weights.values())?;
         Ok(output)
     }
 }
@@ -588,6 +607,8 @@ pub struct SeasonSettings {
     #[serde(default)]
     pub engraving_events_first: bool,
     pub route_priority: BTreeMap<u8, Vec<u8>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub route_weights: BTreeMap<u8, [u8; 8]>,
     pub s3: S3Settings,
     #[serde(default)]
     pub desire_types: Vec<DesireType>,
@@ -605,6 +626,8 @@ pub struct SeasonSettings {
     pub s1_taboo: Option<TabooTarget>,
     #[serde(default)]
     pub s5_boss: SavedBoss,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub s5_pause_qualified_final_shop: bool,
 }
 
 const S3_INDICES: &[u8] = &[0, 1, 2, 3, 4, 5, 15, 16];
@@ -614,6 +637,9 @@ fn yes() -> bool {
 }
 fn is_yes(value: &bool) -> bool {
     *value
+}
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SeasonSettings {
@@ -681,6 +707,14 @@ impl SeasonSettings {
             check_order(order)?;
         }
         if out
+            .route_weights
+            .keys()
+            .any(|season| !(1..=5).contains(season))
+        {
+            return Err(SettingsError::Invalid("season route weights"));
+        }
+        check_weights(out.route_weights.values())?;
+        if out
             .codex_season
             .is_some_and(|value| !(3..=5).contains(&value))
         {
@@ -702,10 +736,18 @@ impl SeasonSettings {
             return Err(SettingsError::Invalid("S4 desires"));
         }
         out.desire_cards.truncate(1);
-        if let Some(kind) = out.desire_cards.first().and_then(|name| desire_type(name))
+        // Named targets derive their type at compile time. An empty filter must
+        // stay empty across autosave and DS1, even while a card is selected.
+        if !out.desire_types.is_empty()
+            && let Some(kind) = out.desire_cards.first().and_then(|name| desire_type(name))
             && !out.desire_types.contains(&kind)
         {
             out.desire_types.push(kind);
+        }
+        if out.desire_inheritance.len() == 1
+            && let Some(base) = out.desire_cards.first().and_then(|name| desire_type(name))
+        {
+            out.desire_inheritance.push(base);
         }
         if !out.desire_inheritance.is_empty()
             && (out.desire_cards.len() != 1 || out.desire_inheritance.len() != 2)
@@ -728,7 +770,7 @@ impl SeasonSettings {
     }
 }
 
-pub(super) fn desire_type(name: &str) -> Option<DesireType> {
+pub(crate) fn desire_type(name: &str) -> Option<DesireType> {
     Some(match name {
         "感官过载" | "收集标本" | "求知若渴" | "战后分析" | "禁忌假说" => {
             DesireType::Explore

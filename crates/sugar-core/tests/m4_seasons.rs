@@ -306,6 +306,309 @@ fn s3(trace: &mut Vec<String>) {
         );
     }
 }
+fn s3_frame(
+    state: &mut SeasonState,
+    goals: &GoalLedger,
+    page: PageId,
+    at: u64,
+    ev: &SeasonEvidence,
+) {
+    let cfg = SeasonConfig {
+        season: Season::S3,
+        farming: true,
+        ..Default::default()
+    };
+    let ctx = context(page, at, at);
+    state.observe(&ctx, &cfg, ev);
+    state.configure_route(
+        &ctx,
+        &cfg,
+        ev,
+        goals,
+        &mut RouteConfig::default(),
+        &mut RouteObservation::default(),
+    );
+}
+
+#[test]
+fn s3_pause_requires_verified_mandatory_goals() {
+    let (mut cfg, mut ev) = set();
+    cfg.season = Season::S3;
+    cfg.s3.pause_after_qualified = true;
+    ev.s3.progress_known = true;
+    let ctx = context(PageId::Route, 1, 0);
+    let mut state = SeasonState::default();
+    let mut goals = ledger(
+        vec![GoalTarget::collection(
+            GoalKind::Mask,
+            "面具",
+            vec!["面具".into()],
+            1,
+            true,
+        )],
+        true,
+    );
+    assert!(
+        goals
+            .receive(GoalReceipt {
+                id: "mask".into(),
+                confirmed: true,
+                actor: Some(GoalActor::Middle),
+                fact: GoalFact::Mask("面具".into())
+            })
+            .unwrap()
+    );
+    goals.set_mask_progress_unknown(true);
+    assert_eq!(goals.status(), sugar_core::GoalStatus::Unverified);
+    assert!(state.decide(&ctx, &cfg, &ev, &goals, None).is_none());
+    goals.set_mask_progress_unknown(false);
+    assert!(matches!(
+        state
+            .decide(&ctx, &cfg, &ev, &goals, None)
+            .as_ref()
+            .map(RewardPlan::decision),
+        Some(RuleDecision::Hold(sugar_core::PauseReason::ActionNeedsUser))
+    ));
+    assert!(state.decide(&ctx, &cfg, &ev, &goals, None).is_none());
+}
+
+fn s3_marks(count: usize) -> GoalTarget {
+    GoalTarget::strict_marks(
+        MarkKind::Equipment,
+        "刻印",
+        vec!["生成增伤".into(); count],
+        vec![],
+    )
+    .unwrap()
+}
+
+#[test]
+fn a02_waypoint_late_progress_does_not_spend_the_gate_or_double_count_a_reward() {
+    let cfg = SeasonConfig {
+        season: Season::S3,
+        farming: true,
+        ..Default::default()
+    };
+    for first in [0, 1, 3] {
+        for second in [0, 1, 3] {
+            for pass in [false, true] {
+                let mut state = SeasonState::default();
+                let mut goals = ledger(vec![s3_marks(2)], true);
+                for (visit, delay) in [(1, first), (2, second)] {
+                    let t = visit * 5000;
+                    let mut ev = SeasonEvidence::default();
+                    ev.s3.waypoint_started = Some(visit);
+                    ev.s3.waypoint_reward_verified = Some(true);
+                    for (ms, page) in [
+                        (0, PageId::EquipmentOffer),
+                        (100, PageId::Notice),
+                        (200, PageId::EquipmentOffer),
+                    ] {
+                        s3_frame(&mut state, &goals, page, t + ms, &ev);
+                    }
+                    ev.s3.waypoint_started = None;
+                    ev.s3.waypoint_reward_verified = None;
+                    for i in 0..delay {
+                        s3_frame(&mut state, &goals, PageId::Route, t + 300 + i * 400, &ev);
+                        assert!(!state.s3.abort_ready() && !state.s3.second_waypoint_cleared());
+                    }
+                    if visit == 2 && pass {
+                        goals
+                            .receive(GoalReceipt {
+                                id: "late".into(),
+                                confirmed: true,
+                                actor: Some(GoalActor::Middle),
+                                fact: GoalFact::Engraving {
+                                    slot: GearSlot::Armor,
+                                    name: "生成增伤".into(),
+                                    in_place: true,
+                                },
+                            })
+                            .unwrap();
+                    }
+                    ev.s3.progress_known = true;
+                    s3_frame(
+                        &mut state,
+                        &goals,
+                        PageId::Route,
+                        t + 300 + delay * 400,
+                        &ev,
+                    );
+                    assert_eq!(
+                        state.s3.abort_ready(),
+                        visit == 2 && !pass,
+                        "delays {first}/{second}, visit {visit}"
+                    );
+                    assert_eq!(state.s3.removal_allowed(&cfg, &goals), visit == 2 && pass);
+                }
+                let mut ev = SeasonEvidence::default();
+                ev.s3.progress_known = true;
+                s3_frame(&mut state, &goals, PageId::Shop, 13000, &ev);
+                s3_frame(&mut state, &goals, PageId::Safety, 14000, &ev);
+                assert_eq!(state.s3.meditation_allowed(&cfg, &goals), pass);
+            }
+        }
+    }
+}
+
+#[test]
+fn a02_delayed_waypoint_reward_respects_worn_octopus_exception() {
+    for echo in [PageId::Route, PageId::Safety] {
+        delayed_waypoint_with_octopus(echo);
+    }
+}
+
+fn delayed_waypoint_with_octopus(echo: PageId) {
+    use sugar_core::season_s3::S3ServiceTiming;
+    let (mut cfg, _) = set();
+    cfg.season = Season::S3;
+    cfg.s3.removal = S3ServiceTiming::AfterSecondWaypoint;
+    cfg.s3.meditation = S3ServiceTiming::AfterSecondWaypoint;
+    let mut goals = ledger(
+        vec![
+            s3_marks(3),
+            GoalTarget::collection(
+                GoalKind::Gear(GearSlot::Weapon),
+                "章鱼",
+                vec!["乱世之触".into()],
+                1,
+                true,
+            ),
+        ],
+        true,
+    );
+    let mut state = SeasonState::default();
+    let mut ev = SeasonEvidence::default();
+    ev.s3.progress_known = true;
+    for visit in [1, 2] {
+        ev.s3.waypoint_started = Some(visit);
+        ev.s3.waypoint_reward_verified = Some(visit == 1);
+        s3_frame(&mut state, &goals, PageId::Story, visit * 1000, &ev);
+        ev.s3.waypoint_started = None;
+        ev.s3.waypoint_reward_verified = None;
+        s3_frame(&mut state, &goals, echo, visit * 1000 + 200, &ev);
+    }
+    assert!(!state.s3.abort_ready());
+    assert!(!state.s3.removal_allowed(&cfg, &goals));
+    for (id, fact) in [
+        (
+            "gear",
+            GoalFact::WornEquipment {
+                slot: GearSlot::Weapon,
+                name: "乱世之触".into(),
+                quality: None,
+                unknown: false,
+            },
+        ),
+        (
+            "mark",
+            GoalFact::Engraving {
+                slot: GearSlot::Armor,
+                name: "生成增伤".into(),
+                in_place: true,
+            },
+        ),
+    ] {
+        goals
+            .receive(GoalReceipt {
+                id: id.into(),
+                confirmed: true,
+                actor: Some(GoalActor::Middle),
+                fact,
+            })
+            .unwrap();
+    }
+    // Once the gate flashed up the event no longer repeats its visit id.
+    s3_frame(&mut state, &goals, PageId::Notice, 2400, &ev);
+    s3_frame(&mut state, &goals, PageId::EquipmentOffer, 2500, &ev);
+    ev.s3.waypoint_started = Some(2);
+    ev.s3.waypoint_reward_verified = Some(false);
+    s3_frame(&mut state, &goals, echo, 2900, &ev);
+    assert!(
+        state.s3.second_waypoint_cleared() && !state.s3.abort_ready(),
+        "{echo:?}"
+    );
+    assert!(state.s3.removal_allowed(&cfg, &goals));
+    assert!(!state.s3.meditation_allowed(&cfg, &goals));
+    s3_frame(&mut state, &goals, PageId::Shop, 3100, &ev);
+    s3_frame(&mut state, &goals, PageId::Safety, 3300, &ev);
+    assert!(state.s3.meditation_allowed(&cfg, &goals));
+}
+
+#[test]
+fn a02_no_waypoint_credit_for_stale_visits_paid_equipment_or_late_frames() {
+    for echo in [PageId::Route, PageId::Safety] {
+        unowned_or_late_reward(echo);
+    }
+}
+
+fn unowned_or_late_reward(echo: PageId) {
+    let goals = ledger(vec![s3_marks(2)], true);
+    for (visit, at, subtype) in [(Some(1), 400, 0), (None, 400, 1), (None, 2300, 0)] {
+        let mut state = SeasonState::default();
+        let mut ev = SeasonEvidence::default();
+        ev.s3.progress_known = true;
+        for id in [1, 2] {
+            ev.s3.waypoint_started = Some(id);
+            ev.s3.waypoint_reward_verified = Some(false);
+            s3_frame(&mut state, &goals, PageId::Story, id * 100, &ev);
+        }
+        ev.s3.waypoint_started = None;
+        s3_frame(&mut state, &goals, echo, 300, &ev);
+        let mut ctx = context(PageId::EquipmentRecipient, at, at);
+        ctx.frame.subtype = Some(subtype);
+        ev.s3.waypoint_started = visit;
+        ev.s3.waypoint_reward_verified = visit.map(|_| true);
+        state.observe(
+            &ctx,
+            &SeasonConfig {
+                season: Season::S3,
+                farming: true,
+                ..Default::default()
+            },
+            &ev,
+        );
+        ev.s3.waypoint_started = None;
+        ev.s3.waypoint_reward_verified = None;
+        s3_frame(&mut state, &goals, echo, 2500, &ev);
+        assert!(!state.s3.abort_ready() && !state.s3.second_waypoint_cleared());
+    }
+}
+
+#[test]
+fn a02_end_shop_can_supply_the_missing_mark_and_does_not_rejudge_after_return() {
+    let mut goals = ledger(vec![s3_marks(2)], true);
+    let mut state = SeasonState::default();
+    let mut ev = SeasonEvidence::default();
+    ev.s3.floor1_end_shop = true;
+    ev.s3.legal_shop_target = true;
+    ev.s3.progress_known = true;
+    s3_frame(&mut state, &goals, PageId::Shop, 100, &ev);
+    assert!(!state.s3.abort_ready());
+    ev.s3.floor1_end_shop = false;
+    goals.set_progress_unknown(true);
+    s3_frame(&mut state, &goals, PageId::Safety, 300, &ev);
+    s3_frame(&mut state, &goals, PageId::Notice, 600, &ev);
+    goals
+        .receive(GoalReceipt {
+            id: "shop".into(),
+            confirmed: true,
+            actor: Some(GoalActor::Middle),
+            fact: GoalFact::Engraving {
+                slot: GearSlot::Armor,
+                name: "生成增伤".into(),
+                in_place: true,
+            },
+        })
+        .unwrap();
+    goals.set_progress_unknown(false);
+    s3_frame(&mut state, &goals, PageId::Safety, 900, &ev);
+    assert!(!state.s3.abort_ready());
+    let without_mark = ledger(vec![s3_marks(2)], true);
+    s3_frame(&mut state, &without_mark, PageId::Route, 1500, &ev);
+    assert!(!state.s3.abort_ready());
+}
+
 fn desire_card(kind: DesireKind) -> DesireCard {
     DesireCard {
         kind: Some(kind),
@@ -313,6 +616,11 @@ fn desire_card(kind: DesireKind) -> DesireCard {
         ..DesireCard::default()
     }
 }
+#[test]
+fn s4_type_preference_stops_at_level_three_without_creating_a_card_goal() {
+    s4(&mut Vec::new());
+}
+
 fn s4(trace: &mut Vec<String>) {
     use DesireKind::*;
     for (index, (kinds, offer)) in [
@@ -373,6 +681,8 @@ fn s4(trace: &mut Vec<String>) {
             state.decide(&ctx, &cfg, &ev, &goals, Some(TransactionId(1))),
         );
     }
+    assert!(state.s4.targets(&cfg.s4.target).is_empty());
+    assert!(goals.item(sugar_core::GoalKind::Desire).is_none());
     output(trace, "s4-goal", 0, state.s4.targets(&cfg.s4.target).len());
     let mut state = SeasonState::default();
     ev.s4.stage = Some(DesireStage::Manifest);
@@ -393,6 +703,110 @@ fn s4(trace: &mut Vec<String>) {
         );
     }
 }
+#[test]
+fn f01_only_the_entered_season_can_use_the_saved_boss_preference() {
+    use sugar_core::{
+        ActionTag, EngineConfig, EngineStep,
+        codex_entry::CodexDetails,
+        round::{Round, RoundConfig, RoundObservation},
+    };
+    let mut cfg = RoundConfig::default();
+    cfg.season.season = Season::S5;
+    cfg.season.event_season = Season::S5;
+    cfg.season.s5.boss = BossPreference::Named(BossId::Valteloti);
+    cfg.neutral_season = Some(5);
+    let goals = ledger(vec![], false);
+    let mut round = Round::new(EngineConfig::default(), cfg.clone(), goals.clone(), 0);
+    let mut view = RoundObservation::default();
+    view.season.s5.bosses = [Some(BossId::JudgmentSeraph), Some(BossId::Valteloti)];
+    view.season.s5.boss_selected = Some(0);
+    view.season.s5.boss_ready = Some(true);
+    for (index, element) in [Some(5), Some(0), Some(1), Some(3), Some(4), None]
+        .into_iter()
+        .enumerate()
+    {
+        let at = index as u64 * 2000;
+        round.restart_with_config(at, EngineConfig::default(), cfg.clone(), goals.clone());
+        round.config.entered_codex = Some(CodexDetails {
+            element,
+            ..Default::default()
+        });
+        let frame = |n| FrameSnapshot::known(at + n, PageId::BossChoice);
+        round.on_frame(at + 100, frame(1), &view);
+        let decision = round.on_frame(at + 450, frame(2), &view);
+        assert_eq!(
+            matches!(decision.engine, EngineStep::Act(ref intent) if intent.action == ActionTag::BossSelect),
+            element.unwrap_or(5) == 5,
+            "element={element:?} {:?}",
+            decision.engine
+        );
+    }
+}
+
+#[test]
+fn f01_s1_event_pack_survives_regular_maps_and_resets_between_runs() {
+    let (mut cfg, mut ev) = set();
+    cfg.s1.taboo_target = Some("card_ta_00007".into());
+    ev.s1.route_origin = Some((4, 1));
+    ev.s1.preview_control = Some(true);
+    let mut state = SeasonState::default();
+    let goals = ledger(Vec::new(), false);
+    for (n, season, event_season, expected) in [
+        (1, Season::Unspecified, Season::Unspecified, false),
+        (2, Season::Unspecified, Season::S1, true),
+        (3, Season::Unspecified, Season::S1, false),
+        (4, Season::Unspecified, Season::Unspecified, false),
+        (5, Season::Unspecified, Season::S1, true),
+        (6, Season::S1, Season::S1, true),
+    ] {
+        cfg.season = season;
+        cfg.event_season = event_season;
+        let ctx = context(PageId::Route, n, n * 1000);
+        state.observe(&ctx, &cfg, &ev);
+        let plan = state.decide(&ctx, &cfg, &ev, &goals, None);
+        assert_eq!(plan.is_some(), expected, "step {n}");
+    }
+}
+
+#[test]
+fn f01_desire_completion_is_local_to_one_run_but_visible_receipts_still_close() {
+    let (mut cfg, mut ev) = set();
+    cfg.season = Season::S4;
+    cfg.s4.target = DesireTarget::Named {
+        name: "战后分析".into(),
+        kind: DesireKind::Control,
+    };
+    let mut state = SeasonState::default();
+    let goals = ledger(Vec::new(), false);
+    ev.s4.receipt = Some(DesireCard {
+        name: Some("战后分析".into()),
+        level: Some(3),
+        ..desire_card(DesireKind::Control)
+    });
+    ev.s4.stage = Some(DesireStage::Receipt);
+    ev.s4.close_ready = true;
+    state.observe(&context(PageId::Route, 1, 0), &cfg, &ev);
+    state.accept_paid_desire(&ev.s4, &cfg);
+    assert!(state.desire_shop_target(&cfg).is_none());
+    state.observe(&context(PageId::Formation, 2, 500), &cfg, &ev);
+    assert!(state.desire_shop_target(&cfg).is_some());
+    state.accept_paid_desire(&ev.s4, &cfg);
+    assert!(state.desire_shop_target(&cfg).is_none());
+
+    cfg.season = Season::Unspecified;
+    let ctx = context(PageId::DesireReward, 3, 1000);
+    state.observe(&ctx, &cfg, &ev);
+    assert!(state.desire_shop_target(&cfg).is_none());
+    let plan = state
+        .decide(&ctx, &cfg, &ev, &goals, Some(TransactionId(1)))
+        .unwrap();
+    assert!(matches!(plan.decision(), RuleDecision::Offer(spec)
+        if spec.tag() == sugar_core::ActionTag::DesireReceiptClose));
+    cfg.season = Season::S4;
+    state.observe(&context(PageId::Shop, 4, 1500), &cfg, &ev);
+    assert!(state.desire_shop_target(&cfg).is_some());
+}
+
 fn s5(trace: &mut Vec<String>) {
     let (mut cfg, mut ev) = set();
     cfg.season = Season::S5;
@@ -420,7 +834,9 @@ fn s5(trace: &mut Vec<String>) {
         if index >= 4 {
             assert!(
                 matches!(plan.as_ref().map(RewardPlan::decision), Some(RuleDecision::Offer(spec))
-                if spec.policy().effect == sugar_core::EffectKind::IdempotentNav)
+                if spec.tag() == sugar_core::ActionTag::BossSelect
+                    && spec.policy().effect == sugar_core::EffectKind::Stateful
+                    && spec.policy().retry == sugar_core::RetryPolicy::Limited(1))
             );
         }
         action(trace, "s5-boss", index, plan);
@@ -437,6 +853,280 @@ fn s5(trace: &mut Vec<String>) {
         "s5-boss-auto",
         0,
         state.decide(&ctx, &cfg, &ev, &goals, None),
+    );
+}
+
+type BossNames = [Option<BossId>; 2];
+type BossAction = (sugar_core::ActionTag, InputCommand);
+
+fn s5_boss_frames() -> impl FnMut(u64, BossNames, Option<usize>, bool) -> Option<BossAction> {
+    use sugar_core::{
+        DeliveryReport, EngineConfig, EngineEvent, EngineStep,
+        round::{Round, RoundConfig, RoundObservation},
+    };
+    let mut cfg = RoundConfig::default();
+    cfg.season.season = Season::S5;
+    cfg.season.s5.boss = BossPreference::Named(BossId::Valteloti);
+    let mut round = Round::new(EngineConfig::default(), cfg, ledger(vec![], false), 0);
+    let mut view = RoundObservation::default();
+    let mut seq = 0;
+    move |now, bosses, selected, ready| {
+        view.season.s5.bosses = bosses;
+        view.season.s5.boss_selected = selected;
+        view.season.s5.boss_ready = Some(ready);
+        seq += 1;
+        let step = round.on_frame(now, FrameSnapshot::known(seq, PageId::BossChoice), &view);
+        match step.engine {
+            EngineStep::Wait(_) => None,
+            EngineStep::Act(intent) => {
+                round.control(
+                    now + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+                Some((intent.action, intent.input))
+            }
+            other => panic!("{now}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn s5_late_unique_boss_overrides_the_temporary_left_choice() {
+    use sugar_core::{ActionTag, LogicalPoint};
+    let left = BossId::JudgmentSeraph;
+    let right = BossId::Valteloti;
+    for (initial, names, slot) in [
+        ([None; 2], [Some(left), Some(right)], 1),
+        ([Some(right); 2], [Some(left), Some(right)], 1),
+        ([None; 2], [Some(right), Some(left)], 0),
+        ([None; 2], [None; 2], 0),
+        ([Some(right); 2], [Some(right); 2], 0),
+        ([None; 2], [Some(left), None], 0),
+    ] {
+        let mut frame = s5_boss_frames();
+        let tap = |x, y| InputCommand::Tap(LogicalPoint::new(x, y));
+        for now in [0, 200, 3199] {
+            assert_eq!(frame(now, initial, None, false), None);
+        }
+        assert_eq!(
+            frame(3200, initial, None, false),
+            Some((ActionTag::BossSelect, tap(463, 324)))
+        );
+        assert_eq!(frame(3450, names, Some(0), true), None);
+        let after = frame(3700, names, Some(0), true);
+        let confirm = tap(1163, 671);
+        if slot == 1 {
+            assert_eq!(after, Some((ActionTag::BossSelect, tap(823, 324))));
+            assert_eq!(frame(3950, names, Some(1), true), None);
+            assert_eq!(
+                frame(4200, names, Some(1), true),
+                Some((ActionTag::BossSelect, confirm))
+            );
+        } else {
+            assert_eq!(after, Some((ActionTag::BossSelect, confirm)));
+        }
+    }
+}
+
+#[test]
+fn s5_later_fallback_invalidates_the_previous_right_press_when_highlight_is_unreadable() {
+    use sugar_core::{ActionTag, LogicalPoint};
+    let mut frame = s5_boss_frames();
+    let names = [Some(BossId::JudgmentSeraph), Some(BossId::Valteloti)];
+    let tap = |x| InputCommand::Tap(LogicalPoint::new(x, 324));
+    assert_eq!(frame(0, names, None, false), None);
+    assert_eq!(
+        frame(200, names, None, false),
+        Some((ActionTag::BossSelect, tap(823)))
+    );
+    for now in [500, 750, 3749] {
+        assert_eq!(frame(now, [None; 2], None, false), None);
+    }
+    assert_eq!(
+        frame(3750, [None; 2], None, false),
+        Some((ActionTag::BossSelect, tap(463)))
+    );
+    for now in [4000, 4250, 7249] {
+        assert_eq!(frame(now, names, None, true), None);
+    }
+    assert_eq!(
+        frame(7250, names, None, true),
+        Some((ActionTag::BossSelect, tap(823)))
+    );
+}
+
+#[test]
+fn unreadable_boss_names_and_highlights_have_a_bounded_fallback() {
+    use sugar_core::{ActionTag, LogicalPoint};
+    let mut frame = s5_boss_frames();
+    let mut inputs = vec![];
+    for now in (0..=24000).step_by(250) {
+        if let Some((tag, input)) = frame(now, [None; 2], None, true) {
+            inputs.push(input);
+            if tag == ActionTag::RecoveryBack {
+                break;
+            }
+        }
+    }
+    let left = InputCommand::Tap(LogicalPoint::new(463, 324));
+    assert_eq!(inputs, [left.clone(), left, InputCommand::Back]);
+}
+
+#[test]
+fn s5_unreadable_highlight_after_reselection_cannot_confirm_or_idle_forever() {
+    use sugar_core::{ActionTag, LogicalPoint};
+    let mut frame = s5_boss_frames();
+    let names = [Some(BossId::JudgmentSeraph), Some(BossId::Valteloti)];
+    let mut actions = Vec::new();
+    for now in (0..=14000).step_by(250) {
+        let (names, selected) = if now <= 3250 {
+            ([None; 2], None)
+        } else {
+            (names, None)
+        };
+        if let Some(action) = frame(now, names, selected, now > 3250) {
+            let back = action.0 == ActionTag::RecoveryBack;
+            actions.push(action);
+            if back {
+                break;
+            }
+        }
+    }
+    let select = |x| InputCommand::Tap(LogicalPoint::new(x, 324));
+    assert_eq!(
+        actions,
+        [
+            (ActionTag::BossSelect, select(463)),
+            (ActionTag::BossSelect, select(823)),
+            (ActionTag::BossSelect, select(823)),
+            (ActionTag::RecoveryBack, InputCommand::Back)
+        ]
+    );
+}
+
+#[test]
+fn s5_delivered_boss_confirmation_is_not_reopened_by_a_name_or_highlight_echo() {
+    use sugar_core::{ActionTag, LogicalPoint};
+    let mut frame = s5_boss_frames();
+    let names = [Some(BossId::JudgmentSeraph), Some(BossId::Valteloti)];
+    assert_eq!(frame(0, names, Some(1), true), None);
+    assert_eq!(
+        frame(250, names, Some(1), true),
+        Some((
+            ActionTag::BossSelect,
+            InputCommand::Tap(LogicalPoint::new(1163, 671))
+        ))
+    );
+    for now in [550, 800, 1250, 3249] {
+        assert_eq!(frame(now, names, Some(0), true), None);
+    }
+    // A delivered confirmation that never changed pages still has a deadline.
+    assert_eq!(
+        frame(3250, names, Some(0), true),
+        Some((
+            ActionTag::BossSelect,
+            InputCommand::Tap(LogicalPoint::new(823, 324))
+        ))
+    );
+}
+
+#[test]
+fn f04_s5_event_and_route_demand_follow_current_memory_progress() {
+    use sugar_core::{MemoryIdentity, route_handlers::needs_from_ledger, seasons::SeasonOption};
+    let mut goals = ledger(
+        vec![GoalTarget::memory(
+            "单独费用",
+            false,
+            MemoryIdentity::AnyOf(vec!["王国".into()]),
+        )],
+        false,
+    );
+    let evaluate = |goals: &GoalLedger, workshop: bool| {
+        let (mut cfg, mut ev) = set();
+        cfg.season = Season::S5;
+        ev.s5.workshop_event = workshop;
+        ev.event = vec![
+            SeasonOption {
+                memory_later: true,
+                ..Default::default()
+            },
+            SeasonOption {
+                memory_direct: true,
+                ..Default::default()
+            },
+        ];
+        let mut rules = RouteConfig::default();
+        rules.event.smart = true;
+        let mut view = RouteObservation::default();
+        view.event.options.resize_with(2, Default::default);
+        for option in &mut view.event.options {
+            option.available = Some(true);
+        }
+        SeasonState::default().configure_route(
+            &context(PageId::Event, 1, 1),
+            &cfg,
+            &ev,
+            goals,
+            &mut rules,
+            &mut view,
+        );
+        (
+            needs_from_ledger(goals, &Default::default(), None)
+                .memory
+                .wanted,
+            view.event.seasonal,
+            view.event.fixed,
+        )
+    };
+    assert_eq!(evaluate(&goals, false), (true, vec![2, 1], None));
+    let mut missed = goals.clone();
+    missed.mark_unavailable(GoalKind::Memory);
+    assert_eq!(evaluate(&missed, true), (false, vec![], Some(2)));
+    goals
+        .receive(GoalReceipt {
+            id: "assigned".into(),
+            actor: Some(GoalActor::Middle),
+            confirmed: true,
+            fact: GoalFact::Memory {
+                name: "单独费用".into(),
+                card_name: Some("王国".into()),
+            },
+        })
+        .unwrap();
+    assert_eq!(evaluate(&goals, true), (true, vec![], Some(1)));
+    goals.set_memory_upgrade_pending(false);
+    assert_eq!(evaluate(&goals, true), (false, vec![], Some(2)));
+}
+
+#[test]
+fn s5_auto_uses_the_verified_button_without_requiring_card_text() {
+    let (mut config, mut evidence) = set();
+    config.season = Season::S5;
+    let goals = ledger(Vec::new(), false);
+    let mut state = SeasonState::default();
+    let mut trace = Vec::new();
+    for (index, (now, ready)) in [(0, None), (2_999, None), (3_000, None), (3_700, Some(true))]
+        .into_iter()
+        .enumerate()
+    {
+        evidence.s5.boss_ready = ready;
+        let ctx = context(PageId::BossChoice, index as u64 + 1, now);
+        state.observe(&ctx, &config, &evidence);
+        action(
+            &mut trace,
+            "s5-auto-unread",
+            index,
+            state.decide(&ctx, &config, &evidence, &goals, None),
+        );
+    }
+    assert_eq!(
+        trace,
+        [
+            "s5-auto-unread\t0\tidle",
+            "s5-auto-unread\t1\tidle",
+            "s5-auto-unread\t2\t463,324",
+            "s5-auto-unread\t3\t1163,671"
+        ]
     );
 }
 
@@ -464,6 +1154,36 @@ fn matches_pinned_season_decisions() {
     assert_eq!(trace.len(), python.lines().count());
     for (actual, expected) in trace.iter().zip(python.lines()) {
         assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn unowned_s4_receipt_requires_both_receipt_stage_and_visible_close() {
+    use sugar_core::ActionTag;
+
+    let (mut cfg, mut ev) = set();
+    cfg.season = Season::S4;
+    let mut state = SeasonState::default();
+    let goals = ledger(Vec::new(), false);
+    for (index, (stage, close_ready, closes)) in [
+        (DesireStage::Offer, true, false),
+        (DesireStage::Receipt, false, false),
+        (DesireStage::Receipt, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = context(PageId::DesireReward, index as u64 + 1, index as u64 * 200);
+        ev.s4.stage = Some(stage);
+        ev.s4.close_ready = close_ready;
+        state.observe(&ctx, &cfg, &ev);
+        let plan = state
+            .decide(&ctx, &cfg, &ev, &goals, Some(TransactionId(1)))
+            .unwrap();
+        assert_eq!(
+            matches!(plan.decision(), RuleDecision::Offer(spec) if spec.tag() == ActionTag::DesireReceiptClose),
+            closes
+        );
     }
 }
 
@@ -543,6 +1263,280 @@ fn paid_desire_preserves_inheritance_scope_and_requires_observed_attributes() {
     assert_eq!(shop.verified_card(), ev.s4.receipt.as_ref());
     shop.clear();
     assert!(shop.verified_card().is_none());
+}
+
+fn f03_step(state: &mut SeasonState, cfg: &SeasonConfig, ev: &SeasonEvidence, at: u64) -> String {
+    let ctx = context(PageId::DesireReward, at + 1, at);
+    let mut trace = Vec::new();
+    state.observe(&ctx, cfg, ev);
+    action(
+        &mut trace,
+        "s4",
+        0,
+        state.decide(
+            &ctx,
+            cfg,
+            ev,
+            &ledger(vec![], false),
+            Some(TransactionId(1)),
+        ),
+    );
+    trace[0].split('\t').next_back().unwrap().to_owned()
+}
+
+fn f03_offer() -> (SeasonConfig, SeasonEvidence) {
+    let (mut cfg, mut ev) = set();
+    cfg.season = Season::S4;
+    cfg.s4.actor = Some(GoalActor::Middle);
+    cfg.s4.target = DesireTarget::Named {
+        name: "战后分析".into(),
+        kind: DesireKind::Explore,
+    };
+    ev.s4.actor_available = [Some(false), Some(true), Some(false)];
+    ev.s4.actor_selected = ev.s4.actor_available;
+    ev.s4.confirm_ready = Some(true);
+    ev.s4.stage = Some(DesireStage::Offer);
+    ev.s4.skip_ready = true;
+    ev.s4.refresh[0].available = Some(true);
+    ev.s4.cards[0] = Some(desire_card(DesireKind::Explore));
+    (cfg, ev)
+}
+
+#[test]
+fn f03_free_name_appears_after_matching_tag_before_refresh() {
+    let (cfg, mut ev) = f03_offer();
+    let mut state = SeasonState::default();
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "idle");
+    ev.s4.cards[0].as_mut().unwrap().name = Some("战后分析".into());
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 200), "1130,669");
+}
+
+#[test]
+fn f03_manifest_late_name_and_failed_refresh_stay_bounded() {
+    let (cfg, mut ev) = f03_offer();
+    ev.s4.stage = Some(DesireStage::Manifest);
+    ev.s4.cards[1..].fill(Some(desire_card(DesireKind::Control)));
+    let mut state = SeasonState::default();
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "idle");
+    let mut delayed = state.clone();
+    let mut clear = ev.clone();
+    clear.s4.cards[0].as_mut().unwrap().name = Some("战后分析".into());
+    assert_eq!(f03_step(&mut delayed, &cfg, &clear, 200), "300,339");
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 2001), "300,580");
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 2200), "idle");
+    let mut taps = 0;
+    for at in (2500..=17000).step_by(500) {
+        if f03_step(&mut state, &cfg, &ev, at) == "300,580" {
+            taps += 1;
+        }
+    }
+    assert_eq!(taps, 1);
+}
+
+#[test]
+fn f041_named_desire_uses_same_kind_donors_after_the_base_and_keeps_its_name() {
+    use DesireKind::*;
+    for paid in [false, true] {
+        let (cfg, mut ev) = f03_offer();
+        let mut state = SeasonState::default();
+        let base = DesireCard {
+            name: Some("战后分析".into()),
+            level: Some(1),
+            ..desire_card(Explore)
+        };
+        let donor = DesireCard {
+            name: Some("感官过载".into()),
+            ..desire_card(Explore)
+        };
+        ev.s4.cards[0] = Some(donor.clone());
+        assert_ne!(f03_step(&mut state.clone(), &cfg, &ev, 0), "1130,669");
+        ev.s4.cards[0] = Some(base.clone());
+        if !paid {
+            assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "1130,669");
+        }
+        ev.s4.stage = Some(DesireStage::Receipt);
+        ev.s4.close_ready = true;
+        ev.s4.receipt = Some(base.clone());
+        if paid {
+            state.observe(&context(PageId::Shop, 1, 0), &cfg, &ev);
+            state.accept_paid_desire(&ev.s4, &cfg);
+        } else {
+            assert_eq!(f03_step(&mut state, &cfg, &ev, 500), "640,675");
+        }
+        for level in [2, 3] {
+            ev.s4.stage = Some(DesireStage::Offer);
+            ev.s4.cards[0] = Some(desire_card(Control));
+            ev.s4.cards[1] = None;
+            let at = u64::from(level) * 2000;
+            assert_ne!(f03_step(&mut state.clone(), &cfg, &ev, at), "1130,669");
+            ev.s4.cards[0] = Some(donor.clone());
+            assert_eq!(
+                f03_step(&mut state, &cfg, &ev, at),
+                "1130,669",
+                "paid={paid}"
+            );
+            ev.s4.stage = Some(DesireStage::Inherit);
+            let kept = DesireCard {
+                level: Some(level),
+                attributes: vec![Explore; usize::from(level)],
+                ..base.clone()
+            };
+            let index = usize::from(level - 2);
+            ev.s4.cards[index] = Some(kept.clone());
+            ev.s4.cards[1 - index] = Some(DesireCard {
+                level: Some(level),
+                ..donor.clone()
+            });
+            ev.s4.highlighted = [Some(false), Some(false), None];
+            ev.s4.highlighted[1 - index] = Some(true);
+            assert_eq!(
+                f03_step(&mut state, &cfg, &ev, at + 200),
+                ["398,369", "883,369"][index]
+            );
+            ev.s4.highlighted.swap(0, 1);
+            assert_eq!(f03_step(&mut state, &cfg, &ev, at + 500), "1130,669");
+            ev.s4.stage = Some(DesireStage::Receipt);
+            ev.s4.receipt = Some(kept);
+            assert_eq!(f03_step(&mut state, &cfg, &ev, at + 800), "640,675");
+        }
+    }
+}
+
+#[test]
+fn f03_second_level_does_not_confirm_the_donor_before_the_base_title() {
+    use DesireKind::*;
+    for base in [0, 1] {
+        let (mut cfg, mut ev) = f03_offer();
+        cfg.s4.target = DesireTarget::Composition {
+            name: "战后分析".into(),
+            attributes: vec![Explore, Control, Control],
+            base_first: false,
+        };
+        let mut state = SeasonState::default();
+        let donor = DesireCard {
+            name: Some("盲目砍杀".into()),
+            ..desire_card(Control)
+        };
+        ev.s4.cards[0] = Some(donor.clone());
+        assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "1130,669");
+        ev.s4.stage = Some(DesireStage::Inherit);
+        ev.s4.cards[1 - base] = Some(DesireCard {
+            level: Some(2),
+            attributes: vec![Control, Explore],
+            ..donor
+        });
+        ev.s4.cards[base] = Some(DesireCard {
+            level: Some(2),
+            attributes: vec![Explore, Control],
+            ..desire_card(Explore)
+        });
+        ev.s4.highlighted = [Some(false), Some(false), None];
+        ev.s4.highlighted[1 - base] = Some(true);
+        assert_eq!(f03_step(&mut state, &cfg, &ev, 200), "idle");
+        assert_eq!(f03_step(&mut state, &cfg, &ev, 500), "idle");
+        assert_eq!(f03_step(&mut state.clone(), &cfg, &ev, 2300), "915,669");
+        ev.s4.cards[base].as_mut().unwrap().name = Some("战后分析".into());
+        assert_eq!(
+            f03_step(&mut state, &cfg, &ev, 600),
+            ["398,369", "883,369"][base]
+        );
+        ev.s4.highlighted.swap(0, 1);
+        assert_eq!(f03_step(&mut state, &cfg, &ev, 800), "1130,669");
+        assert_eq!(f03_step(&mut state, &cfg, &ev, 1000), "idle");
+    }
+}
+
+#[test]
+fn f03_donors_can_start_a_combo_but_cannot_finish_it_without_the_base() {
+    use DesireKind::*;
+    let (mut cfg, mut ev) = f03_offer();
+    cfg.s4.target = DesireTarget::Composition {
+        name: "黄金之巢".into(),
+        attributes: vec![Possession, Control, Control],
+        base_first: false,
+    };
+    let mut donor = desire_card(Control);
+    donor.name = Some("处决叛逆".into());
+    ev.s4.cards[0] = Some(donor.clone());
+    let mut first = cfg.clone();
+    if let DesireTarget::Composition { base_first, .. } = &mut first.s4.target {
+        *base_first = true;
+    }
+    assert_eq!(
+        f03_step(&mut SeasonState::default(), &first, &ev, 0),
+        "660,670"
+    );
+    let mut state = SeasonState::default();
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "1130,669");
+    ev.s4.stage = Some(DesireStage::Inherit);
+    for (level, attributes, expected) in [
+        (2, vec![Control, Control], "398,369"),
+        (3, vec![Control, Control, Possession], "915,669"),
+    ] {
+        donor.level = Some(level);
+        donor.attributes = attributes;
+        ev.s4.cards = [
+            Some(donor.clone()),
+            Some(DesireCard {
+                name: Some("盲目砍杀".into()),
+                ..donor.clone()
+            }),
+            None,
+        ];
+        assert_eq!(f03_step(&mut state.clone(), &cfg, &ev, 200), expected);
+    }
+}
+
+#[test]
+fn f03_midrun_inheritance_keeps_visible_base_and_waits_for_both_control_tags() {
+    use DesireKind::*;
+    let (mut cfg, mut ev) = f03_offer();
+    cfg.s4.target = DesireTarget::Composition {
+        name: "黄金之巢".into(),
+        attributes: vec![Possession, Control, Control],
+        base_first: false,
+    };
+    let mut state = SeasonState::default();
+    let mut donor = desire_card(Control);
+    donor.name = Some("处决叛逆".into());
+    ev.s4.cards[0] = Some(donor.clone());
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 0), "1130,669");
+    ev.s4.stage = Some(DesireStage::Inherit);
+    donor.level = Some(3);
+    donor.attributes = vec![Control, Control, Possession];
+    let base = DesireCard {
+        name: Some("黄金之巢".into()),
+        level: Some(3),
+        attributes: vec![Possession, Control, Control],
+        ..desire_card(Possession)
+    };
+    ev.s4.cards = [Some(donor), Some(base.clone()), None];
+    let mut partial = ev.clone();
+    partial.s4.cards[1].as_mut().unwrap().attributes.clear();
+    assert_eq!(f03_step(&mut state, &cfg, &partial, 100), "idle");
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 300), "883,369");
+    ev.s4.highlighted = [Some(false), Some(true), None];
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 500), "1130,669");
+    ev.s4.stage = Some(DesireStage::Receipt);
+    ev.s4.close_ready = true;
+    let mut stale = ev.clone();
+    stale.s4.receipt = ev.s4.cards[0].clone();
+    assert_eq!(f03_step(&mut state.clone(), &cfg, &stale, 550), "idle");
+    ev.s4.receipt = Some(DesireCard {
+        attributes: vec![],
+        ..base.clone()
+    });
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 600), "idle");
+    assert!(!state.s4.targets(&cfg.s4.target).is_empty());
+    ev.s4.receipt = Some(base);
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 800), "640,675");
+    // The receipt is still visible. Only the engine knows whether the previous
+    // tap is pending or due for a retry (covered in m3b_round).
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 900), "640,675");
+    assert!(state.s4.targets(&cfg.s4.target).is_empty());
+    assert!(state.s4.shop_target(&cfg).is_none());
+    ev.s4.stage = Some(DesireStage::Offer);
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 1200), "915,669");
 }
 
 #[test]

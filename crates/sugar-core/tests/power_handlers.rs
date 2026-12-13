@@ -4,8 +4,8 @@ use sugar_core::{
     PageVisit, RuleContext, RuleDecision, TransactionId,
     dice::{self, DiceEvidence, DiceStage},
     power_handlers::{
-        MarkFamily, MaskCounter, MaskMarkReceipt, MaskStage, MemoryCounter, PowerConfig,
-        PowerEvidence, PowerState,
+        MarkFamily, MaskCounter, MaskLayout, MaskMarkReceipt, MaskStage, MemoryCounter,
+        PowerConfig, PowerEvidence, PowerState,
     },
 };
 
@@ -37,6 +37,232 @@ fn memory() -> GoalLedger {
     ))
 }
 
+fn f04_board() -> (GoalLedger, PowerEvidence) {
+    let goals = ledger(GoalTarget::memory(
+        "单独费用",
+        true,
+        MemoryIdentity::AnyOf(vec!["王国".into()]),
+    ));
+    let mut view = PowerEvidence {
+        cards_ready: Some(true),
+        ..Default::default()
+    };
+    for (row, name) in view.candidates.iter_mut().zip(["约定", "金色", "万花筒"]) {
+        row.title = Some(name.into());
+        row.recommended = Some(false);
+        row.refresh_available = Some(false);
+        row.refresh_remaining = Some(0);
+        row.refresh_exhausted = true;
+        row.counter = MemoryCounter::from_bits((0..460).map(|i| i < 20));
+    }
+    (goals, view)
+}
+
+fn f04_tap(
+    state: &mut PowerState,
+    goals: &GoalLedger,
+    view: &PowerEvidence,
+    page: PageId,
+    at: u64,
+) -> Option<(ActionTag, LogicalPoint)> {
+    let cfg = PowerConfig {
+        memory_enabled: true,
+        actor: Some(GoalActor::Middle),
+        ..Default::default()
+    };
+    read(
+        state
+            .decide(&context(page, at + 1, at), &cfg, view, goals, None)
+            .unwrap()
+            .decision(),
+    )
+}
+
+#[test]
+fn f04_memory_gray_frame_is_not_exhaustion_and_real_zero_still_exits() {
+    let (goals, mut v) = f04_board();
+    let page = PageId::MemoryOffer;
+    let mut s = PowerState::default();
+    f04_tap(&mut s, &goals, &v, page, 0);
+    let mut spent = s.clone();
+    assert_eq!(
+        f04_tap(&mut spent, &goals, &v, page, 1000).unwrap().0,
+        ActionTag::SelectCard
+    );
+    assert!(spent.memory_target_exhausted());
+    v.candidates[0].refresh_remaining = Some(2);
+    v.candidates[0].refresh_exhausted = false;
+    assert_eq!(f04_tap(&mut s, &goals, &v, page, 1000), None);
+    assert!(!s.memory_target_exhausted());
+    let mut unclear = s.clone();
+    v.candidates[0].refresh_remaining = None;
+    assert_eq!(
+        f04_tap(&mut unclear, &goals, &v, page, 3100).unwrap().0,
+        ActionTag::SelectCard
+    );
+    assert!(!unclear.memory_target_exhausted());
+    v.candidates[0].refresh_remaining = Some(2);
+    v.candidates[0].refresh_available = Some(true);
+    assert_eq!(
+        f04_tap(&mut s, &goals, &v, page, 1150).unwrap().0,
+        ActionTag::MemoryRefresh
+    );
+}
+
+#[test]
+fn f04_memory_late_title_wins_over_unchanged_refresh_pixels() {
+    let (goals, mut v) = f04_board();
+    let mut s = PowerState::default();
+    let page = PageId::MemoryOffer;
+    v.candidates[0].refresh_exhausted = false;
+    v.candidates[0].refresh_available = Some(true);
+    v.candidates[0].refresh_remaining = Some(5);
+    f04_tap(&mut s, &goals, &v, page, 0);
+    assert_eq!(
+        f04_tap(&mut s, &goals, &v, page, 1000).unwrap().0,
+        ActionTag::MemoryRefresh
+    );
+    let mut missed = s.clone();
+    assert_eq!(
+        f04_tap(&mut missed, &goals, &v, page, 4000).unwrap().0,
+        ActionTag::MemoryRefresh
+    );
+    assert_eq!(f04_tap(&mut missed, &goals, &v, page, 8200), None);
+    assert_ne!(
+        f04_tap(&mut missed, &goals, &v, page, 8400).map(|x| x.0),
+        Some(ActionTag::MemoryRefresh)
+    );
+    assert!(!missed.memory_target_exhausted());
+    v.candidates[0].title = Some("王国".into());
+    let taps: Vec<_> = [3000, 3300, 4000]
+        .into_iter()
+        .filter_map(|at| f04_tap(&mut s, &goals, &v, page, at))
+        .collect();
+    assert_eq!(taps, [(ActionTag::SelectCard, LogicalPoint::new(324, 311))]);
+}
+
+#[test]
+fn f04_fixed_memory_does_not_refresh_for_an_absent_recommendation() {
+    let (mut goals, mut v) = f04_board();
+    goals
+        .receive(sugar_core::GoalReceipt {
+            id: "confirmed".into(),
+            actor: Some(GoalActor::Middle),
+            confirmed: true,
+            fact: GoalFact::Memory {
+                name: "单独费用".into(),
+                card_name: Some("王国".into()),
+            },
+        })
+        .unwrap();
+    for row in &mut v.candidates {
+        row.title = Some("王国".into());
+        row.refresh_available = Some(true);
+        row.refresh_remaining = Some(5);
+        row.refresh_exhausted = false;
+    }
+    let mut s = PowerState::default();
+    let page = PageId::MemoryOffer;
+    f04_tap(&mut s, &goals, &v, page, 0);
+    assert_eq!(
+        f04_tap(&mut s, &goals, &v, page, 1000).unwrap().0,
+        ActionTag::SelectCard
+    );
+    assert!(!s.memory_target_exhausted());
+}
+
+#[test]
+fn f04_unapplied_workshop_change_does_not_exhaust_processing() {
+    let (goals, mut v) = f04_board();
+    let mut s = PowerState::default();
+    v.workshop_process = Some(false);
+    v.workshop_change = Some(true);
+    let page = PageId::Workshop;
+    let actions: Vec<_> = [0, 500, 3500, 6500]
+        .into_iter()
+        .filter_map(|at| f04_tap(&mut s, &goals, &v, page, at).map(|p| p.0))
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            ActionTag::WorkshopChange,
+            ActionTag::WorkshopChange,
+            ActionTag::WorkshopLeave
+        ]
+    );
+    assert!(!s.workshop_finished());
+    v.workshop_change = Some(false);
+    assert_eq!(
+        f04_tap(&mut s, &goals, &v, page, 7000).unwrap().0,
+        ActionTag::WorkshopLeave
+    );
+    assert!(s.workshop_finished());
+}
+
+#[test]
+fn fixed_memory_allows_processing_and_recommended_effect_despite_title_noise() {
+    use sugar_core::GoalReceipt;
+    let cfg = PowerConfig {
+        actor: Some(GoalActor::Middle),
+        memory_enabled: true,
+        ..Default::default()
+    };
+    for (required, owned, effect) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let identity = if effect {
+            MemoryIdentity::Unrestricted
+        } else {
+            MemoryIdentity::AnyOf(vec!["王国".into()])
+        };
+        let mut goals = ledger(GoalTarget::memory("单独费用", required, identity));
+        if owned {
+            assert!(
+                goals
+                    .receive(GoalReceipt {
+                        id: "earned".into(),
+                        confirmed: true,
+                        actor: cfg.actor,
+                        fact: GoalFact::Memory {
+                            name: "单独费用".into(),
+                            card_name: Some("王国".into())
+                        }
+                    })
+                    .unwrap()
+            );
+        }
+        let mut state = PowerState::default();
+        let mut view = PowerEvidence {
+            workshop_process: Some(true),
+            workshop_title: Some("王国".into()),
+            ..Default::default()
+        };
+        let mut act = |p, seq, at, v: &PowerEvidence| {
+            let plan = state
+                .decide(&context(p, seq, at), &cfg, v, &goals, None)
+                .unwrap();
+            read(plan.decision()).map(|pair| pair.0)
+        };
+        assert_eq!(
+            act(PageId::Workshop, 1, 0, &view),
+            Some(ActionTag::WorkshopProcess)
+        );
+        view.cards_ready = Some(true);
+        view.candidates[0].recommended = Some(true);
+        view.candidates[0].title = Some("王国".into());
+        let page = PageId::MemoryReplacement;
+        assert_eq!(act(page, 2, 1200, &view), None);
+        assert_eq!(act(page, 3, 2300, &view), Some(ActionTag::SelectCard));
+        view.selected_center = Some(324);
+        view.confirmation_ready = Some(true);
+        view.candidates[0].title = Some("王囯".into());
+        assert_eq!(act(page, 4, 2900, &view), Some(ActionTag::MemoryConfirm));
+    }
+}
+
 fn mark() -> GoalLedger {
     ledger(GoalTarget::collection(
         GoalKind::MaskEngraving,
@@ -66,7 +292,15 @@ impl Trace {
     fn push(&mut self, case: &str, row: usize, decision: &RuleDecision) {
         let value = read(decision).map_or_else(
             || "Idle\t-\t-".into(),
-            |(tag, point)| format!("{tag:?}\t{}\t{}", point.0[0], point.0[1]),
+            |(tag, point)| {
+                let legacy = match (case, tag) {
+                    ("memory-workshop", ActionTag::WorkshopProcess | ActionTag::WorkshopChange)
+                    | ("memory-counter-retry", ActionTag::MemoryRefresh)
+                    | ("mask-body" | "mask-counter", ActionTag::MaskRefresh) => ActionTag::Navigate,
+                    _ => tag,
+                };
+                format!("{legacy:?}\t{}\t{}", point.0[0], point.0[1])
+            },
         );
         self.0.push(format!("{case}\t{row}\t{value}"));
     }
@@ -143,6 +377,7 @@ fn memory_trace(trace: &mut Trace) {
     for (index, entry) in view.candidates.iter_mut().enumerate() {
         entry.recommended = Some(false);
         entry.refresh_available = Some(index == 0);
+        entry.refresh_exhausted = index != 0;
         entry.counter = MemoryCounter::from_bits((0..460).map(|index| index < 20));
     }
     for (row, at) in [0, 1000, 2799, 2800, 4000, 5800, 5900]
@@ -153,6 +388,7 @@ fn memory_trace(trace: &mut Trace) {
             view.candidates[0].counter =
                 MemoryCounter::from_bits((0..460).map(|index| (20..40).contains(&index)));
             view.candidates[0].refresh_available = Some(false);
+            view.candidates[0].refresh_exhausted = true;
         }
         let plan = state
             .decide(
@@ -236,6 +472,7 @@ fn mask_trace(trace: &mut Trace) {
         selected_center: Some(662),
         ..PowerEvidence::default()
     };
+    view.mask.layout = MaskLayout::Three;
     view.mask.body_name = Some("丢牌增伤".into());
     for (row, at) in [0, 499, 500].into_iter().enumerate() {
         let action = state
@@ -492,6 +729,36 @@ fn a_one_pixel_counter_shift_is_not_observed_as_a_spent_refresh() {
 }
 
 #[test]
+fn matching_mark_without_receipt_support_preserves_reason_when_refresh_exhausted() {
+    let mut state = PowerState::default();
+    let cfg = PowerConfig {
+        mask_mark_enabled: true,
+        actor: Some(GoalActor::Middle),
+        ..Default::default()
+    };
+    let mut view = PowerEvidence::default();
+    view.mask.stage = Some(MaskStage::Offer);
+    view.mask.selected_actor = cfg.actor;
+    view.mask.mark_name = Some("光之庇佑".into());
+    view.mask.mark_family = Some(MarkFamily::Light);
+    view.mask.slots = Some([None, None]);
+    view.mask.refresh_available = Some(false);
+    let plan = state
+        .decide(
+            &context(PageId::MaskEngraving, 5, 100),
+            &cfg,
+            &view,
+            &mark(),
+            Some(TransactionId(1)),
+        )
+        .unwrap();
+    assert!(
+        matches!(plan.decision(), RuleDecision::Offer(spec) if spec.tag()==ActionTag::SkipReward)
+    );
+    assert_eq!(state.mask_reason(5), Some("该刻印无法核对到账"));
+}
+
+#[test]
 fn unread_mask_engraving_refreshes_after_recheck_only_with_verified_refresh() {
     use sugar_core::power_handlers::CounterShape;
 
@@ -511,7 +778,7 @@ fn unread_mask_engraving_refreshes_after_recheck_only_with_verified_refresh() {
             Some(counter),
             false,
             false,
-            Some(ActionTag::Navigate),
+            Some(ActionTag::MaskRefresh),
         ),
         (Some(true), None, false, false, Some(ActionTag::SkipReward)),
         (Some(false), None, false, false, Some(ActionTag::SkipReward)),
@@ -558,7 +825,7 @@ fn unread_mask_engraving_refreshes_after_recheck_only_with_verified_refresh() {
                 None
             } else {
                 expected.map(|tag| {
-                    let point = if tag == ActionTag::Navigate {
+                    let point = if tag == ActionTag::MaskRefresh {
                         LogicalPoint::new(1120, 481)
                     } else {
                         LogicalPoint::new(975, 669)
@@ -592,20 +859,21 @@ fn mask_body_continues_with_verified_remaining_refreshes_when_ocr_is_unread() {
     };
     let mut view = PowerEvidence::default();
     for (index, (now, count, name, expected)) in [
-        (0, 3, Some("伤害标记"), Some(ActionTag::Navigate)),
+        (0, 3, Some("伤害标记"), Some(ActionTag::MaskRefresh)),
         (1500, 2, None, None),
         (1850, 2, None, None),
         (2100, 2, None, None),
         (4599, 2, None, None),
-        (4600, 2, None, Some(ActionTag::Navigate)),
+        (4600, 2, None, Some(ActionTag::MaskRefresh)),
         (6100, 1, Some("死亡烙印"), None),
-        (6450, 1, Some("死亡烙印"), Some(ActionTag::Navigate)),
+        (6450, 1, Some("死亡烙印"), Some(ActionTag::MaskRefresh)),
         (7950, 0, Some("死亡烙印"), None),
         (8300, 0, Some("死亡烙印"), Some(ActionTag::SkipReward)),
     ]
     .into_iter()
     .enumerate()
     {
+        view.mask.layout = MaskLayout::Three;
         view.mask.body_name = name.map(Into::into);
         view.mask.refresh_counter = Some(MaskCounter::Count(count));
         view.mask.refresh_available = Some(count != 0);
@@ -642,14 +910,15 @@ fn mask_body_retries_one_swallowed_refresh_when_the_verified_count_is_unchanged(
         ..PowerConfig::default()
     };
     let mut view = PowerEvidence::default();
+    view.mask.layout = MaskLayout::Three;
     view.mask.body_name = Some("伤害标记".into());
     view.mask.refresh_available = Some(true);
     view.mask.refresh_counter = Some(MaskCounter::Count(3));
     for (index, (now, expected)) in [
-        (0, Some(ActionTag::Navigate)),
+        (0, Some(ActionTag::MaskRefresh)),
         (1500, None),
         (2999, None),
-        (3000, Some(ActionTag::Navigate)),
+        (3000, Some(ActionTag::MaskRefresh)),
         (5999, None),
         (6000, Some(ActionTag::SkipReward)),
     ]

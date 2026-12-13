@@ -30,6 +30,14 @@ pub struct GearRouteProfiles {
 }
 
 impl GearRouteProfiles {
+    fn matches(&self, name: &GoalName, key: &str) -> bool {
+        if name.as_str() == key {
+            return true;
+        }
+        let key = GoalName::from(key);
+        self.aliases.get(name).unwrap_or(name) == self.aliases.get(&key).unwrap_or(&key)
+    }
+
     fn profile(&self, slot: GearSlot, name: &GoalName, alias: bool) -> GearRouteProfile {
         if let Some(profile) = self.items.get(&(slot, name.clone())) {
             return *profile;
@@ -256,6 +264,9 @@ impl Routes {
         let changed = previous != Some(page);
         if previous == Some(PageId::Shop) {
             self.shop.observe_detail(frame);
+            if page == PageId::Removal {
+                self.shop.observe_removal_entry();
+            }
         }
         if let Some(progress) = observation.floor
             && self.map.progress.is_none_or(|before| progress >= before)
@@ -364,10 +375,7 @@ impl Routes {
             return Some(choose_tunnel(ctx));
         }
         if matches!(page, PageId::Confirmation | PageId::NetworkDialog) {
-            if page == PageId::Confirmation
-                && (observation.shop.refresh_confirmation.is_some() && self.shop.payment_pending()
-                    || observation.shop.free_refresh_owned && self.shop.free_refresh_pending())
-            {
+            if observation.shop.refresh_modal.is_some() {
                 return Some(self.shop.decide(ctx, &cfg.shop, &observation.shop));
             }
             if page == PageId::NetworkDialog
@@ -405,6 +413,9 @@ impl Routes {
                 config.remove_remaining = quotas.remove.min(u64::from(u16::MAX)) as u16;
                 config.copy_remaining = quotas.copy.min(u64::from(u16::MAX)) as u16;
                 for slot in GearSlot::ALL {
+                    if ledger.mark_reserved(slot) {
+                        continue;
+                    }
                     for name in ledger.gear_targets(slot) {
                         if let Some(rank) = ledger.gear_priority(slot, name) {
                             config.equipment_targets.insert(name.clone(), rank);
@@ -415,15 +426,16 @@ impl Routes {
             }
             PageId::Shop => {
                 let mut config = cfg.shop;
-                config.neutral_target = observation.card_demand.map_or_else(
-                    || config.neutral_target || ledger.wants(GoalKind::Card, None),
-                    |card| card.ordinary.wanted,
-                );
-                config.desire_target |= ledger.wants(GoalKind::Desire, None);
-                config.gear_target |= GearSlot::ALL
-                    .into_iter()
-                    .any(|slot| ledger.wants(GoalKind::Gear(slot), None));
-                config.engraving_target |= ledger.wants(GoalKind::Engraving, None);
+                config.neutral_target = observation
+                    .card_demand
+                    .map_or(ledger.wants(GoalKind::Card, None), |card| {
+                        card.ordinary.wanted
+                    });
+                config.desire_target &= ledger.wants(GoalKind::Desire, None);
+                config.gear_target = ledger.needs_gear();
+                config.gear_complete = !config.gear_target;
+                config.engraving_target = ledger.wants(GoalKind::Engraving, None);
+                config.farming_needs_engraving &= config.engraving_target;
                 self.shop.decide(ctx, &config, &observation.shop)
             }
             PageId::Safety => {
@@ -438,11 +450,13 @@ impl Routes {
                         first_floor_end: route.first_floor_end,
                     })
                 });
+                // Local route fallback can lose the node type. On an actual shop
+                // return, still allow the specific gold template to prove a pickup.
                 view.gold_ready |= view.returned_from_shop
                     && self
                         .safety
                         .shop_arrival()
-                        .is_some_and(|arrival| arrival.before_boss);
+                        .is_none_or(|arrival| arrival.before_boss);
                 let mut config = cfg.safety;
                 if let Some(card) = observation.card_demand {
                     config.train &= card.ordinary.wanted;
@@ -510,24 +524,27 @@ pub fn needs_from_ledger(
         })
     };
     let card = demand(GoalKind::Card);
-    let memory = demand(GoalKind::Memory);
+    let memory = ledger
+        .item(GoalKind::Memory)
+        .filter(|item| !item.unavailable());
     let quotas = ledger.quota_remaining();
     let gear = GearSlot::ALL.map(|slot| gear_demand(ledger, profiles, slot, progress));
     RouteNeeds {
         card_train: card,
         card_shop: card,
         gear,
-        engraving: demand(GoalKind::Engraving),
+        engraving: if ledger.engraving_route_targets().is_empty() {
+            Demand::default()
+        } else {
+            demand(GoalKind::Engraving)
+        },
         mask: demand(GoalKind::Mask),
         mask_engraving: demand(GoalKind::MaskEngraving),
-        memory: Demand {
-            wanted: memory.wanted || ledger.memory_upgrade_pending(),
-            required: memory.required
-                || ledger.memory_upgrade_pending()
-                    && ledger
-                        .item(GoalKind::Memory)
-                        .is_some_and(|item| item.required()),
-        },
+        memory: memory.map_or(Demand::default(), |item| Demand {
+            wanted: item.remaining() > 0 || ledger.memory_upgrade_pending(),
+            required: item.required_remaining() > 0
+                || ledger.memory_upgrade_pending() && item.required(),
+        }),
         removal_remaining: quotas.remove.min(u64::from(u8::MAX)) as u8,
         copying_remaining: quotas.copy.min(u64::from(u8::MAX)) as u8,
         ..RouteNeeds::default()
@@ -588,9 +605,9 @@ fn gear_demand(
     let names = |s, w: &str| {
         ledger
             .item(GoalKind::Gear(s))
-            .is_some_and(|item| item.accepted().iter().any(|name| name.as_str() == w))
+            .is_some_and(|item| item.accepted().iter().any(|name| profiles.matches(name, w)))
     };
-    let named = |w: &str| need.item.accepted().iter().any(|name| name.as_str() == w);
+    let named = |w: &str| need.accepted.iter().any(|name| profiles.matches(name, w));
     let blue = names(GearSlot::Accessory, "鲜艳赤石");
     let sky = ledger.item(GoalKind::Card).is_some_and(|item| {
         item.accepted()
@@ -614,7 +631,6 @@ fn gear_demand(
             !elite && targets.iter().any(|p| p.legend)
                 || need.item.has_priorities() && targets.iter().any(|p| !p.event_only),
         ),
-        needs_slot: ledger.need(GoalKind::Engraving).is_some()
-            && ledger.slot_engraving(slot).is_none(),
+        needs_slot: ledger.mark_reserved(slot),
     }
 }

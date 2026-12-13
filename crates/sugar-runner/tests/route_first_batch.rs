@@ -45,6 +45,186 @@ enum Fault {
 }
 
 #[test]
+#[ignore = "local CN interrupt, story and purchase dialog captures"]
+fn interrupt_banner_requires_arrow_and_stops_retrying_on_persistent_error() {
+    let (mut observer, mut round) = ready(Fault::None);
+    let original = image::open(local("SUGAR_INTERRUPT_FRAME"))
+        .unwrap()
+        .into_rgba8();
+    let mut masked = original.clone();
+    for y in 600..640 {
+        for x in 620..660 {
+            masked.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    for (i, pixels) in [
+        masked,
+        image::RgbaImage::new(1280, 720),
+        image::open(local("SUGAR_STORY_FRAME"))
+            .unwrap()
+            .into_rgba8(),
+        image::open(local("SUGAR_PAID_FRAME")).unwrap().into_rgba8(),
+        image::open(local("SUGAR_CRYSTAL_FRAME"))
+            .unwrap()
+            .into_rgba8(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let image = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let seen = observer
+            .observe(&image, i as u64 + 1, &round.config, &round.goals)
+            .unwrap();
+        assert_ne!(
+            seen.diagnosis.proof.as_deref(),
+            Some("interrupt-tap"),
+            "negative {i}"
+        );
+    }
+    let image = RgbaFrame::new(original.into_raw()).unwrap();
+    let mut taps = Vec::new();
+    let mut recovered = false;
+    for i in 0..=40 {
+        let now = i * 250;
+        let seen = observer
+            .observe(&image, i + 6, &round.config, &round.goals)
+            .unwrap();
+        let frame = seen.diagnosis.frame;
+        assert_eq!(frame.page, PageId::Notice, "{frame:?}");
+        assert_eq!(seen.diagnosis.proof.as_deref(), Some("interrupt-tap"));
+        match round.on_frame(now, frame, &seen.rules).engine {
+            EngineStep::Act(a) => {
+                assert_eq!(a.input, InputCommand::Tap(LogicalPoint::new(640, 653)));
+                taps.push(now);
+                round.control(
+                    now + 1,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+            }
+            EngineStep::Recover(r) if r.reason == Recovery::Watchdog => {
+                recovered = true;
+                break;
+            }
+            EngineStep::Wait(_) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    eprintln!("interrupt taps {taps:?}");
+    assert_eq!(taps.len(), 2);
+    assert!(taps[0] <= 500 && recovered);
+}
+
+#[test]
+#[ignore = "local CN route, dialog and incident frames"]
+fn survey_dialog_replays_both_false_cancels_and_respects_real_overlays() {
+    let (mut observer, mut round) = ready(Fault::None);
+    let compact = frame("frame-1796889139372-0.png");
+    let opening = frame("frame-1796889150721-1.png");
+    let incident = |name: &str| {
+        let pixels = image::open(local("SUGAR_MAP_INCIDENT").join(name))
+            .unwrap()
+            .into_rgba8();
+        RgbaFrame::new(pixels.into_raw()).unwrap()
+    };
+    let first = incident("frame-01.png");
+    let last = incident("frame-02.png");
+    let mut cancels = 0;
+    let mut resumed = false;
+    for (i, (now, image)) in [
+        (0, &compact),
+        (200, &compact),
+        (950, &opening),
+        (1200, &opening),
+        (1500, &opening),
+        (1900, &opening),
+        (3300, &first),
+        (3550, &first),
+        (3900, &last),
+        (4300, &last),
+        (5100, &last),
+        (6200, &last),
+        (7200, &last),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seen = observer
+            .observe(image, i as u64 + 1, &round.config, &round.goals)
+            .unwrap();
+        if now >= 3300 {
+            let mut corrected = seen.diagnosis.frame;
+            if corrected.page == PageId::NetworkDialog {
+                assert!(round.correct_survey_dialog(&mut corrected, &seen.rules));
+                let mut retry = seen.diagnosis.frame;
+                retry.flags.network_retry = true;
+                assert!(!round.correct_survey_dialog(&mut retry, &seen.rules));
+                let mut missing = seen.rules.clone();
+                missing.route.survey_view = None;
+                let mut weak = seen.diagnosis.frame;
+                assert!(!round.correct_survey_dialog(&mut weak, &missing));
+            }
+            assert_eq!(corrected.page, PageId::ExpandedMap);
+            assert_eq!(corrected.rotation, Some(sugar_core::Rotation::Normal));
+        }
+        let step = round.on_frame(now, seen.diagnosis.frame, &seen.rules);
+        eprintln!(
+            "{now} {:?} {:?} {:?}",
+            seen.diagnosis.frame.page,
+            seen.rules.route.survey_view.as_ref().map(|v| v.links.len()),
+            step.engine
+        );
+        if let EngineStep::Act(a) = step.engine {
+            if now >= 3300 {
+                cancels += usize::from(a.action == ActionTag::DismissModal);
+                resumed |= matches!(a.action, ActionTag::Scroll | ActionTag::Navigate);
+            }
+            round.control(
+                now + 1,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(cancels, 0);
+    assert!(resumed);
+    for (seq, name) in [(14, "SUGAR_PAID_FRAME"), (15, "SUGAR_CRYSTAL_FRAME")] {
+        let pixels = image::open(local(name)).unwrap().into_rgba8();
+        let image = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let seen = observer
+            .observe(&image, seq, &round.config, &round.goals)
+            .unwrap();
+        let mut frame = seen.diagnosis.frame;
+        assert!(!round.correct_survey_dialog(&mut frame, &seen.rules));
+        assert!(seen.rules.route.survey_view.is_none());
+        if seq == 15 {
+            assert!(frame.flags.crystal_spend.is_some(), "{frame:?}");
+        } else {
+            assert!(
+                matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog),
+                "{frame:?}"
+            );
+        }
+    }
+    let mut selected = false;
+    let (mut observer, mut round) = ready(Fault::None);
+    round.set_route_navigation(false);
+    for seq in 1..=12 {
+        let seen = observer
+            .observe(&compact, seq, &round.config, &round.goals)
+            .unwrap();
+        assert!(!seen.rules.route.survey_enabled);
+        if let EngineStep::Act(a) = round
+            .on_frame(seq * 250, seen.diagnosis.frame, &seen.rules)
+            .engine
+        {
+            assert_eq!(a.action, ActionTag::RouteSelect);
+            selected = true;
+            break;
+        }
+    }
+    assert!(selected);
+}
+
+#[test]
 #[ignore = "requires the three local S3 route-node captures and portable runtime bundle"]
 fn real_node_details_never_reach_the_network_dialog_rule() {
     for name in [
@@ -214,7 +394,7 @@ async fn map_close_with_fault(lose_page: bool, package: &str, expected: Delivery
         let mut foreground_rejected = false;
         loop {
             match channels.events.recv().await.unwrap() {
-                RunEvent::Decision(EngineStep::Wait(WaitReason::Idle), _, Some(route))
+                RunEvent::Decision(EngineStep::Wait(WaitReason::Idle), _, Some(route), _)
                     if !expanded_seen && route.reason.contains("展开地图，读取") =>
                 {
                     // Idle here means Round confirmed the map; a first candidate frame is insufficient.
@@ -233,7 +413,7 @@ async fn map_close_with_fault(lose_page: bool, package: &str, expected: Delivery
                         obscured.store(lose_page, Ordering::Relaxed);
                     }
                 }
-                RunEvent::Decision(EngineStep::Act(intent), _, _)
+                RunEvent::Decision(EngineStep::Act(intent), ..)
                     if intent.action == ActionTag::RecoveryBack =>
                 {
                     assert!(expanded_seen);
@@ -250,7 +430,7 @@ async fn map_close_with_fault(lose_page: bool, package: &str, expected: Delivery
                     assert_eq!(reason, InputRejection::ForeignForeground);
                     foreground_rejected = true;
                 }
-                RunEvent::Decision(EngineStep::Act(intent), _, _) => {
+                RunEvent::Decision(EngineStep::Act(intent), ..) => {
                     assert_eq!(
                         intent.action,
                         ActionTag::Navigate,
@@ -267,42 +447,83 @@ async fn map_close_with_fault(lose_page: bool, package: &str, expected: Delivery
     task.await.unwrap();
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires the local CN event capture and portable runtime bundle"]
-async fn real_event_with_failed_binding_rechecks_only_a_bounded_number_of_times() {
-    let (observer, round) = ready(Fault::EventBinding);
+fn real_event_with_failed_binding_rechecks_only_a_bounded_number_of_times() {
+    use sugar_core::{BoardFingerprint, route_events::FallbackPanel};
+    // The same foreground can have panel text, only panel geometry, or neither.
+    // Step the game clock; a wall-clock runner timeout is not a recovery policy.
+    let (mut observer, initial) = ready(Fault::EventBinding);
     let image = frame("frame-1796882859387-0.png");
-    let driver = ReplayDriver::new(vec![image; 75], Some(CN_GAME_PACKAGE.to_owned()));
-    let (runner, mut channels) = Runner::new(
-        TimedDriver::new(driver, Duration::from_secs(2)),
-        observer,
-        round,
-    );
-    let task = tokio::spawn(runner.run());
-    channels.control.send(Control::Start).await.unwrap();
-    timeout(Duration::from_secs(9), async {
+    let seen = observer
+        .observe(&image, 1, &initial.config, &initial.goals)
+        .unwrap();
+    assert_eq!(seen.diagnosis.frame.page, PageId::Event);
+    assert_eq!(seen.diagnosis.frame.subtype, Some(1));
+    for (panel, available) in [(true, false), (false, false), (true, true)] {
+        let (_, mut round) = ready(Fault::None);
+        let mut rules = seen.rules.clone();
+        let event = &mut rules.route.event;
+        event.panel_boards.clear();
+        event.partial = false;
+        if panel {
+            event.panel_boards.push(Some(BoardFingerprint(1)));
+        }
+        if available {
+            event.fallback_panels.push(FallbackPanel {
+                available: true,
+                safe_exit: false,
+                title: Some(BoardFingerprint(2)),
+            });
+        }
+        let mut backs = 0;
         let mut reviewed = 0;
-        loop {
-            match channels.events.recv().await.unwrap() {
-                RunEvent::Decision(EngineStep::Recover(recovery), Some(event), _) => {
-                    assert_eq!(event.recovery_reason, Some("事件后续阶段未绑定"));
-                    if recovery.ticket.is_some() {
-                        assert_eq!(recovery.reason, Recovery::StaticUnknown);
-                        assert!((1..=3).contains(&reviewed));
-                        break;
-                    }
-                    assert_eq!(recovery.reason, Recovery::RecheckFrame);
+        let mut done = false;
+        for seq in 1..=110 {
+            let now = (seq - 1) * 500;
+            let frame = FrameSnapshot {
+                sequence: seq,
+                ..seen.diagnosis.frame
+            };
+            let step = round.on_frame(now, frame, &rules);
+            match step.engine {
+                EngineStep::Recover(r) if r.reason == Recovery::RecheckFrame => {
                     reviewed += 1;
+                    assert!(reviewed <= 3);
                 }
-                RunEvent::Decision(EngineStep::Act(intent), _, _) => {
-                    panic!("unverified event input {intent:?}")
+                EngineStep::Recover(r) => {
+                    assert!(!available && r.ticket.is_some());
+                    assert_eq!(r.reason, Recovery::StaticUnknown);
+                    assert_eq!(backs, usize::from(!panel));
+                    assert_eq!(
+                        step.event_decision.unwrap().recovery_reason,
+                        Some("事件后续阶段未绑定")
+                    );
+                    done = true;
+                    break;
                 }
-                _ => {}
+                EngineStep::Act(a) if available => {
+                    assert_eq!(a.action, ActionTag::EventChoice);
+                    assert_eq!(a.input, InputCommand::Tap(LogicalPoint::new(640, 575)));
+                    assert!(now <= 3000);
+                    done = true;
+                    break;
+                }
+                EngineStep::Act(a) => {
+                    assert!(!panel && backs == 0 && now >= 12000);
+                    assert_eq!(a.action, ActionTag::RecoveryBack);
+                    assert_eq!(a.input, InputCommand::Back);
+                    backs += 1;
+                    round.control(
+                        now + 1,
+                        EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                    );
+                }
+                EngineStep::Wait(_) => {}
+                other => panic!("{other:?}"),
             }
         }
-    })
-    .await
-    .unwrap();
-    channels.control.send(Control::Stop).await.unwrap();
-    task.await.unwrap();
+        eprintln!("panel={panel} available={available} backs={backs} reviews={reviewed}");
+        assert!(done && reviewed > 0);
+    }
 }

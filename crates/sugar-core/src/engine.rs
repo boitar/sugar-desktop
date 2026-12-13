@@ -10,12 +10,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const WATCHDOG_MS: u64 = 180_000;
 const STARTUP_WAKE_MS: u64 = 3_000;
+const STARTUP_WAKE_LIMIT: u8 = 3;
 const UNKNOWN_SAFE_POINT: LogicalPoint = LogicalPoint::new(640, 30);
 const STORY_UNKNOWN_SETTLE_MS: u64 = 3_000;
 const QUIET_GAP_MS: u64 = 3_000;
 const UNKNOWN_STAGES: [u64; 4] = [10_000, 15_000, 25_000, 35_000];
 pub(crate) const UNKNOWN_RESTART_MS: u64 = 50_000;
-const RECOVERY_TIMEOUT_MS: u64 = 15_000;
+/// Outer bound for releasing a touch and awaiting one host recovery report.
+pub const RECOVERY_TIMEOUT_MS: u64 = 31_000;
+const ROUND_RESTART_WINDOW_MS: u64 = 12_000;
 const RECOVERY_BACKOFF_MS: [u64; 3] = [15_000, 60_000, 180_000];
 const EXIT_WAIT_MS: u64 = 8_000;
 const RESULT_WINDOW_MS: u64 = 10_000;
@@ -68,6 +71,12 @@ pub enum PauseReason {
     RecoveryExhausted,
     CounterExhausted,
     RunComplete,
+    QualifiedPlanUnavailable,
+    OctopusTargetFound,
+    S5QualifiedFinalShop,
+    BattleTakeover,
+    BattleComplete,
+    SortieComplete,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +129,7 @@ pub enum EngineStep {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuleDecision {
     Idle,
+    DeferLoginUntil(u64),
     Offer(ActionSpec),
     Hold(PauseReason),
     Milestone(ProgressMark),
@@ -151,6 +161,8 @@ pub enum EngineEvent {
     /// The operator verified cancellation. The same transaction id cannot be sent again.
     VerifiedCancel(TransactionId),
     RecoveryFinished(AttemptId, bool),
+    /// The previous game session ended, but the new launch still needs evidence.
+    RecoveryLaunchUnverified(AttemptId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -217,16 +229,56 @@ impl Pending {
         self.transaction.as_ref().map(|tx| tx.token)
     }
 
-    fn result_can_follow(&self, frame: FrameSnapshot) -> bool {
+    fn result_can_follow(
+        &mut self,
+        frame: FrameSnapshot,
+        evidence: Option<&RewardReadback>,
+        now: u64,
+        visit: PageVisit,
+    ) -> bool {
         use PageId::*;
+        // A banner may arrive after returning to the shelf. A new removal
+        // list, however, must not compete with the previous submission.
+        if matches!(
+            self.action,
+            ActionTag::RemovalConfirm | ActionTag::RemovalPartialConfirm
+        ) {
+            return frame.is_interrupt()
+                || matches!(frame.page, Shop | PowerNotice)
+                || frame.page == Removal && self.visit == visit;
+        }
         if self.origin.same_screen(frame.key()) || frame.is_interrupt() {
             return true;
         }
         match self.action {
+            ActionTag::PaidRewardConfirm
+                if matches!(frame.page, Safety | Route)
+                    && self
+                        .transaction
+                        .as_ref()
+                        .and_then(|tx| tx.reward.as_ref())
+                        .is_some_and(RewardFollowup::awaits_shop_mark) =>
+            {
+                // A late notice may arrive during the gate check. Never extend
+                // the deadline on repeated frames or retain the input itself.
+                self.result_until = self
+                    .result_until
+                    .min(now.saturating_add(crate::reward_flow::GATE_RECHECK_MS));
+                true
+            }
             ActionTag::PaidRewardConfirm | ActionTag::DesireReceiptClose => {
                 matches!(frame.page, Shop | DesireReward)
             }
             ActionTag::ShopRefreshConfirm => frame.page == Shop,
+            ActionTag::MaskConfirm if frame.page == MaskEngraving => {
+                let wearer = evidence.and_then(|info| info.unread_equipped_mask_actor);
+                wearer.is_some()
+                    && self
+                        .transaction
+                        .as_ref()
+                        .and_then(|tx| tx.reward.as_ref())
+                        .is_some_and(|reward| reward.actor == wearer)
+            }
             ActionTag::ClinicConfirm => matches!(frame.page, Waypoint50 | ClinicReport),
             _ => frame.page == PowerNotice,
         }
@@ -293,6 +345,12 @@ impl UnknownStage {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct StartupWake {
+    at_ms: u64,
+    remaining: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct QuietScreen {
     sample: MotionFingerprint,
     since: u64,
@@ -305,6 +363,13 @@ enum RecoveryAttempt {
     Dispatch { ticket: AttemptId, expires: u64 },
     BackingOff { until: u64 },
     Starting { until: u64 },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoundRestart {
+    Available,
+    Escaping { until: u64 },
+    Escalated,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -322,6 +387,8 @@ struct CrystalGuard {
 
 #[derive(Debug)]
 pub struct Engine {
+    /// Short, stand-alone tasks never own the surrounding game or its lifecycle.
+    pub(crate) task: crate::combat::TaskMode,
     config: EngineConfig,
     now: u64,
     last_progress: u64,
@@ -349,13 +416,14 @@ pub struct Engine {
     retries: BTreeMap<(PageVisit, ActionTag), RetryState>,
     milestones: BTreeSet<ProgressMark>,
     paused: Option<PauseReason>,
-    startup_wake_at: Option<u64>,
+    startup_wake: Option<StartupWake>,
     story_unknown_tapped: Option<PageVisit>,
     unknown_since: Option<u64>,
     quiet: Option<QuietScreen>,
     crystal: Option<CrystalGuard>,
     exit_attempt: Option<(FrameKey, u64)>,
     in_run: bool,
+    round_restart: RoundRestart,
     recovery: Option<RecoveryAttempt>,
     recovery_attempts: u8,
     recovery_failures: u8,
@@ -366,6 +434,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(config: EngineConfig, now_ms: u64) -> Self {
         Self {
+            task: Default::default(),
             config,
             now: now_ms,
             last_progress: now_ms,
@@ -391,14 +460,17 @@ impl Engine {
             retries: BTreeMap::new(),
             milestones: BTreeSet::new(),
             paused: None,
-            startup_wake_at: (config.mode == RunMode::Formal)
-                .then_some(now_ms.saturating_add(STARTUP_WAKE_MS)),
+            startup_wake: (config.mode == RunMode::Formal).then_some(StartupWake {
+                at_ms: now_ms.saturating_add(STARTUP_WAKE_MS),
+                remaining: STARTUP_WAKE_LIMIT,
+            }),
             story_unknown_tapped: None,
             unknown_since: None,
             quiet: None,
             crystal: None,
             exit_attempt: None,
             in_run: false,
+            round_restart: RoundRestart::Available,
             recovery: None,
             recovery_attempts: 0,
             recovery_failures: 0,
@@ -413,8 +485,17 @@ impl Engine {
     pub fn current_page(&self) -> Option<PageId> {
         self.current.map(|key| key.page)
     }
+    pub(crate) fn in_run(&self) -> bool {
+        self.in_run
+    }
+    pub(crate) fn restarting_round(&self) -> bool {
+        matches!(self.round_restart, RoundRestart::Escaping { .. })
+    }
     pub(crate) fn business_page(&self) -> Option<PageId> {
         self.business.map(|(key, _)| key.page)
+    }
+    pub(crate) fn business_visit(&self) -> Option<PageVisit> {
+        self.business.map(|(_, visit)| visit)
     }
     pub fn suspended_count(&self) -> usize {
         self.suspended.len()
@@ -466,6 +547,15 @@ impl Engine {
         self.pending.as_ref().map(|action| action.attempt)
     }
 
+    pub fn expects_free_equipment(&self) -> bool {
+        self.pending.iter().chain(&self.observing).any(|p| {
+            p.action == ActionTag::FreeRewardConfirm
+                && p.origin.page == PageId::EquipmentRecipient
+                && p.delivery == DeliveryState::Sent
+                && self.now < p.result_until
+        })
+    }
+
     pub(crate) fn memory_limit_confirmation_origin(&self) -> Option<PageId> {
         if let Some(origin) = self.flash_memory_limit_origin
             && self.current_page() == Some(PageId::Confirmation)
@@ -488,17 +578,6 @@ impl Engine {
                     Some(action.origin.page)
                 }
                 _ => None,
-            })
-    }
-
-    pub(crate) fn awaiting_memory_skip_confirmation(&self) -> bool {
-        self.pending
-            .iter()
-            .chain(self.suspended.iter())
-            .any(|action| {
-                action.action == ActionTag::SkipReward
-                    && action.origin.page == PageId::MemoryReplacement
-                    && action.delivery != DeliveryState::AwaitingReport
             })
     }
 
@@ -638,6 +717,13 @@ impl Engine {
             EngineEvent::Resume => self.resume(),
             EngineEvent::VerifiedCancel(id) => self.cancel(id),
             EngineEvent::RecoveryFinished(id, success) => self.finish_recovery(id, success),
+            EngineEvent::RecoveryLaunchUnverified(id) => {
+                let step = self.finish_recovery(id, false);
+                if step != EngineStep::Wait(WaitReason::StaleInput) {
+                    self.in_run = false;
+                }
+                step
+            }
         }
     }
 
@@ -666,6 +752,9 @@ impl Engine {
     }
 
     fn hold(&mut self, reason: PauseReason) -> EngineStep {
+        if self.restarting_round() {
+            self.round_restart = RoundRestart::Escalated;
+        }
         self.page_loop = PageLoop::default();
         self.paused = Some(reason);
         if self
@@ -821,11 +910,28 @@ impl Engine {
             return EngineStep::HoldForUser(reason);
         }
         if frame.is_complete() && frame.page != PageId::Loading {
-            self.startup_wake_at = None;
+            self.startup_wake = None;
+        }
+        if self.task.battle_only() && frame.flags.crystal_spend.is_some() {
+            return self.hold(PauseReason::CrystalSpendGuard);
         }
         if let Some(step) = self.guard_crystal(frame) {
+            if self.recovery.is_some() {
+                self.candidate = None;
+            }
             self.page_loop = PageLoop::default();
             return step;
+        }
+        if self.task == crate::combat::TaskMode::Assist {
+            // The player owns navigation. Never wake, back out, or restart on
+            // a non-battle screen, even if they stay there for several minutes.
+            if frame.page != PageId::Battle || self.current_page() != Some(PageId::Battle) {
+                self.last_progress = self.now;
+            }
+            if !frame.is_complete() || frame.flags.network_retry {
+                self.candidate = None;
+                return EngineStep::Wait(WaitReason::Idle);
+            }
         }
         if let Some(step) = self.recovering_frame(frame) {
             return step;
@@ -839,14 +945,31 @@ impl Engine {
         }
         self.expire_results();
         if !frame.is_complete() || frame.page == PageId::Loading && self.has_actions() {
+            if self.round_restart_expired() {
+                return self.recover(Recovery::Watchdog);
+            }
             return self.unknown(frame);
         }
         self.unknown_since = None;
         self.quiet = None;
         let key = frame.key();
         if self.current != Some(key) {
-            if self.candidate != Some(key) {
+            let moving_text =
+                key.story_arrow() && self.candidate.is_some_and(|prev| prev.board_changed(key));
+            if moving_text
+                && let Some(current) = self
+                    .current
+                    .filter(|old| old.story_arrow() && old.same_screen(key))
+            {
+                // Two matching arrows allow progression. Only stable new text can
+                // complete the old tap and grant a fresh retry budget.
                 self.candidate = Some(key);
+                frame.board = current.board;
+            } else if self.candidate != Some(key) && !moving_text {
+                self.candidate = Some(key);
+                if self.round_restart_expired() && !frame.ends_run() {
+                    return self.recover(Recovery::Watchdog);
+                }
                 if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
                     if self.confirmed_grace {
                         return self.watchdog(frame.flags.blank_flash);
@@ -854,17 +977,21 @@ impl Engine {
                     self.confirmed_grace = true;
                 }
                 return EngineStep::Wait(WaitReason::Confirming);
-            }
-            if !self.confirm(frame) {
+            } else if !self.confirm(frame) {
                 return self.hold(PauseReason::CounterExhausted);
             }
         } else {
             // An intervening frame from the already-confirmed page breaks the candidate sequence.
             self.candidate = None;
         }
+        if self.round_restart_expired() {
+            return self.recover(Recovery::Watchdog);
+        }
+        let key = frame.key();
         self.page_loop.observe(frame);
+        let evidence = readback.as_ref().map(|result| result.evidence);
         self.verify_reward(&mut frame, readback);
-        self.discard_unrelated_results(frame);
+        self.discard_unrelated_results(frame, evidence);
         if let Some(receipt) = frame.receipt
             && let Some(index) = self
                 .observing
@@ -872,11 +999,13 @@ impl Engine {
                 .position(|p| p.receipt() == Some(receipt))
         {
             self.observing.remove(index);
-            self.page_loop = PageLoop::default();
+            if !frame.is_confirmation_dialog() {
+                self.page_loop = PageLoop::default();
+            }
             self.note_progress();
             return EngineStep::Collected(receipt);
         }
-        if let Some(step) = self.advance(frame) {
+        if let Some(step) = self.advance(frame, evidence) {
             return step;
         }
         if let Some((origin, until)) = self.exit_attempt {
@@ -902,6 +1031,14 @@ impl Engine {
             now_ms: self.now,
             has_suspended: !self.suspended.is_empty(),
         });
+        // A scheduled reconnect is intentional only while the login page is still visible.
+        if let RuleDecision::DeferLoginUntil(until) = decision
+            && frame.page == PageId::Login
+            && self.now < until
+        {
+            self.last_progress = self.now;
+            return EngineStep::Wait(WaitReason::BackoffUntil(until));
+        }
         if let RuleDecision::Hold(reason) = decision {
             if self.config.mode == RunMode::Formal
                 && !matches!(
@@ -910,6 +1047,12 @@ impl Engine {
                         | PauseReason::CrystalSpendGuardBlocked
                         | PauseReason::User
                         | PauseReason::RunComplete
+                        | PauseReason::QualifiedPlanUnavailable
+                        | PauseReason::OctopusTargetFound
+                        | PauseReason::S5QualifiedFinalShop
+                        | PauseReason::BattleTakeover
+                        | PauseReason::BattleComplete
+                        | PauseReason::SortieComplete
                 )
             {
                 return self.exit_screen(frame);
@@ -947,13 +1090,10 @@ impl Engine {
         let step = self.propose(frame, spec);
         if self.config.mode == RunMode::Formal
             && let EngineStep::Act(intent) = &step
+            && let Some(evidence) = self.page_loop.prepare(frame, self.now, intent)
         {
-            if self.active_receipts().next().is_some() {
-                self.page_loop = PageLoop::default();
-            } else if let Some(evidence) = self.page_loop.prepare(frame, self.now, intent) {
-                self.repeated_page_loop = Some(evidence);
-                return self.recover(Recovery::RepeatedPageLoop);
-            }
+            self.repeated_page_loop = Some(evidence);
+            return self.recover(Recovery::RepeatedPageLoop);
         }
         step
     }
@@ -974,7 +1114,12 @@ impl Engine {
         };
         self.current = Some(key);
         self.candidate = None;
-        self.in_run |= frame.indicates_run();
+        if frame.ends_run() {
+            self.in_run = false;
+            self.round_restart = RoundRestart::Available;
+        } else if frame.indicates_run() {
+            self.in_run = true;
+        }
         let owner = self
             .pending
             .iter()
@@ -1141,6 +1286,9 @@ impl Engine {
     }
 
     fn exit_screen(&mut self, frame: FrameSnapshot) -> EngineStep {
+        if self.task != crate::combat::TaskMode::Farm {
+            return self.hold(PauseReason::BattleTakeover);
+        }
         self.exit_attempt = Some((frame.key(), self.now.saturating_add(EXIT_WAIT_MS)));
         self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
     }
@@ -1173,7 +1321,13 @@ impl Engine {
             }
             let verified = if let Some(reward) = transaction.reward.as_mut() {
                 readback.as_ref().and_then(|view| {
-                    let credit = reward.verify(*frame, pending.origin, view.evidence, released)?;
+                    let credit = reward.verify(
+                        *frame,
+                        pending.origin,
+                        view.evidence,
+                        released,
+                        pending.delivery == DeliveryState::Sent,
+                    )?;
                     Some(Some(VerifiedReward {
                         facts: if credit {
                             reward.verified_facts(view.evidence)
@@ -1212,7 +1366,11 @@ impl Engine {
         }
     }
 
-    fn advance(&mut self, frame: FrameSnapshot) -> Option<EngineStep> {
+    fn advance(
+        &mut self,
+        frame: FrameSnapshot,
+        evidence: Option<&RewardReadback>,
+    ) -> Option<EngineStep> {
         let key = frame.key();
         if is_settlement_interrupt(frame.page) && !frame.flags.network_retry {
             for pending in self.pending.iter_mut().chain(self.suspended.iter_mut()) {
@@ -1250,8 +1408,9 @@ impl Engine {
             {
                 let on_origin = !changed && !changed_board;
                 if on_origin
-                    && pending.action == ActionTag::FreeRewardConfirm
-                    && pending.delivery == DeliveryState::Sent
+                    && (pending.action == ActionTag::DesireReceiptClose
+                        || pending.action == ActionTag::FreeRewardConfirm
+                            && pending.delivery == DeliveryState::Sent)
                 {
                     let sends = self.retries[&(pending.visit, pending.action)].sends;
                     if matches!(policy.retry, RetryPolicy::Limited(limit) if sends > u32::from(limit))
@@ -1261,7 +1420,7 @@ impl Engine {
                     self.observe_result(pending);
                     return Some(EngineStep::Wait(WaitReason::Idle));
                 }
-                if pending.result_can_follow(frame) {
+                if pending.result_can_follow(frame, evidence, self.now, self.visit) {
                     self.release_input(pending, on_origin);
                 } else {
                     self.expire_result(&pending);
@@ -1291,7 +1450,13 @@ impl Engine {
                 self.suspended.push(pending);
                 return None;
             }
-            let changed_board = policy.lock_instance && changed_board;
+            // A highlight change completes a boss selection, not a sent confirmation.
+            // Wait for the destination or the original deadline before selecting again.
+            let confirming_boss = pending.action == ActionTag::BossSelect
+                && matches!(pending.completion, Completion::OneOf(_))
+                && pending.delivery == DeliveryState::Sent
+                && !pending.deadline.elapsed(self.now);
+            let changed_board = policy.lock_instance && changed_board && !confirming_boss;
             if (changed || changed_board) && pending.transaction.is_none() {
                 if changed_board {
                     if !self.allocate_visit() {
@@ -1320,6 +1485,12 @@ impl Engine {
                 .entry((pending.visit, pending.action))
                 .or_default();
             let uncertain = pending.delivery != DeliveryState::Sent;
+            if pending.action == ActionTag::CloseInterrupt
+                && matches!(policy.retry,RetryPolicy::Limited(limit) if ledger.sends > u32::from(limit))
+                && self.config.watchdog == Watchdog::Recover
+            {
+                return Some(self.watchdog(false));
+            }
             match policy.retry {
                 RetryPolicy::Navigation {
                     fast_retries,
@@ -1327,7 +1498,14 @@ impl Engine {
                 } if ledger.sends > u32::from(fast_retries) => {
                     ledger.ready_at = self.now.saturating_add(backoff_ms);
                 }
-                RetryPolicy::Limited(limit) if uncertain => {
+                // Repeat only after rechecking the same notice or result button.
+                RetryPolicy::Limited(limit)
+                    if uncertain
+                        && !matches!(
+                            pending.action,
+                            ActionTag::CloseNotice | ActionTag::ExplorationResultContinue
+                        ) =>
+                {
                     ledger.sends = u32::from(limit) + 1;
                     return Some(Self::recheck(Recovery::RecheckFrame));
                 }
@@ -1357,7 +1535,10 @@ impl Engine {
 
     fn release_input(&mut self, pending: Pending, still_on_origin: bool) {
         if let Some(receipt) = pending.receipt() {
-            self.quarantined.insert((pending.visit, pending.action));
+            // The treasury rule limits retries per visible chest.
+            if pending.action != ActionTag::TreasuryPickup {
+                self.quarantined.insert((pending.visit, pending.action));
+            }
             if still_on_origin {
                 self.released_inputs.push((receipt, pending.visit));
             }
@@ -1379,10 +1560,16 @@ impl Engine {
         }
     }
 
-    fn discard_unrelated_results(&mut self, frame: FrameSnapshot) {
+    fn discard_unrelated_results(
+        &mut self,
+        frame: FrameSnapshot,
+        evidence: Option<&RewardReadback>,
+    ) {
         for index in (0..self.observing.len()).rev() {
-            let action = &self.observing[index];
-            if action.receipt() != frame.receipt && !action.result_can_follow(frame) {
+            let action = &mut self.observing[index];
+            if action.receipt() != frame.receipt
+                && !action.result_can_follow(frame, evidence, self.now, self.visit)
+            {
                 let pending = self.observing.remove(index);
                 self.expire_result(&pending);
             }
@@ -1471,13 +1658,31 @@ impl Engine {
             }
         };
         if !allowed {
+            // The current frame has passed the gateway again after the last tap's deadline.
+            // Use the existing single Back and bounded exit check, never replay a purchase.
+            if matches!(
+                spec.tag,
+                ActionTag::CloseNotice
+                    | ActionTag::DesireReceiptClose
+                    | ActionTag::ExplorationResultContinue
+                    | ActionTag::BossSelect
+            ) {
+                return if self.config.watchdog == Watchdog::Recover {
+                    self.exit_screen(frame)
+                } else {
+                    self.hold(PauseReason::ActionNeedsUser)
+                };
+            }
             return EngineStep::Wait(WaitReason::Idle);
         }
         let Some(attempt) = self.next_attempt() else {
             return self.hold(PauseReason::CounterExhausted);
         };
-        if spec.tag == ActionTag::FreeRewardConfirm {
-            // A retry on the same page replaces the observation for the same free claim.
+        if matches!(
+            spec.tag,
+            ActionTag::FreeRewardConfirm | ActionTag::DesireReceiptClose
+        ) {
+            // Only one observation can own the same claim or receipt after a retry.
             self.observing
                 .retain(|p| p.visit != self.visit || p.action != spec.tag);
         }
@@ -1526,6 +1731,26 @@ impl Engine {
     fn unknown(&mut self, frame: FrameSnapshot) -> EngineStep {
         self.candidate = None;
         let since = *self.unknown_since.get_or_insert(self.now);
+        if self.task != crate::combat::TaskMode::Farm {
+            // No wake-up tap, Escape or ADB fallback inside an unverified sortie.
+            return if self.now.saturating_sub(since) >= 18_000 {
+                self.hold(PauseReason::BattleTakeover)
+            } else {
+                EngineStep::Wait(WaitReason::Unknown)
+            };
+        }
+        // A flash selection can lead straight to an unclassified results overlay.
+        // Its expired, non-transactional input must not own the unknown-screen recovery.
+        if frame.page == PageId::Unknown
+            && self.pending.as_ref().is_some_and(|p| {
+                p.action == ActionTag::FlashEffectChoose
+                    && p.transaction.is_none()
+                    && p.delivery != DeliveryState::AwaitingReport
+                    && p.deadline.elapsed(self.now)
+            })
+        {
+            self.pending = None;
+        }
         if self
             .pending
             .as_ref()
@@ -1579,21 +1804,26 @@ impl Engine {
             return EngineStep::Wait(WaitReason::Unknown);
         };
         if frame.quality == FrameQuality::Unknown
-            && self.startup_wake_at.is_some_and(|at| self.now >= at)
             && !self.has_actions()
+            && let Some(wake) = self.startup_wake
+            && self.now >= wake.at_ms
         {
-            self.startup_wake_at = None;
+            // A refused or swallowed tap doesn't reveal the home controls. Wait for
+            // a fresh frame before retrying, with a separate startup-only budget.
+            self.startup_wake = (wake.remaining > 1).then(|| StartupWake {
+                at_ms: self.now.saturating_add(STARTUP_WAKE_MS),
+                remaining: wake.remaining - 1,
+            });
             return self.recovery_input(
                 ActionTag::UnknownSafeTap,
                 InputCommand::Tap(UNKNOWN_SAFE_POINT),
             );
         }
-        let follows_story = self.current.is_some_and(|key| {
-            key.page == PageId::Story && key.subtype.unwrap_or_default() == 0 && key.board.is_some()
-        }) && self
-            .retries
-            .get(&(self.visit, ActionTag::StoryContinue))
-            .is_some_and(|retry| retry.sends > 0);
+        let follows_story = self.current.is_some_and(FrameKey::story_arrow)
+            && self
+                .retries
+                .get(&(self.visit, ActionTag::StoryContinue))
+                .is_some_and(|retry| retry.sends > 0);
         let story_can_release = follows_story
             && self.same_page_dispatch.is_none()
             && self.suspended.is_empty()
@@ -1689,6 +1919,12 @@ impl Engine {
     }
 
     fn recover(&mut self, reason: Recovery) -> EngineStep {
+        if self.task != crate::combat::TaskMode::Farm {
+            return self.hold(PauseReason::BattleTakeover);
+        }
+        if self.restarting_round() {
+            self.round_restart = RoundRestart::Escalated;
+        }
         self.page_loop = PageLoop::default();
         if self.config.mode == RunMode::Debug
             && (self.recovery_failures >= 3 || self.recovery_attempts >= 2)
@@ -1730,11 +1966,17 @@ impl Engine {
                 Some(self.finish_recovery(ticket, false))
             }
             RecoveryAttempt::Dispatch { .. } => Some(EngineStep::Wait(WaitReason::Recovering)),
-            RecoveryAttempt::BackingOff { until } if self.now >= until => {
-                Some(self.recover(Recovery::Watchdog))
-            }
             RecoveryAttempt::BackingOff { until } => {
-                Some(EngineStep::Wait(WaitReason::BackoffUntil(until)))
+                // A late launch can outlive the host's reply budget. Two fresh
+                // matching game frames take precedence even at the retry deadline.
+                if self.recovery_screen_ready(frame) {
+                    self.recovery = None;
+                    None
+                } else if self.now >= until {
+                    Some(self.recover(Recovery::Watchdog))
+                } else {
+                    Some(EngineStep::Wait(WaitReason::BackoffUntil(until)))
+                }
             }
             RecoveryAttempt::Starting { until } if self.now >= until => {
                 Some(if self.config.mode == RunMode::Formal {
@@ -1744,21 +1986,25 @@ impl Engine {
                 })
             }
             RecoveryAttempt::Starting { .. } => {
-                if !frame.is_complete()
-                    || frame.is_interrupt()
-                    || frame.flags.startup_season_observation
-                {
-                    self.candidate = None;
-                    return Some(EngineStep::Wait(WaitReason::Recovering));
-                }
-                if self.candidate != Some(frame.key()) {
-                    self.candidate = Some(frame.key());
-                    return Some(EngineStep::Wait(WaitReason::Confirming));
+                if !self.recovery_screen_ready(frame) {
+                    return Some(EngineStep::Wait(if self.candidate.is_some() {
+                        WaitReason::Confirming
+                    } else {
+                        WaitReason::Recovering
+                    }));
                 }
                 self.recovery = None;
                 None
             }
         }
+    }
+
+    fn recovery_screen_ready(&mut self, frame: FrameSnapshot) -> bool {
+        if !frame.is_complete() || frame.is_interrupt() || frame.flags.startup_season_observation {
+            self.candidate = None;
+            return false;
+        }
+        self.candidate.replace(frame.key()) == Some(frame.key())
     }
 
     fn finish_recovery(&mut self, ticket: AttemptId, success: bool) -> EngineStep {
@@ -1786,11 +2032,15 @@ impl Engine {
     ) -> Option<EngineStep> {
         if self.config.mode != RunMode::Formal
             || !self.in_run
+            || self.round_restart != RoundRestart::Available
             || !matches!(self.recovery, Some(RecoveryAttempt::Dispatch { ticket: id, .. }) if id == ticket)
         {
             return None;
         }
         self.recovery = None;
+        self.round_restart = RoundRestart::Escaping {
+            until: self.now.saturating_add(ROUND_RESTART_WINDOW_MS),
+        };
         self.unknown_since = None;
         self.note_progress();
         Some(if back_on_unknown {
@@ -1800,7 +2050,12 @@ impl Engine {
         })
     }
 
+    fn round_restart_expired(&self) -> bool {
+        matches!(self.round_restart, RoundRestart::Escaping { until } if self.now >= until)
+    }
+
     fn schedule_recovery_retry(&mut self) -> EngineStep {
+        self.candidate = None;
         self.recovery_failures = self.recovery_failures.saturating_add(1);
         if self.config.mode == RunMode::Debug && self.recovery_failures >= 3 {
             return self.hold(PauseReason::RecoveryExhausted);

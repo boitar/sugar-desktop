@@ -289,21 +289,24 @@ impl PowerDetector {
                             candidate.refresh_remaining = (evidence.cards_ready == Some(true))
                                 .then(|| items.memory_refresh(pixels, index as u8))
                                 .flatten();
-                            candidate.refresh_exhausted = candidate.refresh_available
-                                == Some(false)
-                                && candidate.refresh_remaining == Some(0);
+                            if let Some(remaining) = candidate.refresh_remaining {
+                                candidate.refresh_exhausted =
+                                    candidate.refresh_available == Some(false) && remaining == 0;
+                            }
                         }
                     }
                 }
             }
             PageId::Workshop => {
                 if let Some(items) = items {
+                    // The level is left of the title. Keep all strokes down to y=239
+                    // and stop before the first effect line at y=246.
                     evidence.workshop_title = items.memory(
                         pixels,
                         Rect {
-                            x: 552,
-                            y: 204,
-                            w: 201,
+                            x: 568,
+                            y: 212,
+                            w: 185,
                             h: 32,
                         },
                     );
@@ -337,26 +340,28 @@ impl PowerDetector {
                 evidence.mask.refresh_counter = count
                     .map(MaskCounter::Count)
                     .or_else(|| mask_counter(pixels, false));
-                if let Some(items) = items {
-                    let centers = mask_card_centers(pixels).unwrap_or_default();
-                    if centers == MASK_TWO {
-                        // Two visible cards can omit any party member. Read both, without
-                        // treating their screen order as proof of the configured actor.
-                        evidence.mask.two_card_bodies = Some(MASK_TWO.map(|center| {
-                            (
-                                center as u16,
-                                items.mask_body(pixels, mask_body_area(center)),
-                            )
-                        }));
-                    } else if let Some(actor) = actor
-                        && centers == MASK_THREE
-                    {
-                        evidence.mask.body_name =
-                            items.mask_body(pixels, mask_body_area(centers[actor_index(actor)]));
+                use sugar_core::power_handlers::{MaskLayout, MaskPortraits};
+                let centers = mask_card_centers(pixels).unwrap_or_default();
+                let portrait = |x| crate::power_portrait::portrait(pixels, x);
+                let body = |center| match items {
+                    Some(items) => items.mask_body(pixels, mask_body_area(center)),
+                    None => self.mask_body(reader, pixels, config, center - MASK_THREE[0], locale),
+                };
+                if centers == MASK_TWO {
+                    evidence.mask.layout = MaskLayout::Two;
+                    if let [Some(a), Some(b)] = MASK_TWO.map(portrait) {
+                        evidence.mask.portraits = Some(MaskPortraits::Two([a, b]));
                     }
-                } else if let Some(actor) = actor {
-                    evidence.mask.body_name =
-                        self.mask_body(reader, pixels, config, actor_index(actor), locale);
+                    evidence.mask.two_card_bodies = Some(MASK_TWO.map(|x| (x as u16, body(x))));
+                } else if centers == MASK_THREE {
+                    evidence.mask.layout = MaskLayout::Three;
+                    if let Some(actor) = actor {
+                        evidence.mask.portraits = Some(match MASK_THREE.map(portrait) {
+                            [Some(a), Some(b), Some(c)] => MaskPortraits::Three([a, b, c]),
+                            partial => MaskPortraits::PartialThree(partial),
+                        });
+                        evidence.mask.body_name = body(MASK_THREE[actor_index(actor)]);
+                    }
                 }
             }
             PageId::MaskEngraving => {
@@ -374,8 +379,18 @@ impl PowerDetector {
                     Some(MaskStage::Offer) => {
                         evidence.mask.selected_actor = selected_actor(pixels);
                         evidence.mask.slots = mark_slots(pixels, false);
+                        if let Some(items) = items
+                            && evidence.mask.selected_actor.is_some()
+                            && let Some([first, _]) = evidence.mask.slots
+                            && let Some(area) = equipped_mask_area(pixels, first)
+                        {
+                            evidence.mask.equipped_body_name =
+                                items.equipped_mask(pixels, area, first.is_some());
+                        }
                         evidence.mask.refresh_available = self.group(pixels, "engravingRefresh");
                         evidence.mask.refresh_counter = mask_counter(pixels, true);
+                        evidence.mask.engraving_refresh_remaining =
+                            engraving_refresh_remaining(pixels);
                         let family = mark_symbol(pixels, 693, 391, None).flatten();
                         evidence.mask.mark_family = family;
                         evidence.mask.mark_name = if let Some(items) = items {
@@ -573,10 +588,9 @@ impl PowerDetector {
         reader: &Recognizer<'_>,
         pixels: Pixels<'_>,
         config: &Config,
-        index: usize,
+        offset: i32,
         locale: &str,
     ) -> Option<GoalName> {
-        let offset = 370 * index as i32;
         if let Some(name) = self.effect_name(
             pixels,
             "body",
@@ -849,6 +863,45 @@ const MASK_THREE: [i32; 3] = [292, 662, 1032];
 const MASK_TWO: [i32; 2] = [477, 847];
 const MASK_EDGES: (i32, i32) = (165, 569);
 
+// The selected card on the left of the engraving page carries the base effect
+// above any applied marks. The right-hand offer belongs to a different item.
+fn equipped_mask_area(pixels: Pixels<'_>, first: Option<MarkFamily>) -> Option<Rect> {
+    for (x, y) in [(199, 208), (394, 208), (199, 590), (394, 590)] {
+        let [r, g, b] = pixels.absolute(x, y)?;
+        if r.min(g).min(b) < 150 || r.max(g).max(b) - r.min(g).min(b) > 60 {
+            return None;
+        }
+    }
+    let bottom = if let Some(family) = first {
+        // A coloured glyph precedes the first engraving clause on a 24 px grid.
+        // If it cannot be located, don't treat a partial effect as a receipt.
+        let icon = [406, 430, 454, 478, 502, 526, 550].into_iter().find(|y| {
+            let mut count = 0;
+            for dy in -7..=9 {
+                for x in 195..302 {
+                    let Some([r, g, b]) = pixels.absolute(x, y + dy) else {
+                        return false;
+                    };
+                    count += usize::from(match family {
+                        MarkFamily::Dark => (51..183).contains(&r) && g < 133 && b >= 212,
+                        MarkFamily::Light => r > 225 && (139..215).contains(&g) && b < 57,
+                    });
+                }
+            }
+            count >= 75
+        })?;
+        icon - 11
+    } else {
+        567
+    };
+    Some(Rect {
+        x: 187,
+        y: bottom - 134,
+        w: 233,
+        h: 134,
+    })
+}
+
 fn mask_body_area(center: i32) -> Rect {
     Rect {
         x: center - 115,
@@ -1024,6 +1077,54 @@ fn mask_body_refresh_count(pixels: Pixels<'_>) -> Option<u8> {
     .then_some(count as u8)
 }
 
+// The engraving button has smaller digits than the body offer. Read the
+// fraction for diagnostics only; never use it to authorize another refresh.
+fn engraving_refresh_remaining(pixels: Pixels<'_>) -> Option<u8> {
+    let crop = pixels.crop(Rect {
+        x: 1155,
+        y: 474,
+        w: 30,
+        h: 15,
+    })?;
+    let lit = |x, y| {
+        let [r, g, b] = crop.rgb(x, y);
+        let min = r.min(g).min(b);
+        min >= 125 && r.max(g).max(b) - min < 35
+    };
+    // Verify the slash, the /3 denominator, and a dark gap on either side.
+    if ![
+        (16, 2),
+        (14, 8),
+        (13, 13),
+        (22, 1),
+        (25, 7),
+        (23, 13),
+        (7, 1),
+        (8, 13),
+    ]
+    .into_iter()
+    .all(|(x, y)| lit(x, y))
+        || lit(11, 6)
+        || lit(18, 6)
+    {
+        return None;
+    }
+    match [
+        lit(3, 2),
+        lit(3, 7),
+        lit(6, 7),
+        lit(3, 11),
+        lit(9, 11),
+        lit(6, 13),
+    ] {
+        [true, true, false, true, true, true] => Some(0),
+        [false, false, false, false, false, false] if (3..=12).all(|y| lit(7, y)) => Some(1),
+        [true, false, true, true, false, true] => Some(2),
+        [true, false, true, true, true, true] => Some(3),
+        _ => None,
+    }
+}
+
 fn mask_counter(pixels: Pixels<'_>, engraving: bool) -> Option<MaskCounter> {
     let rect = if engraving {
         Rect {
@@ -1182,14 +1283,81 @@ mod mask_layout_tests {
     use crate::{FRAME_BYTES, Rotation};
 
     #[test]
+    #[ignore = "requires the local CN engraving offer sequence"]
+    fn engraving_remaining_requires_visible_fraction() {
+        let root = std::path::PathBuf::from(std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT").unwrap())
+            .join("checks/evidence/679ae08e91cd/s3-material-collection/class-mark-1794806698");
+        for (name, n) in [
+            ("initial-umbra17", 3),
+            ("r1-lux12", 2),
+            ("r2-umbra05", 1),
+            ("guardian-lux01", 0),
+        ] {
+            let image = image::open(root.join(format!("{name}.png")))
+                .unwrap()
+                .into_rgba8();
+            let frame = RgbaFrame::new(image.into_raw()).unwrap();
+            let view = |exclusion| frame.view(Rotation::Normal, exclusion);
+            assert_eq!(engraving_refresh_remaining(view(None)), Some(n), "{name}");
+            assert_eq!(
+                engraving_refresh_remaining(view(Some(Rect {
+                    x: 1170,
+                    y: 481,
+                    w: 2,
+                    h: 2
+                }))),
+                None
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the local CN two-card board and runtime assets"]
+    fn two_cards_without_ocr_still_require_portrait_ownership() {
+        use crate::{Session, StubOcr};
+        use sugar_core::power_handlers::MaskPortraits;
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let read = Recognizer::new(&assets, None).unwrap();
+        let vision = PowerDetector::compile(&assets).unwrap();
+        let config = Config {
+            season: Some(3),
+            farming_mode: true,
+            ..Config::default()
+        };
+        let path = std::path::PathBuf::from(std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT").unwrap())
+            .join("checks/evidence/679ae08e91cd/s3-material-collection/hunter-skill03-1794816564/before.png");
+        let frame = RgbaFrame::new(image::open(path).unwrap().into_rgba8().into_raw()).unwrap();
+        let page = read.read(
+            &frame,
+            &mut Session::default(),
+            &config,
+            &StubOcr::default(),
+        );
+        assert_eq!(page.frame.page_id, PageId::MaskOffer.raw());
+        let mask = vision
+            .read(&read, &frame, &page, &config, Some(GoalActor::Middle))
+            .mask;
+        assert!(matches!(mask.portraits, Some(MaskPortraits::Two(_))));
+        assert!(mask.body_name.is_none());
+        assert_eq!(
+            mask.two_card_bodies.unwrap().map(|(center, _)| center),
+            [477, 847]
+        );
+    }
+
+    #[test]
     #[ignore = "requires the CN screenshots in the adjacent read-only AScript repository"]
     fn mask_reward_counts_are_read_even_when_the_refresh_icon_is_obscured() {
         use crate::{Session, StubOcr};
         use std::path::Path;
 
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let assets =
-            Assets::load_pinned(root.join(".baseline/ascript/res/runtime-data.zip")).unwrap();
+        let assets = std::env::var_os("SUGAR_AUDIT_ASSETS")
+            .map_or_else(
+                || Assets::load_pinned(root.join(".baseline/ascript/res/runtime-data.zip")),
+                Assets::load_runtime,
+            )
+            .unwrap();
         let read = Recognizer::new(&assets, None).unwrap();
         let vision = PowerDetector::compile(&assets).unwrap();
         let config = Config {
@@ -1198,7 +1366,10 @@ mod mask_layout_tests {
             farming_mode: true,
             ..Config::default()
         };
-        let sources = root.join("../asscript/assets/素材库/原图");
+        let sources = std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| root.join("../asscript"))
+            .join("assets/素材库/原图");
         let cn = "国服/简体/赛季/回荡在银河中的歌声/面具本体";
         for (filename, expected) in [
             (format!("{cn}/面具候选_de9a9294f4acc759.png"), 0),

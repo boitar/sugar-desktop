@@ -126,18 +126,35 @@ pub struct CardsEvidence {
     pub deck: Option<DeckEvidence>,
     pub confirm_ready: Option<bool>,
     pub actor_selected: [Option<bool>; 3],
+    pub flash_actor_dimmed: [bool; 3],
     pub recommendations: [Option<bool>; 6],
     pub copy_titles: [Option<GoalName>; 5],
     pub copy_preview_title: Option<GoalName>,
     pub taboo_offer: [Option<GoalName>; 2],
     pub reserved_taboo_copy: bool,
     pub flash_visible: [Option<bool>; 3],
+    pub flash_badges: [Option<FlashBadge>; 3],
     pub flash_blank_candidate: bool,
     pub flash_exit_visible: Option<bool>,
     pub skip_ready: Option<bool>,
     pub meditation: bool,
-    pub meditation_skip_ready: Option<bool>,
+    pub flash_right_skip_ready: Option<bool>,
     pub flash_unique_warning: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FlashBadge {
+    Ordinary,
+    Divine,
+}
+
+impl FlashBadge {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ordinary => "普通闪光",
+            Self::Divine => "神闪",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -217,7 +234,8 @@ struct FlashScan {
     sequence: u64,
     frames: u8,
     empty: bool,
-    ambiguous: bool,
+    ordinary: Option<usize>,
+    all_divine: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -251,8 +269,9 @@ pub struct CardsState {
     taboo_fallback: Option<PageVisit>,
     borrowed: bool,
     flash_scan: Option<FlashScan>,
+    flash_pin: Option<(u64, usize)>,
     blank_skip_sent: bool,
-    flash_selected: Option<(PageId, usize)>,
+    flash_selected: Option<(PageId, PageVisit, usize)>,
     flash_denied: [bool; 3],
 }
 
@@ -274,16 +293,18 @@ impl CardsState {
         catalog: &NeutralCatalog,
         season: Option<u8>,
     ) {
-        let Some(goal) = goals.live(GoalKind::Card) else {
+        if self.opening_card.is_some() {
             return;
-        };
-        let Some(&target) = goal.accepted.first() else {
-            return;
-        };
-        let Some(card) = catalog.configured.get(target.as_str()) else {
-            return;
-        };
-        if card.rarity.opening_drop() && card.available_in(season) {
+        }
+        if let Some((target, card)) = goals.live(GoalKind::Card).and_then(|goal| {
+            goal.accepted.into_iter().find_map(|target| {
+                catalog
+                    .configured
+                    .get(target.as_str())
+                    .filter(|card| card.rarity.opening_drop() && card.available_in(season))
+                    .map(|card| (target, card))
+            })
+        }) {
             self.opening_card = Some(OpeningCard {
                 target: target.clone(),
                 rarity: card.rarity,
@@ -342,6 +363,10 @@ impl CardsState {
         self.removal.is_some()
     }
 
+    pub(crate) fn no_removal_preset(&self) -> bool {
+        self.no_removal_preset
+    }
+
     pub fn removal_submitted(&self) -> bool {
         self.removal.as_ref().is_some_and(|request| {
             matches!(
@@ -377,7 +402,7 @@ impl CardsState {
     }
 
     pub fn observe_confirmed(&mut self, ctx: &RuleContext, obs: &CardsEvidence) {
-        if !ctx.frame.is_complete() || ctx.frame.flags.network_retry {
+        if !ctx.frame.is_complete() || crate::modal::is_reconnect(ctx) {
             return;
         }
         let page = ctx.frame.page;
@@ -388,6 +413,7 @@ impl CardsState {
         self.opening
             .observe_entry(page, ctx.frame.quality, obs.linked_page.or(previous));
         self.seen = Some((page, ctx.visit));
+        self.flash_pin = None;
         self.entered_at = ctx.now_ms;
         let on_list = matches!(page, PageId::FlashList | PageId::CopyList | PageId::Removal);
         let same_list =
@@ -433,13 +459,12 @@ impl CardsState {
                 self.borrowed = false;
             }
         }
-        if !matches!(
-            page,
-            PageId::FlashEffect
-                | PageId::FlashEffectNext
-                | PageId::Confirmation
-                | PageId::CardDetail
-        ) {
+        if !ctx.frame.is_confirmation_dialog()
+            && !matches!(
+                page,
+                PageId::FlashEffect | PageId::FlashEffectNext | PageId::CardDetail
+            )
+        {
             self.flash_scan = None;
             self.blank_skip_sent = false;
             self.flash_selected = None;
@@ -447,9 +472,9 @@ impl CardsState {
         }
     }
 
-    pub fn acknowledge_receipt(&mut self, evidence: &RewardReadback) {
-        if evidence.removal_complete || evidence.removal_count.is_some() {
-            self.removal = None;
+    pub(crate) fn finish_removal(&mut self) {
+        self.removal = None;
+        if self.list.owner == Some(PageId::Removal) {
             self.list = ListState::default();
         }
     }
@@ -469,7 +494,9 @@ impl CardsState {
         use PageId::*;
         let page = ctx.frame.page;
         Some(match page {
-            Confirmation => return self.modal(ctx, cfg, evidence, ledger, tx),
+            Confirmation | NetworkDialog if ctx.frame.is_confirmation_dialog() => {
+                return self.modal(ctx, cfg, evidence, ledger, tx);
+            }
             CardDetail => return self.preview(ctx),
             OpeningDestiny => self.destiny(ctx, cfg, evidence, ledger),
             CharacterFlash | CharacterCopy => self.character(ctx, cfg, evidence),
@@ -667,7 +694,7 @@ impl CardsState {
             return if obs.other_transaction {
                 idle()
             } else {
-                skip(skip_point)
+                self.skip_offer(ctx, skip_point)
             };
         }
         let opening = cfg.enabled
@@ -733,7 +760,15 @@ impl CardsState {
         if cfg.enabled && !training && obs.opening_card_expected {
             escape_menu()
         } else {
-            skip(skip_point)
+            self.skip_offer(ctx, skip_point)
+        }
+    }
+
+    fn skip_offer(&self, ctx: &RuleContext, point: LogicalPoint) -> RewardPlan {
+        if ctx.frame.page == PageId::CardOffer && ctx.now_ms.saturating_sub(self.entered_at) < 650 {
+            idle()
+        } else {
+            skip(point)
         }
     }
 
@@ -781,7 +816,7 @@ impl CardsState {
         }) {
             card.phase = OpeningCardPhase::Restart;
             self.held_card = None;
-            return skip(skip_point);
+            return self.skip_offer(ctx, skip_point);
         }
         if card
             .miss
@@ -838,6 +873,18 @@ impl CardsState {
                 return idle();
             }
         }
+        // The first two attempts belong to the configured actor. Skip exhausted
+        // portraits in that same order, including in the fallback positions.
+        let order = match (flash, target) {
+            (true, 1) => [1, 1, 0, 2],
+            _ => [target, target, (target + 1) % 3, (target + 2) % 3],
+        };
+        while self.actor_attempts < 4
+            && flash
+            && obs.flash_actor_dimmed[order[usize::from(self.actor_attempts)]]
+        {
+            self.actor_attempts += 1;
+        }
         if self.actor_attempts >= 4 {
             if cfg.debug {
                 return hold();
@@ -848,16 +895,7 @@ impl CardsState {
             self.borrowed = true;
             return consume(tap(confirm, CONFIRM, Completion::Page(child)));
         }
-        let selected = if self.actor_attempts < 2 {
-            target
-        } else if flash {
-            (0..3)
-                .filter(|i| *i != target)
-                .nth(usize::from(self.actor_attempts - 2))
-                .expect("actor fallback")
-        } else {
-            (target + usize::from(self.actor_attempts) - 1) % 3
-        };
+        let selected = order[usize::from(self.actor_attempts)];
         self.actor_attempts += 1;
         self.borrowed = selected != target;
         let plan = self.choose(ctx, LogicalPoint::new([313, 640, 967][selected], 359), None);
@@ -1029,14 +1067,11 @@ impl CardsState {
         tx: Option<TransactionId>,
     ) -> Option<RewardPlan> {
         if obs.flash_unique_warning
-            && let Some((page, picked)) = self.flash_selected
+            && let Some((page, _, picked)) = self.flash_selected
         {
+            let cancel = crate::modal::cancel_point(ctx, &Default::default())?;
             self.flash_denied[picked % 3] = true;
-            return Some(tap(
-                ActionTag::DismissModal,
-                LogicalPoint::new(435, 454),
-                Completion::Page(page),
-            ));
+            return Some(tap(ActionTag::DismissModal, cancel, Completion::Page(page)));
         }
         let request = self.removal.as_mut()?;
         let modal = Some(obs.readback.removal_modal?);
@@ -1051,7 +1086,7 @@ impl CardsState {
                 request.submitted_at = Some(ctx.now_ms);
                 tracked(
                     ActionTag::RemovalPartialConfirm,
-                    LogicalPoint::new(843, 454),
+                    crate::modal::confirm_point(ctx)?,
                     tx,
                     removal_fact(ledger, count),
                     RewardProof::Removal { count },
@@ -1070,7 +1105,7 @@ impl CardsState {
                 request.stage = RemovalStage::MemoryCanceled;
                 tap(
                     ActionTag::RemovalMemoryLimitCancel,
-                    LogicalPoint::new(435, 454),
+                    crate::modal::cancel_point(ctx, &Default::default())?,
                     Completion::Page(PageId::Removal),
                 )
             }
@@ -1079,7 +1114,7 @@ impl CardsState {
             {
                 tap(
                     ActionTag::DismissModal,
-                    LogicalPoint::new(843, 454),
+                    crate::modal::confirm_point(ctx)?,
                     Completion::Advanced,
                 )
             }
@@ -1093,7 +1128,7 @@ impl CardsState {
                 request.stage = RemovalStage::MemoryCanceled;
                 tap(
                     ActionTag::RemovalMemoryLimitCancel,
-                    LogicalPoint::new(435, 454),
+                    crate::modal::cancel_point(ctx, &Default::default())?,
                     Completion::Page(PageId::Removal),
                 )
             }
@@ -1413,7 +1448,7 @@ impl CardsState {
         if copy && subtype == 2 {
             let Some((_, selected_at)) = self.list.selected else {
                 return tap(
-                    ActionTag::CopyPresetConfirm,
+                    ActionTag::CopyPreviewClose,
                     LogicalPoint::new(465, 670),
                     Completion::Advanced,
                 );
@@ -1426,7 +1461,7 @@ impl CardsState {
                     idle()
                 } else {
                     tap(
-                        ActionTag::CopyPresetConfirm,
+                        ActionTag::CopyPreviewClose,
                         LogicalPoint::new(465, 670),
                         Completion::Advanced,
                     )
@@ -1511,7 +1546,8 @@ impl CardsState {
             self.list.anchor = None;
             return idle();
         }
-        if !self.list.stable(view, ctx.now_ms, 0) {
+        // Compare against the original scroll anchor so small drift cannot accumulate.
+        if !self.list.stable(view, ctx.now_ms, u16::from(!cfg.debug)) {
             return idle();
         }
         if obs.confirm_ready != Some(false) {
@@ -1701,12 +1737,23 @@ fn copy_confirm(
 impl CardsState {
     fn flash(&mut self, ctx: &RuleContext, cfg: &CardsConfig, obs: &CardsEvidence) -> RewardPlan {
         let divine = ctx.frame.page == PageId::FlashEffectNext;
+        if !divine && obs.flash_visible.iter().any(Option::is_none) {
+            return idle();
+        }
         let count = if divine { 6 } else { 3 };
+        let right_skip = LogicalPoint::new(1160, 669);
+        let verified_skip = if obs.skip_ready == Some(true) {
+            Some(SKIP)
+        } else {
+            (obs.flash_right_skip_ready == Some(true)).then_some(right_skip)
+        };
         if self.borrowed && obs.other_transaction {
             return idle();
         }
-        if self.borrowed && obs.skip_ready == Some(true) {
-            return tap(ActionTag::FlashEffectSkip, SKIP, Completion::Advanced);
+        if self.borrowed
+            && let Some(point) = verified_skip
+        {
+            return tap(ActionTag::FlashEffectSkip, point, Completion::Advanced);
         }
         let allowed = |index: usize| !self.flash_denied[index % 3];
         let available: Vec<_> = (0..count).filter(|i| allowed(*i)).collect();
@@ -1715,10 +1762,10 @@ impl CardsState {
                 hold()
             } else if obs.skip_ready == Some(true) {
                 tap(ActionTag::FlashEffectSkip, SKIP, Completion::Advanced)
-            } else if obs.meditation && obs.meditation_skip_ready == Some(true) {
+            } else if obs.meditation && obs.flash_right_skip_ready == Some(true) {
                 tap(
                     ActionTag::FlashEffectSkip,
-                    LogicalPoint::new(1160, 669),
+                    right_skip,
                     Completion::OneOf(&[PageId::Confirmation, PageId::Safety, PageId::Route]),
                 )
             } else if obs.other_transaction {
@@ -1727,16 +1774,47 @@ impl CardsState {
                 back()
             };
         }
-        if cfg.enabled
-            && !self.borrowed
-            && let Some(index) = available
-                .iter()
-                .copied()
-                .find(|i| obs.recommendations[*i] == Some(true))
-        {
-            return self.pick_flash(ctx, index, true);
+        if cfg.enabled && !self.borrowed {
+            let pin = available.iter().copied().find(|i| {
+                obs.recommendations[*i] == Some(true)
+                    && (divine || obs.flash_visible[*i] == Some(true))
+            });
+            // A moving gold edge can pass the pin template for one frame after the whiteout.
+            let previous = self.flash_pin;
+            self.flash_pin = pin.map(|i| (ctx.frame.sequence, i));
+            if let Some(index) = pin {
+                if divine
+                    || self.flash_denied.contains(&true)
+                    || previous == Some((ctx.frame.sequence.saturating_sub(1), index))
+                {
+                    return self.pick_flash(ctx, index, true);
+                }
+                if previous.is_none() || ctx.now_ms.saturating_sub(self.entered_at) < 1500 {
+                    return idle();
+                }
+            }
         }
-        if self.flash_denied.contains(&true)
+        // A new pin above wins. Losing the pin alone is not a reason to move the retry.
+        if !divine
+            && let Some((page, visit, index)) = self.flash_selected
+            && page == ctx.frame.page
+            && visit == ctx.visit
+            && allowed(index)
+            && obs.flash_visible[index] == Some(true)
+        {
+            return self.pick_flash(ctx, index, cfg.enabled);
+        }
+        let ordinary = (!self.borrowed)
+            .then(|| {
+                [1, 0, 2]
+                    .into_iter()
+                    .find(|&i| allowed(i) && obs.flash_badges[i] == Some(FlashBadge::Ordinary))
+            })
+            .flatten();
+        let all_divine = obs.flash_badges == [Some(FlashBadge::Divine); 3];
+        let has_badge_rule = ordinary.is_some() || !self.borrowed && all_divine;
+        if !has_badge_rule
+            && self.flash_denied.contains(&true)
             && let Some(index) = available
                 .iter()
                 .copied()
@@ -1750,7 +1828,8 @@ impl CardsState {
             && !self.borrowed
             && available.iter().any(|i| obs.recommendations[*i].is_none());
         let ambiguous = uncertain && !divine && obs.flash_visible.iter().all(|v| *v == Some(true));
-        if (unknown_art || uncertain && visible && !ambiguous)
+        if !has_badge_rule
+            && (unknown_art || uncertain && visible && !ambiguous)
             && (!divine || uncertain)
             && !obs.meditation
             && !self.borrowed
@@ -1759,48 +1838,64 @@ impl CardsState {
             return idle();
         }
         let empty = (!divine || uncertain) && !visible && !unknown_art;
-        if cfg.enabled || empty || self.borrowed {
+        if cfg.enabled || empty || self.borrowed || has_badge_rule {
             let now = ctx.now_ms;
+            // Only a different choice should restart the scan, not particles on other cards.
+            if self.flash_scan.is_some_and(|s| {
+                s.empty != empty || s.ordinary != ordinary || s.all_divine != all_divine
+            }) {
+                self.flash_scan = None;
+            }
             let scan = self.flash_scan.get_or_insert(FlashScan {
                 first: now,
                 sequence: 0,
                 frames: 0,
                 empty,
-                ambiguous,
+                ordinary,
+                all_divine,
             });
-            if scan.empty != empty || scan.ambiguous != ambiguous {
-                *scan = FlashScan {
-                    first: now,
-                    sequence: 0,
-                    frames: 0,
-                    empty,
-                    ambiguous,
-                };
-            }
             if scan.frames == 0 || scan.sequence != ctx.frame.sequence {
                 scan.sequence = ctx.frame.sequence;
                 scan.frames = scan.frames.saturating_add(1);
             }
             let age = now.saturating_sub(self.entered_at);
             let grace = if divine { 1750 } else { 1500 };
-            if age < grace || now.saturating_sub(scan.first) < 600 || scan.frames < 3 {
+            let loaded_ordinary =
+                !divine && ordinary.is_some() && obs.flash_visible == [Some(true); 3];
+            if age < grace
+                || ((age < 3000 || !loaded_ordinary)
+                    && (now.saturating_sub(scan.first) < 600 || scan.frames < 3))
+            {
                 return idle();
             }
             if self.borrowed && cfg.debug {
                 return hold();
             }
-            if obs.meditation && cfg.enabled && !divine {
+            if has_badge_rule {
+                if uncertain && age < 3000 {
+                    return idle();
+                }
+                if let Some(index) = ordinary {
+                    return self.pick_flash(ctx, index, cfg.enabled);
+                }
+                if let Some(point) = verified_skip {
+                    let plan = tap(ActionTag::FlashEffectSkip, point, Completion::Advanced);
+                    return if cfg.enabled { consume(plan) } else { plan };
+                }
+            }
+            if !has_badge_rule && obs.meditation && cfg.enabled && !divine {
                 let loaded = obs.flash_visible.iter().all(|v| *v == Some(true));
-                if age < 3000 && (!loaded || uncertain || obs.meditation_skip_ready != Some(true)) {
+                if age < 3000 && (!loaded || uncertain || obs.flash_right_skip_ready != Some(true))
+                {
                     return idle();
                 }
                 return tap(
                     ActionTag::FlashEffectSkip,
-                    LogicalPoint::new(1160, 669),
+                    right_skip,
                     Completion::OneOf(&[PageId::Confirmation, PageId::Safety, PageId::Route]),
                 );
             }
-            if cfg.enabled && !uncertain && !empty && !self.borrowed {
+            if !has_badge_rule && cfg.enabled && !uncertain && !empty && !self.borrowed {
                 match obs.skip_ready {
                     Some(true) => {
                         return consume(tap(
@@ -1842,8 +1937,9 @@ impl CardsState {
 
     fn pick_flash(&mut self, ctx: &RuleContext, index: usize, consume_opening: bool) -> RewardPlan {
         let divine = ctx.frame.page == PageId::FlashEffectNext;
+        self.flash_pin = None;
         self.flash_scan = None;
-        self.flash_selected = Some((ctx.frame.page, index));
+        self.flash_selected = Some((ctx.frame.page, ctx.visit, index));
         let point = if divine {
             LogicalPoint::new(
                 [321, 645, 969][index % 3],
@@ -1855,7 +1951,7 @@ impl CardsState {
         let plan = tap(
             ActionTag::FlashEffectChoose,
             point,
-            Completion::OneOf(&[PageId::Confirmation]),
+            Completion::OneOf(&[PageId::Confirmation, PageId::NetworkDialog]),
         );
         if consume_opening { consume(plan) } else { plan }
     }

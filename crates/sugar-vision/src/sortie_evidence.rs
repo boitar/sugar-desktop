@@ -1,0 +1,517 @@
+//! Mainland sortie uses its own screen vocabulary. Aside from the home shortcut
+//! and verified difficulty chevrons, controls require localized OCR boxes.
+use crate::{OcrLine, OcrProvider, OcrSite, Pixels, Rect, Rotation, entry_ocr};
+use sugar_core::{
+    LogicalPoint, PageId,
+    sortie::{ENTRY_AETHER, SortieConfig, SortieEvidence, SortiePanel},
+};
+
+const SCREEN: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 1280,
+    h: 720,
+};
+
+pub fn read(
+    pixels: Pixels<'_>,
+    page: PageId,
+    ocr: Option<&dyn OcrProvider>,
+    config: SortieConfig,
+) -> SortieEvidence {
+    use PageId::*;
+    if !config.enabled
+        || !matches!(
+            page,
+            Home | HomeAlternate
+                | Sortie
+                | Unknown
+                | Formation
+                | ExplorationResult
+                | Confirmation
+                | NetworkDialog
+                | Settlement
+                | CharacterFlash
+                | CharacterCopy
+        )
+    {
+        return SortieEvidence::default();
+    }
+    let mut evidence = SortieEvidence {
+        rotation: Some(match pixels.rotation {
+            Rotation::Normal => sugar_core::Rotation::Normal,
+            Rotation::Reversed => sugar_core::Rotation::Reversed,
+        }),
+        ..SortieEvidence::default()
+    };
+    let Some(provider) = entry_ocr::for_site(ocr, OcrSite::EntryList) else {
+        if matches!(page, Home | HomeAlternate | Sortie | Formation) {
+            evidence.panel = SortiePanel::Unavailable;
+        }
+        return evidence;
+    };
+    if page == Home && home_shortcut(pixels) {
+        evidence.panel = SortiePanel::Home;
+        evidence.button = Some(LogicalPoint::new(1150, 192));
+        return evidence;
+    }
+    let inspect = |pixels, view: &mut SortieEvidence| {
+        if let Some(lines) = entry_ocr::lines(pixels, provider, OcrSite::EntryList, SCREEN) {
+            let labels: Vec<_> = lines
+                .into_iter()
+                .map(|line| Label::read(line, pixels))
+                .collect();
+            classify(pixels, &labels, page, config, view);
+        }
+    };
+    inspect(pixels, &mut evidence);
+    // The legacy flash/copy probe can pick the opposite orientation on a dark
+    // popup. Only restore a fresh, explicit blocker there, never an action.
+    if evidence.panel == SortiePanel::Absent
+        && matches!(page, Unknown | CharacterFlash | CharacterCopy)
+        && pixels.rotation == Rotation::Reversed
+    {
+        let mut upright = pixels;
+        upright.rotation = Rotation::Normal;
+        inspect(upright, &mut evidence);
+        if evidence.panel != SortiePanel::Absent {
+            evidence.rotation = Some(sugar_core::Rotation::Normal);
+        }
+    }
+    evidence
+}
+
+fn home_shortcut(pixels: Pixels<'_>) -> bool {
+    // Check the two characters, orbit icon and dark gaps independently.
+    // A white transition or an opened menu over the button must not pass.
+    let bright = |points: &[(i32, i32)]| {
+        points
+            .iter()
+            .filter(|&&(x, y)| {
+                pixels
+                    .absolute(x, y)
+                    .is_some_and(|rgb| rgb.into_iter().all(|v| v > 182))
+            })
+            .count()
+    };
+    bright(&[
+        (1133, 186),
+        (1139, 184),
+        (1146, 186),
+        (1137, 190),
+        (1140, 196),
+        (1147, 195),
+        (1155, 185),
+        (1161, 184),
+        (1162, 194),
+        (1168, 191),
+        (1155, 196),
+        (1167, 195),
+    ]) >= 11
+        && bright(&[
+            (1206, 184),
+            (1215, 181),
+            (1225, 186),
+            (1229, 197),
+            (1216, 187),
+            (1217, 204),
+            (1201, 195),
+            (1211, 210),
+            (1228, 207),
+            (1222, 209),
+        ]) >= 9
+        && [
+            (1137, 186),
+            (1143, 195),
+            (1158, 188),
+            (1169, 195),
+            (1212, 194),
+            (1221, 193),
+            (1224, 201),
+        ]
+        .into_iter()
+        .all(|(x, y)| {
+            pixels
+                .absolute(x, y)
+                .is_some_and(|rgb| rgb.into_iter().all(|v| v < 140))
+        })
+}
+
+struct Label {
+    text: String,
+    point: Option<LogicalPoint>,
+    active: bool,
+}
+
+impl Label {
+    fn read(line: OcrLine, pixels: Pixels<'_>) -> Self {
+        let text = entry_ocr::normalize(&line.text).replace(['。', '?', '!', '，', ','], "");
+        let (point, active) = line
+            .rect
+            .and_then(|rect| control(pixels, rect))
+            .map_or((None, false), |(point, active)| (Some(point), active));
+        Self {
+            text,
+            point,
+            active,
+        }
+    }
+
+    fn level(&self) -> Option<u8> {
+        let upper = self.text.to_ascii_uppercase();
+        let label = upper.strip_prefix("出击:").unwrap_or(&upper);
+        let label = label.strip_suffix("[硬核]").unwrap_or(label);
+        let digits = label
+            .strip_prefix("LV.")
+            .or_else(|| label.strip_prefix("LV"))?;
+        match digits {
+            "40" => Some(40),
+            "50" => Some(50),
+            "60" => Some(60),
+            "65" => Some(65),
+            "80" => Some(80),
+            _ => None,
+        }
+    }
+}
+
+fn control(pixels: Pixels<'_>, [l, t, r, b]: [f64; 4]) -> Option<(LogicalPoint, bool)> {
+    if ![l, t, r, b].into_iter().all(f64::is_finite)
+        || l < 5.
+        || r > 1275.
+        || t < 2.
+        || b > 718.
+        || !(14. ..=450.).contains(&(r - l))
+        || !(10. ..=72.).contains(&(b - t))
+    {
+        return None;
+    }
+    let (x, y) = (
+        ((l + r) * 0.5).round() as i32,
+        ((t + b) * 0.5).round() as i32,
+    );
+    let mut bright = 0;
+    let mut ink = 0;
+    let mut color = 0;
+    let mut count = 0;
+    for j in (t as i32..b as i32).step_by(2) {
+        for i in (l as i32..r as i32).step_by(2) {
+            let [red, green, blue] = pixels.absolute(i, j)?;
+            count += 1;
+            bright += i32::from(red.min(green).min(blue) >= 176);
+            ink += i32::from(red.max(green).max(blue) < 135);
+            color += i32::from(
+                red >= 180 && green >= 78 && blue.saturating_add(52) < red
+                    || blue >= 160 && green >= 95 && red.saturating_add(42) < blue
+                    || red >= 135
+                        && blue >= 110
+                        && green.saturating_add(60) < red
+                        && green.saturating_add(40) < blue
+                    || green >= 148 && red.saturating_add(55) < green && blue >= 90,
+            );
+        }
+    }
+    if bright < 4 || bright * 100 < count * 3 || bright > count - 4 {
+        return None;
+    }
+    // A bare level label can be selected from a list. Primary actions require
+    // a coloured surface or dark lettering on a bright, enabled surface.
+    let active = color * 5 >= count || (bright * 2 > count && ink * 25 > count);
+    Some((LogicalPoint::new(x as u16, y as u16), active))
+}
+
+// The mainland lobby shows one central level and two diagonal strokes per
+// available direction. At the first/last level there's only one arrow.
+// Check both wings, the gap and the inner triangle edge; do not infer a
+// tappable control from the current level or an expected pixel position.
+fn carousel_arrow(pixels: Pixels<'_>, right: bool) -> Option<LogicalPoint> {
+    let (start, dir) = if right { (885, -1) } else { (355, 1) };
+    let light = |x, y| pixels.absolute(x, y).map_or(0, |[r, g, b]| r.min(g).min(b));
+    for y in 348..379 {
+        for x in start..start + 40 {
+            if light(x, y) < 175 {
+                continue;
+            }
+            let along = |dx, dy, threshold| {
+                (-2..=2).any(|slop| light(x + dir * (dx + slop), y + dy) >= threshold)
+            };
+            if [-1, 1].into_iter().all(|wing| {
+                [6, 13, 20, 27, 33]
+                    .into_iter()
+                    .all(|d| along(d, wing * d, 175))
+                    && [8, 19, 28]
+                        .into_iter()
+                        .all(|d| light(x + dir * (d + 10), y + wing * d) < 150)
+                    && along(38, wing * 8, 130)
+            }) {
+                return Some(LogicalPoint::new((x + dir * 18) as u16, y as u16));
+            }
+        }
+    }
+    None
+}
+
+fn lobby_enter(pixels: Pixels<'_>, point: LogicalPoint) -> bool {
+    let [x, y] = point.0;
+    if !(575..=705).contains(&x) || !(600..=700).contains(&y) {
+        return false;
+    }
+    // The grey locked button has a bright lock on a dark disk at its right.
+    // Its center can be bright too when background animation shines through.
+    let mut bright = 0;
+    let mut dark = 0;
+    for dy in -14..=14 {
+        for dx in 145..=178 {
+            if let Some([r, g, b]) = pixels.absolute(i32::from(x) + dx, i32::from(y) + dy) {
+                bright += i32::from(r.min(g).min(b) >= 166);
+                dark += i32::from(r.max(g).max(b) <= 105);
+            }
+        }
+    }
+    bright < 15 || dark < 100
+}
+
+fn classify(
+    pixels: Pixels<'_>,
+    labels: &[Label],
+    page: PageId,
+    config: SortieConfig,
+    view: &mut SortieEvidence,
+) {
+    use SortiePanel::*;
+    let has = |text: &str| labels.iter().any(|line| line.text == text);
+    let unique = |names: &[&str]| {
+        let mut found = labels
+            .iter()
+            .filter(|label| names.contains(&label.text.as_str()));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let button = |names: &[&str]| {
+        unique(names)
+            .filter(|label| label.active)
+            .and_then(|label| label.point)
+    };
+    let joined = labels
+        .iter()
+        .map(|line| line.text.as_str())
+        .collect::<String>();
+    let any = |keys: &[&str]| keys.iter().any(|key| joined.contains(key));
+
+    if any(&[
+        "理性不足",
+        "理性兑换奖励",
+        "额外消耗",
+        "消耗以太",
+        "水晶",
+        "购买以太",
+        "理性继续",
+        "兑换奖励",
+        "购买理性",
+    ]) || (any(&["消耗", "兑换", "购买", "支付", "补充"])
+        && any(&["出击", "理性", "以太", "水晶"]))
+    {
+        view.panel = Payment;
+        return;
+    }
+    if any(&["会合的主战员", "出击可能会难以进行"])
+        || (joined.contains("请选择主战员")
+            && (page == PageId::Formation || joined.contains("出击")))
+    {
+        view.panel = ChooseMember;
+        return;
+    }
+    if any(&[
+        "无法出击",
+        "不足无法进入",
+        "变数列表",
+        "查看出击记录",
+        "硬核模式说明",
+        "出击的详细结果",
+    ]) {
+        view.panel = Unavailable;
+        return;
+    }
+    if matches!(page, PageId::CharacterFlash | PageId::CharacterCopy) {
+        return;
+    }
+    if !matches!(page, PageId::Confirmation | PageId::NetworkDialog)
+        && has("探险结果")
+        && has("出击记录")
+    {
+        view.panel = match (has("完成"), has("失败")) {
+            (true, false) => Won,
+            (false, true) => Lost,
+            _ => ResultUnread,
+        };
+        if view.panel != ResultUnread {
+            view.button = button(&["下一步"]).or_else(|| {
+                let LogicalPoint([rx, ry]) = unique(&["出击记录"])?.point?;
+                button(&["确认"])
+                    .filter(|p| rx < 640 && p.0[0] > 640 && ry >= 500 && p.0[1].abs_diff(ry) <= 30)
+            });
+        }
+        return;
+    }
+
+    let levels: Vec<_> = labels
+        .iter()
+        .filter_map(|label| label.level().map(|level| (level, label)))
+        .collect();
+    if let Some((first, _)) = levels.first()
+        && levels.iter().all(|(level, _)| level == first)
+    {
+        view.level = Some(*first);
+    }
+    if joined.contains("此前进行的出击") {
+        view.panel = Resume;
+        if joined.contains("出击信息仍然保留") && joined.contains("是否继续") {
+            view.button = button(&["继续", "确认"]);
+        }
+        return;
+    }
+    if joined.contains("是否以该难度进入") && (joined.contains("出击") || has("危险变数"))
+    {
+        if has("模拟出击") || has("免费出击") {
+            view.panel = Simulation;
+            view.button = button(&["模拟出击"]).or_else(|| button(&["免费出击"]));
+        } else {
+            // "出击" by itself can spend a resource. Never infer free from a missing price.
+            view.panel = Payment;
+        }
+        return;
+    }
+
+    // The ordinary confirmation gateway retains ownership of every other dialog.
+    if matches!(page, PageId::Confirmation | PageId::NetworkDialog) {
+        return;
+    }
+    // The December mainland menu moved 出击 under 作战指挥. The left-hand
+    // item and the adjacent co-op label must be present on the same row.
+    if has("作战指挥") && has("联合作战") {
+        if let Some([x, y]) = unique(&["出击"])
+            .and_then(|line| line.point)
+            .map(|point| point.0)
+            && let Some([other, oy]) = unique(&["联合作战"])
+                .and_then(|line| line.point)
+                .map(|point| point.0)
+            && (180..600).contains(&x)
+            && (690..1160).contains(&other)
+            && (360..640).contains(&y)
+            && y.abs_diff(oy) <= 40
+        {
+            view.panel = Command;
+            view.button = Some(LogicalPoint::new(x, y));
+        }
+        return;
+    }
+    let home = matches!(page, PageId::Home | PageId::HomeAlternate);
+    if home || (page == PageId::Unknown && has("作战指挥")) {
+        if let Some([x, y]) = unique(&["作战指挥", "出击"])
+            .and_then(|line| line.point)
+            .map(|point| point.0)
+            && let Some([mx, my]) = unique(&["模拟"])
+                .and_then(|line| line.point)
+                .map(|point| point.0)
+            && let Some([cx, cy]) = unique(&["卡厄思"])
+                .and_then(|line| line.point)
+                .map(|point| point.0)
+            && x > 950
+            && x.abs_diff(mx) < 64
+            && x.abs_diff(cx) < 64
+            && (34..=90).contains(&my.saturating_sub(y))
+            && (34..=90).contains(&cy.saturating_sub(my))
+        {
+            view.panel = Home;
+            view.button = Some(LogicalPoint::new(x, y));
+            return;
+        }
+        if home {
+            return;
+        }
+    }
+    let carousel = has("出击") && has("战术优化") && has("出击记录") && has("进入");
+    let lobby = carousel
+        || (has("出击准备")
+            && (any(&[
+                "出击记录",
+                "甄别主战员",
+                "出击排名",
+                "卡厄思解析室",
+                "次元奇点",
+                "战术优化",
+            ]) || (has("出击") && !levels.is_empty())));
+    let formation = (has("进入") || joined.contains("进入10以太") || joined.contains("进入30以太"))
+        && (any(&["危险变数", "危险变量", "硬核模式"])
+            || (has("可获得战利品") && has("无法获取存储数据")))
+        && (has("出击") || has("出击准备") || has("硬核"));
+    let selection = levels.len() >= 2 && any(&["难度选择", "选择难度"]) && joined.contains("出击");
+    if !lobby && !formation && !selection {
+        return;
+    }
+    if any(&["30以太", "以太30", "以太不足"]) {
+        view.panel = Payment;
+        return;
+    }
+    if carousel && !selection {
+        view.panel = Lobby;
+        if !has("确认")
+            && !has("取消")
+            && !joined.contains("以太")
+            && let [(level, row)] = levels.as_slice()
+            && let Some(LogicalPoint([x, y])) = row.point
+            && (570..=710).contains(&x)
+            && (295..=370).contains(&y)
+        {
+            if let Some(wanted) = config.difficulty.filter(|wanted| wanted != level) {
+                view.level_button = carousel_arrow(pixels, wanted > *level);
+            } else {
+                view.button = button(&["进入"]).filter(|p| lobby_enter(pixels, *p));
+            }
+        }
+        return;
+    }
+
+    if let Some(wanted) = config.difficulty {
+        let mut rows = levels.iter().filter(|(level, _)| *level == wanted);
+        view.level_button = rows
+            .next()
+            .filter(|_| rows.next().is_none())
+            .and_then(|(_, line)| line.point);
+        if levels.len() == 1 && view.level != Some(wanted) {
+            view.level_button = unique(&["选择难度", "难度选择"]).and_then(|label| label.point);
+        }
+    }
+    view.panel = if selection {
+        Difficulty
+    } else if formation {
+        Formation
+    } else {
+        Lobby
+    };
+    view.button = match view.panel {
+        Lobby => button(&["出击准备"]),
+        Formation => {
+            let enter = button(&["进入", "进入10以太"]);
+            if let Some(LogicalPoint([x, y])) = enter
+                && x >= 825
+                && y >= 510
+                && labels
+                    .iter()
+                    .filter(|label| label.text.contains("以太"))
+                    .count()
+                    == 1
+                && (has("进入10以太")
+                    || unique(&["10以太", "以太10"])
+                        .and_then(|label| label.point)
+                        .is_some_and(|p| {
+                            p.0[1].abs_diff(y) <= 26
+                                && (35..=320).contains(&p.0[0].saturating_sub(x))
+                        }))
+            {
+                view.entry_cost = Some(ENTRY_AETHER);
+            }
+            enter
+        }
+        _ => None,
+    };
+}

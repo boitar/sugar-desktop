@@ -152,6 +152,56 @@ fn confirmed_treasury_does_not_take_unread_chest_as_visible() {
 }
 
 #[test]
+fn treasury_prioritizes_untried_visible_chests_and_caps_retries_per_slot() {
+    use sugar_core::{
+        InputCommand, LogicalPoint,
+        reward_flow::{TreasuryLayout, TreasuryWitness},
+    };
+    let mut events = RouteEvents::default();
+    let cfg = EventConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let view = EventEvidence {
+        treasury: Some(TreasuryWitness {
+            layout: TreasuryLayout::Live,
+            visible: [Some(false), Some(true), Some(true)],
+        }),
+        ..Default::default()
+    };
+    for (index, point) in [[874, 273], [1024, 344], [874, 273], [1024, 344]]
+        .into_iter()
+        .enumerate()
+    {
+        let sequence = index as u64 + 1;
+        let plan = events
+            .decide_treasury(
+                &ctx(sequence, sequence * 3_500, 1, PageId::Event),
+                &cfg,
+                &view,
+                Some(TransactionId(sequence)),
+            )
+            .unwrap();
+        let RuleDecision::Offer(spec) = plan.decision() else {
+            panic!("expected a visible chest");
+        };
+        assert_eq!(
+            *spec.input_command(),
+            InputCommand::Tap(LogicalPoint(point))
+        );
+    }
+    let exhausted = events
+        .decide_treasury(
+            &ctx(5, 17_500, 1, PageId::Event),
+            &cfg,
+            &view,
+            Some(TransactionId(5)),
+        )
+        .unwrap();
+    assert!(!matches!(exhausted.decision(), RuleDecision::Offer(_)));
+}
+
+#[test]
 fn an_unverified_static_event_without_a_safe_exit_defers_to_recovery() {
     let mut events = RouteEvents::default();
     let config = EventConfig {

@@ -142,6 +142,15 @@ impl LocalSettings {
         let _transaction = self.lock()?;
         let catalog = SettingsCatalog::new(assets).map_err(failure)?;
         match action {
+            "preview_plan" => {
+                if payload.get("id").is_some() {
+                    let profiles = self.profiles_in(&catalog)?;
+                    let profile = find(&profiles, profile_id(&payload)?)?;
+                    crate::runtime::preview_plan(profile.settings(), &catalog)
+                } else {
+                    crate::runtime::preview_plan(&self.active_in(&catalog)?, &catalog)
+                }
+            }
             "read_run_controls" => {
                 let active = self.active_in(&catalog)?;
                 Ok(json!({
@@ -202,12 +211,17 @@ impl LocalSettings {
                     }
                     "profile_save" => {
                         let name = required_text(&payload, "name")?;
-                        let mut snapshot = payload["settings"].clone();
-                        if payload["useActiveRunControls"] == true {
-                            RunControls::from(&self.active_in(&catalog)?).apply(&mut snapshot)?;
-                        }
-                        let profile = SettingsProfile::new(name, decode(&snapshot, &catalog)?)
-                            .map_err(failure)?;
+                        let settings = if payload["useActiveSettings"] == true {
+                            self.active_in(&catalog)?
+                        } else {
+                            let mut snapshot = payload["settings"].clone();
+                            if payload["useActiveRunControls"] == true {
+                                RunControls::from(&self.active_in(&catalog)?)
+                                    .apply(&mut snapshot)?;
+                            }
+                            decode(&snapshot, &catalog)?
+                        };
+                        let profile = SettingsProfile::new(name, settings).map_err(failure)?;
                         let id = if payload.get("id").is_some() {
                             require_confirmation(&payload)?;
                             let id = profile_id(&payload)?;
@@ -497,6 +511,157 @@ mod tests {
     }
 
     #[test]
+    fn s4_explicit_filters_survive_autosave_ds1_shop_and_navigation() {
+        use sugar_core::{
+            FrameSnapshot, GoalLedger, PageId, PageVisit, RuleContext,
+            route_handlers::RouteObservation, season_s4::DesireTarget, seasons::SeasonState,
+        };
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        for (named, manual, inherit) in [
+            (true, false, false),
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+            (false, true, false),
+        ] {
+            let mut payload = edit(&store, 1);
+            payload["values"]["c22"] = json!(1);
+            payload["values"]["c23"] = json!(0);
+            payload["values"]["c40"] = json!(0);
+            let season = &mut payload["seasonOptions"];
+            season["codexSeason"] = json!(4);
+            season["desireTypes"] = if manual { json!(["探寻"]) } else { json!([]) };
+            season["desireCards"] = if named {
+                json!(["战后分析"])
+            } else {
+                json!([])
+            };
+            season["desireInheritance"] = if inherit {
+                json!(["探寻", "探寻"])
+            } else {
+                json!([])
+            };
+            store.action(assets(), "save_script", payload).unwrap();
+            let active = LocalSettings::new(folder.path().into())
+                .active(assets())
+                .unwrap();
+            assert_eq!(active.season().desire_types.len(), usize::from(manual));
+            let code = SettingsProfile::new("S4", active)
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let imported = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+            assert_eq!(
+                imported.settings().season().desire_types.len(),
+                usize::from(manual)
+            );
+            let mut compiled = imported.settings().compile(&catalog, false).unwrap();
+            let cfg = &compiled.round.season;
+            assert!(match cfg.s4.target {
+                DesireTarget::Composition { .. } => inherit,
+                DesireTarget::Named { .. } => named && !inherit,
+                DesireTarget::Types(_) => !named && manual,
+                DesireTarget::None => !named && !manual,
+            });
+            let mut state = SeasonState::default();
+            assert_eq!(
+                state.desire_shop_target(cfg).map(|n| n.as_str()),
+                named.then_some("战后分析")
+            );
+            let mut route = RouteObservation::default();
+            state.configure_route(
+                &RuleContext {
+                    frame: FrameSnapshot::known(1, PageId::Route),
+                    visit: PageVisit(1),
+                    now_ms: 0,
+                    has_suspended: false,
+                },
+                cfg,
+                &Default::default(),
+                &GoalLedger::new(compiled.goals),
+                &mut compiled.round.routes,
+                &mut route,
+            );
+            assert_eq!(
+                route
+                    .map_signals
+                    .reward_weights
+                    .is_some_and(|w| w.desire > 0.0),
+                named || manual
+            );
+        }
+    }
+
+    #[test]
+    fn manual_takeover_settings_default_off_and_compile_after_ds1_round_trip() {
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let defaults = SugarSettings::defaults(&catalog).unwrap();
+        assert!(!defaults.run().octopus_pause_on_target);
+        assert!(!defaults.season().s5_pause_qualified_final_shop);
+        let mut payload = encode(&defaults).unwrap();
+        payload["runOptions"]["octopusPauseOnTarget"] = json!(true);
+        payload["seasonOptions"]["s5PauseQualifiedFinalShop"] = json!(true);
+        let active =
+            SugarSettings::decode_active(&serde_json::to_vec(&payload).unwrap(), &catalog).unwrap();
+        let code = SettingsProfile::new("手动接管", active)
+            .unwrap()
+            .export_ds1()
+            .unwrap();
+        let imported = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+        let compiled = imported.settings().compile(&catalog, false).unwrap();
+        assert!(compiled.round.octopus.pause_on_target);
+        assert!(compiled.round.season.s5.pause_qualified_final_shop);
+    }
+
+    #[test]
+    fn custom_route_weights_round_trip_for_general_seasons_and_s3_stages() {
+        use sugar_core::season_s3::S3Stage;
+
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let defaults = SugarSettings::defaults(&catalog).unwrap();
+        let mut payload = encode(&defaults).unwrap();
+        payload["runOptions"]["routeWeights"] = json!([5, 1, 30, 0, 80, 0, 0, 40]);
+        let (s1, s2, s5) = ([1; 8], [2; 8], [0; 8]);
+        payload["seasonOptions"]["routeWeights"] = json!({"1":s1, "2":s2, "5":s5});
+        payload["seasonOptions"]["s3"]["routeMode"] = json!("custom");
+        payload["seasonOptions"]["s3"]["simpleMode"] = json!(false);
+        payload["seasonOptions"]["s3"]["routeStyle"] = json!("stages");
+        payload["seasonOptions"]["s3"]["stageWeights"] =
+            json!({"huntOctopus":[70, 50, 0, 0, 15, 0, 0, 0]});
+        let decode = |payload: &Value| {
+            SugarSettings::decode_active(&serde_json::to_vec(payload).unwrap(), &catalog)
+        };
+        let settings = decode(&payload).unwrap();
+        let code = SettingsProfile::new("自定义路线", settings.clone())
+            .unwrap()
+            .export_ds1()
+            .unwrap();
+        let imported = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+        assert_eq!(imported.settings(), &settings);
+        let round = imported.settings().compile(&catalog, false).unwrap().round;
+        assert_eq!(
+            round.routes.map.general_weights,
+            Some([5, 1, 30, 0, 80, 0, 0, 40])
+        );
+        assert_eq!(
+            round.routes.map.season_weights,
+            [Some([1; 8]), Some([2; 8]), None, None, Some([0; 8])]
+        );
+        assert_eq!(
+            round.season.s3.stage_weights.get(&S3Stage::HuntOctopus),
+            Some(&[70, 50, 0, 0, 15, 0, 0, 0])
+        );
+
+        payload["runOptions"]["routeWeights"][0] = json!(101);
+        assert!(decode(&payload).is_err());
+        payload["runOptions"]["routeWeights"][0] = json!(0);
+        payload["seasonOptions"]["s3"]["stageWeights"]["huntOctopus"] = json!([2, 4]);
+        assert!(decode(&payload).is_err());
+    }
+
+    #[test]
     fn neutral_card_labels_keep_rarity_and_event_maps_without_gameplay_data() {
         let metadata = json!({
             "configured": {"环绕之光": {"rarity": "legend", "tag": "ds05"}},
@@ -577,6 +742,57 @@ mod tests {
         let decoded =
             SettingsProfile::import_ds1(code["code"].as_str().unwrap(), None, &catalog).unwrap();
         assert_eq!(json!(RunControls::from(decoded.settings())), controls);
+    }
+
+    #[test]
+    #[ignore = "requires local settings resources and catalogs"]
+    fn profile_page_can_snapshot_and_overwrite_the_latest_saved_settings() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        store.action(assets(), "save", edit(&store, 2)).unwrap();
+        let saved = store
+            .action(
+                assets(),
+                "profile_save",
+                json!({"name":"当前设置","useActiveSettings":true}),
+            )
+            .unwrap();
+        let id = saved["selected"].clone();
+        store.action(assets(), "save", edit(&store, 1)).unwrap();
+        let loaded = store
+            .action(assets(), "profile_load", json!({"id":id,"confirmed":true}))
+            .unwrap();
+        assert_eq!(loaded["settings"]["values"]["c2"], 2);
+        store.action(assets(), "save", edit(&store, 1)).unwrap();
+        let overwrite = json!({"id":id,"name":"当前设置","useActiveSettings":true});
+        assert!(
+            store
+                .action(assets(), "profile_save", overwrite.clone())
+                .is_err()
+        );
+        let mut overwrite = overwrite;
+        overwrite["confirmed"] = json!(true);
+        store.action(assets(), "profile_save", overwrite).unwrap();
+        let loaded = store
+            .action(assets(), "profile_load", json!({"id":id,"confirmed":true}))
+            .unwrap();
+        assert_eq!(loaded["settings"]["values"]["c2"], 1);
+    }
+
+    #[test]
+    #[ignore = "export default settings for the offline desktop UI replay"]
+    fn export_entry_ui_fixture() {
+        let dir = std::env::var_os("SUGAR_DASHBOARD_FIXTURE").unwrap();
+        let assets = Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let defaults = LocalSettings::new(temp.path().into())
+            .bootstrap(&assets)
+            .unwrap();
+        std::fs::write(
+            Path::new(&dir).join("entry-ui.json"),
+            serde_json::to_vec(&defaults).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]

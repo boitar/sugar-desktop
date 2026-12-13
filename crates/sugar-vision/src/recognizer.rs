@@ -117,12 +117,13 @@ pub struct Recognizer<'a> {
     entry: crate::entry_evidence::EntryDetector,
     event_ocr: crate::m3_evidence::EventOcrCatalog,
     item_catalog: crate::item_ocr::ItemCatalog,
+    pub(crate) combat_guide: crate::CombatGuide,
     power: Option<crate::power_evidence::PowerDetector>,
 }
 
 #[derive(Default)]
 pub struct Session {
-    rotation: Option<Rotation>,
+    pub(crate) rotation: Option<Rotation>,
     weak_fate: Option<(Rotation, u64)>,
     frame_serial: u64,
     rotation_probe: Option<(u16, Option<u16>, Rotation, u64)>,
@@ -161,6 +162,30 @@ fn rgb_is(pixels: Pixels<'_>, x: i32, y: i32, condition: impl Fn([i16; 3]) -> bo
     pixels
         .absolute(x, y)
         .is_some_and(|rgb| condition(rgb.map(i16::from)))
+}
+
+// CN interruption prompt: bright two-line error strip, hollow arrow and
+// underlined "点击屏幕". The identifier and background vary between errors.
+fn interrupt_prompt(pixels: Pixels<'_>) -> bool {
+    let light = |x, y| rgb_is(pixels, x, y, |rgb| rgb.into_iter().min().unwrap() >= 156);
+    let dark = |x, y| rgb_is(pixels, x, y, |rgb| rgb.into_iter().max().unwrap() < 140);
+    [120, 640, 1160]
+        .into_iter()
+        .all(|x| light(x, 315) && light(x, 405) && dark(x, 300) && dark(x, 418))
+        && [520, 640, 760].into_iter().all(|x| light(x, 672))
+        && (-6..=6).any(|dy| {
+            [(630, 614), (649, 614), (640, 620), (640, 633)]
+                .into_iter()
+                .all(|(x, y)| light(x, y + dy))
+                && dark(640, 628 + dy)
+                && dark(633, 617 + dy)
+        })
+        && [323, 380].into_iter().all(|top| {
+            (top..top + 18)
+                .step_by(2)
+                .any(|y| (500..780).filter(|&x| dark(x, y)).take(12).count() == 12)
+        })
+        && (0..4).all(|i| (645..662).any(|y| (600 + i * 21..618 + i * 21).any(|x| light(x, y))))
 }
 
 fn colors(
@@ -238,6 +263,11 @@ impl Recognizer<'static> {
 }
 
 impl<'a> Recognizer<'a> {
+    pub fn with_combat_guide(mut self, guide: crate::CombatGuide) -> Self {
+        self.combat_guide = guide;
+        self
+    }
+
     pub fn new(assets: &'a Assets, exclusion: Option<Rect>) -> Result<Self> {
         Self::compile(RecognitionAssets::Borrowed(assets), exclusion)
     }
@@ -294,6 +324,7 @@ impl<'a> Recognizer<'a> {
             entry,
             event_ocr,
             item_catalog,
+            combat_guide: Default::default(),
             power,
         })
     }
@@ -361,21 +392,30 @@ impl<'a> Recognizer<'a> {
                         "crystal-recharge-fixed-icons",
                     );
                 }
-                if crate::dice_evidence::recharge_dialog_visible(pixels)
-                    && ocr.supports(crate::OcrSite::CrystalDialog)
-                    && let Some(lines) = crate::crystal_evidence::read(pixels, ocr)
-                    && let Some(crystal) = crate::crystal_evidence::classify(&lines).crystal
-                {
+                if crate::dice_evidence::recharge_dialog_visible(pixels) {
+                    let crystal = ocr
+                        .supports(crate::OcrSite::CrystalDialog)
+                        .then(|| crate::crystal_evidence::read(pixels, ocr))
+                        .flatten()
+                        .and_then(|lines| crate::crystal_evidence::classify(&lines).crystal);
                     let mut result = Recognition::page(
                         39,
                         Some(12),
                         pixels,
                         "时之发条充能",
-                        "crystal-recharge-ocr",
+                        if crystal.is_some() {
+                            "crystal-recharge-ocr"
+                        } else {
+                            "crystal-recharge-fixed-panel"
+                        },
                     );
                     result.crystal_spend =
                         Some(if crate::dice_evidence::recharge_cancel_visible(pixels) {
-                            crystal
+                            crystal.unwrap_or_else(|| {
+                                self.dice_detector()
+                                    .and_then(|dice| dice.recharge_cancel_point(pixels))
+                                    .map_or(CrystalSpend::ConfirmOnly, CrystalSpend::Cancel)
+                            })
                         } else {
                             CrystalSpend::ConfirmOnly
                         });
@@ -541,6 +581,9 @@ impl<'a> Recognizer<'a> {
     }
     pub(crate) fn rule_mask(&self, pixels: Pixels<'_>, name: &str, cut: u8, strict: bool) -> bool {
         self.mask(pixels, name, cut, strict)
+    }
+    pub(crate) fn rule_mask_at_y(&self, pixels: Pixels<'_>, name: &str, cut: u8, dy: i32) -> bool {
+        pixels.mask(self.points(name), cut, 0, dy, true)
     }
     pub(crate) fn rule_checkpoint(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<i32> {
         if pixels
@@ -728,13 +771,24 @@ impl<'a> Recognizer<'a> {
                         _ => {}
                     }
                 }
-                evidence.graph.set_tile(
-                    to,
-                    kind.map(|kind| MapTile {
-                        kind,
-                        reward: badges,
-                    }),
-                );
+                let tile = kind.map(|kind| MapTile {
+                    kind,
+                    reward: badges,
+                });
+                evidence.graph.set_tile(to, tile);
+                if let Some(tile) = tile {
+                    evidence.set_badge(
+                        to,
+                        crate::auxiliary::compact_badge(
+                            pixels,
+                            &self.assets,
+                            config.season,
+                            phase,
+                            to,
+                            tile,
+                        ),
+                    );
+                }
             }
         }
         Some(evidence)
@@ -1254,9 +1308,13 @@ impl<'a> Recognizer<'a> {
     }
 
     fn story(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<String> {
+        let arrow = self.points("STORY_CONTINUE_ARROW");
         if colors(pixels, self.defined_colors("STORY_CONTINUE_FOOTER"), 0, 0) != Some(true)
             || eval.top_season_mark() != Some(1)
-            || !layout(pixels, self.points("STORY_CONTINUE_ARROW"), &[])
+            // As the arrow bobs its horizontal stroke blends down to ~160.
+            // Keep the full silhouette, fixed x and footer for these fainter frames.
+            || !(layout(pixels, arrow, &[])
+                || (-8..=8).any(|dy| pixels.mask(arrow, 150, 0, dy, true)))
         {
             return None;
         }
@@ -1447,9 +1505,13 @@ impl<'a> Recognizer<'a> {
                             );
                         }
                         let markers = mask_array([[850, 663, 1], [1005, 665, 1]]);
+                        // A card title can scroll under the single actor marker.
+                        // Prefer the full list header and let its own rule pick the subtype.
                         if page == 26
-                            && pixels.mask(&markers, 205, 0, 0, true)
-                            && layout(pixels, self.points("UPDATED_DIVINE_CARD_LIST"), &[])
+                            && (eval.matches_group("赋予闪光卡牌界面颜色") == Some(true)
+                                || eval.matches_group("触发闪光卡牌界面颜色") == Some(true)
+                                || pixels.mask(&markers, 205, 0, 0, true)
+                                    && layout(pixels, self.points("UPDATED_DIVINE_CARD_LIST"), &[]))
                         {
                             Some(false)
                         } else {
@@ -1515,6 +1577,9 @@ impl<'a> Recognizer<'a> {
             }
         }
         if !overlay_incomplete {
+            if interrupt_prompt(pixels) {
+                return Recognition::page(8, None, pixels, "游戏错误提示", "interrupt-tap");
+            }
             if let Some(story) = self.story(pixels, &mut eval) {
                 return Recognition::page(4, Some(0), pixels, "剧情全景", "story-continue-arrow")
                     .mark("storyContinue", json!(story));
@@ -1631,13 +1696,19 @@ impl<'a> Recognizer<'a> {
             .into_iter()
             .enumerate()
             .filter_map(|(i, x)| {
-                (colors(
-                    pixels,
-                    [220, 324, 530].map(|y| [x, y, 138, 51, 95, 28]),
-                    0,
-                    0,
-                ) == Some(true))
-                .then_some(i)
+                // Both vertical borders turn pink. Require a whole edge on
+                // exactly one card, even when the other edge is obscured.
+                [x, x + 275]
+                    .into_iter()
+                    .any(|edge| {
+                        colors(
+                            pixels,
+                            [220, 324, 530].map(|y| [edge, y, 138, 51, 95, 28]),
+                            0,
+                            0,
+                        ) == Some(true)
+                    })
+                    .then_some(i)
             })
             .collect::<Vec<_>>();
         Some(
@@ -1760,7 +1831,6 @@ impl<'a> Recognizer<'a> {
             }
         }
         if (exit || layout(pixels, self.points("SAFETY_EXIT_ICON_DIM"), &guards))
-            && (!exit || config.season == Some(5))
             && meditation_disabled(pixels, config.locale.as_deref())
         {
             return Some(

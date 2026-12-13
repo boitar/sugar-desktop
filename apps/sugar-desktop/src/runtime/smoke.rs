@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::Read,
     path::Path,
     path::PathBuf,
     time::{Duration, Instant},
@@ -19,13 +20,17 @@ use sugar_core::{
 };
 
 use super::{Config, GoalLedger, Observer, Prepared, RgbaFrame, prepare};
-use crate::{platform::PlatformStore, settings::LocalSettings};
+use crate::{
+    platform::{DesktopPreferences, PlatformStore},
+    settings::LocalSettings,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SmokeInput {
     legacy_settings: Value,
     legacy_ds1: String,
+    desktop_preferences: Option<DesktopPreferences>,
     frames: Vec<FrameCase>,
 }
 
@@ -54,10 +59,15 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
     );
     let data = workspace.path().join(id);
     fs::create_dir(&data)?;
-    fs::write(
-        data.join("desktop.json"),
-        br#"{"adb_path":"adb","complete_rounds":2}"#,
-    )?;
+    let custom_models = input
+        .desktop_preferences
+        .as_ref()
+        .and_then(|prefs| prefs.ocr_directory.clone());
+    let desktop_preferences = match input.desktop_preferences {
+        Some(prefs) => serde_json::to_vec(&prefs)?,
+        None => br#"{"adb_path":"adb","complete_rounds":2}"#.to_vec(),
+    };
+    fs::write(data.join("desktop.json"), desktop_preferences)?;
     let legacy = serde_json::to_vec(&input.legacy_settings)?;
     let active = data.join("settings.json");
     fs::write(&active, &legacy)?;
@@ -71,8 +81,9 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         "the packaged runtime asset was not selected"
     );
     ensure!(
-        prefs.ocr_directory == Some(directory.join("models/ppocr")),
-        "portable model discovery failed"
+        prefs.ocr_directory
+            == Some(custom_models.unwrap_or_else(|| directory.join("models/ppocr"))),
+        "OCR did not select the expected model directory"
     );
     ensure!(
         view["ocr"]["state"] == "ready",
@@ -84,7 +95,7 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         .context("missing model verification details")?;
     ensure!(
         files.len() == 4 && files.iter().all(|file| file["status"] == "verified"),
-        "models did not all pass the pinned hashes"
+        "models did not all pass SHA-256 verification"
     );
     ensure!(
         prefs.complete_rounds == 2,
@@ -166,7 +177,7 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         asset_path,
         active_settings.clone(),
         prefs.models().map_err(anyhow::Error::msg)?,
-        prefs.complete_rounds,
+        prefs.run_limit(),
     )
     .map_err(anyhow::Error::msg)?;
     ensure!(
@@ -201,6 +212,8 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         let bitmap = image::open(case.path)?.into_rgba8();
         let (width, height) = bitmap.dimensions();
         let frame = RgbaFrame::from_capture(bitmap.into_raw(), width, height)?;
+        prepared.rules.combat.strategy = sugar_core::combat::Strategy::Yuki;
+        prepared.rules.combat.priority = sugar_core::combat::Priority::Tactical;
         connection_frame.get_or_insert_with(|| frame.clone());
         let start = Instant::now();
         let observed = prepared.observer.observe(
@@ -217,6 +230,29 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
         let page = observed.diagnosis.frame.page;
         let rules = observed.rules;
         let read = match page {
+            PageId::Battle => {
+                let view = &rules.common.battle.combat;
+                let plan = sugar_core::combat::plan(view, prepared.rules.combat);
+                json!({
+                    "ap": view.ap,
+                    "hand_count": view.hand_count,
+                    "auto": view.auto,
+                    "enemy_counts": view.enemy_counts,
+                    "team_vitals": view.team_vitals,
+                    "enemy_vitals": view.enemy_vitals,
+                    "tactics": view.tactics.map(|tactic| tactic.label()),
+                    "hand_labels": rules.battle_hand.iter().enumerate().map(|(slot, label)| json!({
+                        "name": label.name,
+                        "catalogOwner": label.catalog_owner,
+                        "portraitOwner": label.portrait_owner,
+                        "ownerMarker": view.owner_markers[slot].map(|point| point.0),
+                    })).collect::<Vec<_>>(),
+                    "suggested_slot": match plan {
+                        sugar_core::combat::Plan::Play { index, .. } => Some(index + 1),
+                        _ => None,
+                    },
+                })
+            }
             PageId::CodexSlot => {
                 json!({"map":rules.codex.slot_details.map,"element":rules.codex.slot_details.element})
             }
@@ -237,15 +273,28 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
                     })
                     .transpose()?;
                 json!({"identity":format!("{:?}",rules.route.event.identity),"event":rules.route.event.event_id.map(|id|id.as_str().to_owned()),
+                "stage":rules.route.event.stage.map(|id|id.as_str().to_owned()),
                 "options":rules.route.event.options.iter().map(|option|option.key.as_str()).collect::<Vec<_>>(),
                 "verified_fixed_choice":fixed_choice,"fixed_action":fixed_action})
             }
+            PageId::Shop => json!({
+                "credits": rules.route.shop.credits,
+                "shelf_names": rules.shop_item_names.each_ref().map(|name| name.as_ref().map(GoalName::as_str)),
+            }),
+            PageId::Dice | PageId::Confirmation | PageId::NetworkDialog
+                if observed.diagnosis.frame.flags.crystal_spend.is_some() =>
+            {
+                let point = replay_tap(
+                    &prepared,
+                    observed.diagnosis.frame,
+                    &rules,
+                    ActionTag::CrystalCancel,
+                )?;
+                json!({"crystal_cancel": point})
+            }
             PageId::Confirmation
-                if rules
-                    .common
-                    .modal
-                    .settlement_skip_validation_confirm
-                    .is_some() =>
+                if rules.common.modal.ocr_meaning
+                    == Some(sugar_core::modal::ModalMeaning::SettlementSkipValidation) =>
             {
                 let point = replay_tap(
                     &prepared,
@@ -343,7 +392,7 @@ async fn replay_connection(
     *manager.session.lock().await = Some(session);
     manager.disconnect().await.map_err(anyhow::Error::msg)?;
     let path = logs.join("runtime.jsonl");
-    let connection = tokio::time::timeout(Duration::from_secs(3), async {
+    let mut connection = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             if let Some(record) = fs::read_to_string(&path).ok().and_then(|raw| {
                 raw.lines()
@@ -368,5 +417,40 @@ async fn replay_connection(
             && data["ocrBackend"] == backend,
         "unexpected replay connection metadata: {connection}"
     );
+    // The smoke workspace is isolated. This exercises the actual writer,
+    // archive barrier and cleanup without touching installed user logs.
+    let diagnostics = logs
+        .parent()
+        .context("logs have no parent")?
+        .join("diagnostics");
+    let zip = manager
+        .export_logs(diagnostics)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let mut archive = zip::ZipArchive::new(fs::File::open(&zip)?)?;
+    let mut bundled = String::new();
+    archive
+        .by_name("runtime.jsonl")?
+        .read_to_string(&mut bundled)?;
+    ensure!(
+        bundled.lines().any(|line| {
+            serde_json::from_str::<Value>(line).is_ok_and(|record| record == connection)
+        }),
+        "connection log was not included in ZIP"
+    );
+    let cleared = manager.clear_logs().await.map_err(anyhow::Error::msg)?;
+    ensure!(
+        cleared > 0 && !path.exists() && zip.is_file(),
+        "temporary log cleanup failed"
+    );
+    ensure!(
+        !manager.collection_enabled(),
+        "collection must default to off"
+    );
+    manager.set_collection_enabled(true);
+    ensure!(manager.collection_enabled(), "collection did not start");
+    manager.set_collection_enabled(false);
+    connection["logTools"] =
+        json!({"exported":true,"clearedFiles": cleared, "collectionOffByDefault": true});
     Ok(connection)
 }

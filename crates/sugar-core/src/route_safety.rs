@@ -256,7 +256,7 @@ impl RouteSafety {
                 Some(true) => match self.rest(ctx, cfg, view) {
                     Rest::Tap => {
                         self.stage = Stage::Training;
-                        return offer(ActionTag::Navigate, REST, Completion::Advanced);
+                        return offer(ActionTag::SafetyRest, REST, Completion::Advanced);
                     }
                     Rest::Wait => return RuleDecision::Idle,
                     Rest::Skip => skip_rest = view.rest_unavailable.is_none(),
@@ -270,14 +270,14 @@ impl RouteSafety {
         if self.stage == Stage::Training {
             self.stage = Stage::FinalRest;
             if cfg.train && !cfg.collecting {
-                return offer(ActionTag::Navigate, TRAIN, Completion::Departed);
+                return offer(ActionTag::SafetyTrain, TRAIN, Completion::Departed);
             }
         }
         if !skip_rest {
             match self.rest(ctx, cfg, view) {
                 Rest::Tap => {
                     self.stage = Stage::Exit;
-                    return offer(ActionTag::Navigate, REST, Completion::Advanced);
+                    return offer(ActionTag::SafetyRest, REST, Completion::Advanced);
                 }
                 Rest::Wait => return RuleDecision::Idle,
                 Rest::Skip => {}

@@ -9,8 +9,6 @@ body { font-size: 15px; line-height: 1.5; }
 .nav-tabs button[aria-selected="true"] { font-weight: 650; }
 .nav-tabs button[aria-selected="true"]::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; border-radius: 2px 2px 0 0; background: var(--primary); }
 .nav-tabs button:focus-visible { outline-offset: -2px; }
-#profiles-open { flex: none; white-space: nowrap; }
-#profiles-open[aria-selected="true"] { background: var(--hover); }
 .content { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 12px 16px; scroll-padding-top: 12px; }
 .form-section { min-width: 0; }
 .section-columns { display: grid; align-items: start; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
@@ -20,6 +18,14 @@ body { font-size: 15px; line-height: 1.5; }
 #page-preferences .panel > div:not(:first-of-type) > h2 { margin-top: 14px; }
 .strategy-side { display: grid; gap: 10px; min-width: 0; }
 .grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 12px; }
+#shop-fields .field, #common-strategy .field, #equipment-policy .field { grid-template-columns: 9.25em minmax(0, 1fr); }
+@media (min-width: 676px) {
+  /* Keep the long S3 editor in its own column. */
+  #page-preferences .section-columns:has(#s3-route-style) { gap: 10px 14px; }
+  .strategy-side:has(#s3-route-style) { display: contents; }
+  .strategy-side:has(#s3-route-style) .season-panel { grid-column: 2; grid-row: 1 / span 3; }
+}
+#reward-checks { display: grid; grid-template-columns: minmax(0, 1fr); }
 .field { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr); align-items: center; gap: 9px; min-height: 41px; min-width: 0; padding-block: 4px; border-bottom: 1px solid var(--line); }
 .field label { font-size: 15px; overflow-wrap: anywhere; }
 .wide { grid-column: 1 / -1; }
@@ -32,8 +38,8 @@ body { font-size: 15px; line-height: 1.5; }
 }
 button.select { padding-right: 22px; }
 button.select::after { content: ""; position: absolute; right: 9px; top: calc(50% - 4px); width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1px 1px 0; transform: rotate(45deg); }
-:is(.select, .equipment-summary, #profiles-code):hover { background: var(--hover); }
-:is(.select, .equipment-summary, #profiles-code):focus { border-color: var(--focus); }
+:is(.select, .equipment-summary):hover { background: var(--hover); }
+:is(.select, .equipment-summary):focus { border-color: var(--focus); }
 .mode-picker { display: flex; gap: 3px; margin-bottom: 4px; padding: 3px; border: 1px solid var(--line); border-radius: 7px; background: var(--rail); }
 .mode-picker button { flex: 1; min-height: 29px; padding: 3px 7px; border: 0; border-radius: 4px; background: transparent; color: var(--muted); }
 .mode-picker button:hover { color: var(--text); }
@@ -120,7 +126,9 @@ button.select::after { content: ""; position: absolute; right: 9px; top: calc(50
 #s3-custom-policy .field { grid-template-columns: minmax(5.5em, .9fr) minmax(0, 1.2fr); }
 #s3-custom-policy h3 { margin: 12px 0 2px; font-size: 13px; }
 .s3-strategy-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-block: 5px; }
-#route-editor[data-staged="true"] .equipment-columns { grid-template-columns: minmax(0, 1fr); }
+#route-editor[data-weighted="true"] .equipment-columns { grid-template-columns: minmax(0, 1fr); }
+.route-weight-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+.route-weight-row input { width: 80px; padding: 5px 8px; text-align: right; }
 #route-order, #season-route-order, #destiny-order { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .destiny-effect, .affix-effect { color: var(--muted); font-size: 14px; }
 .destiny-effect { display: block; white-space: pre-line; margin-top: 2px; }
@@ -129,16 +137,8 @@ button.select::after { content: ""; position: absolute; right: 9px; top: calc(50
 .affix-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; }
 .affix-line .affix-effect { grid-column: 1 / -1; margin: -4px 0 8px; }
 .affix-line .btn, .affix-heading .btn { padding-inline: 7px; }
-#page-profiles > .panel { max-width: 750px; margin-inline: auto; }
-.profile-row { display: grid; grid-template-columns: 77px minmax(0, 1fr); align-items: center; gap: 8px; margin-bottom: 9px; }
-.profile-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 15px; }
-.profile-confirm, .profile-code { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--line); }
-.profile-confirm .actions, .profile-code .profile-actions { margin-top: 8px; }
-.profile-count { margin-left: 6px; color: var(--muted); font: 12px var(--mono); font-variant-numeric: tabular-nums; }
-.profile-code label { display: block; margin-bottom: 4px; }
-#profiles-code { width: 100%; min-height: 70px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--control); font: 12px/1.5 var(--mono); font-variant-numeric: tabular-nums; resize: vertical; }
-.profile-feedback { margin-top: 12px; }
-.panel .profile-error { color: var(--error); }
+.profile-confirm { margin-top: 12px; padding-top: 9px; border-top: 1px solid var(--line); }
+.profile-confirm .actions { margin-top: 8px; }
 .neutral-goals { padding-block: 7px; }
 .neutral-goal-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; align-items: end; gap: 6px 8px; padding: 7px 0 10px; border-bottom: 1px solid var(--line); }
 .neutral-goal-row > .field { display: block; min-height: 0; border: 0; }
@@ -151,11 +151,16 @@ button.select::after { content: ""; position: absolute; right: 9px; top: calc(50
 @media (max-width: 460px) {
   .nav { gap: 6px; min-height: 44px; padding-inline: 9px; }
   .nav-tabs { gap: 8px; }
-  .nav-tabs button, #profiles-open { font-size: 11px; }
-  #profiles-open { padding-inline: 6px; }
+  .nav-tabs button { font-size: 11px; }
   .footer, .content { padding-inline: 9px; }
   .panel { padding: 10px; }
   .event-columns { grid-template-columns: minmax(0, 1fr); height: auto; }
   .event-columns .equipment-list { min-height: 100px; max-height: 190px; }
   .profile-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+#mode-picker button { white-space: nowrap; font-weight: 600; padding-inline: 4px; }
+#page-start.standalone .section-columns { grid-template-columns: minmax(0, 620px); justify-content: center; }
+#sortie-fields { margin: 16px 0 0; border: 0; padding: 0; min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+#sortie-fields :is(.check, p) { grid-column: 1 / -1; margin: 0; }
+#sortie-fields #battle-limit-error { color: var(--error-text); }

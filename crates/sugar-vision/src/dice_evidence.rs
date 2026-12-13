@@ -81,6 +81,17 @@ impl DiceDetector {
             .any(|stage| stage.id == DiceStage::InsufficientHourglass && stage.matches(pixels))
     }
 
+    pub(crate) fn recharge_cancel_point(&self, pixels: Pixels<'_>) -> Option<LogicalPoint> {
+        recharge_cancel_visible(pixels)
+            .then(|| {
+                self.0
+                    .iter()
+                    .find(|stage| stage.id == DiceStage::InsufficientHourglass)
+            })
+            .flatten()
+            .map(|stage| stage.point)
+    }
+
     pub fn read(
         &self,
         pixels: Pixels<'_>,

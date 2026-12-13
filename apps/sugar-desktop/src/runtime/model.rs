@@ -1,4 +1,8 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    borrow::Cow,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -7,11 +11,13 @@ use sugar_core::route_map::{RouteNode, RoutePick};
 use sugar_core::route_survey::SurveyPoint;
 use sugar_core::route_survey_runtime::{RouteChart, RouteDecision, RouteDecisionState};
 use sugar_core::{
-    ActionTag, DeliveryReport, EngineStep, GearSlot, GoalKind, PageId, PauseReason,
-    ReceiptEvidence, Recovery, WaitReason,
+    ActionTag, DeliveryReport, EngineStep, GoalLedger, PageId, PauseReason, ReceiptEvidence,
+    Recovery, WaitReason,
 };
 use sugar_driver::InstanceInfo;
-use sugar_runner::{Diagnosis, RunEvent, RunState, RunStatus};
+use sugar_runner::{Diagnosis, InputRejection, RunEvent, RunState, RunStatus, SceneTransition};
+
+use super::plan::{GoalRow, PlanView, goal_rows};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +81,8 @@ impl ControlAction {
 #[serde(rename_all = "camelCase")]
 pub struct ControlRequest {
     pub action: ControlAction,
+    #[serde(default)]
+    pub battle: sugar_core::combat::CombatConfig,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -135,6 +143,7 @@ fn action_label(action: ActionTag) -> &'static str {
         RewardCodexProvisional => "领取过渡法典",
         CodexGodConfirm => "确认神之介入",
         Navigate => "页面操作",
+        ShopRefresh => "刷新商店货架",
         HomeOpen => "打开游戏入口",
         BranchEntry => "进入分支",
         LoginEnter => "登录游戏",
@@ -155,6 +164,7 @@ fn action_label(action: ActionTag) -> &'static str {
         GearEngravingSkip => "跳过装备刻印",
         Reconnect => "断线重连",
         CloseNotice => "关闭提示",
+        CloseInterrupt => "关闭游戏错误提示",
         CloseAnnouncement => "关闭公告",
         CloseCardDetail => "关闭卡牌详情",
         FlashEffectSkip => "跳过闪光",
@@ -177,10 +187,12 @@ fn action_label(action: ActionTag) -> &'static str {
         BossSelect => "选择首领",
         EventTitleReveal => "展开事件标题",
         EventChoice => "选择事件选项",
-        EventFallbackConfirm => "确认当前事件选项",
+        EventConfirm | EventFallbackConfirm => "确认当前事件选项",
         EventBadge => "选择事件奖励",
         SafetyShopProbe => "查看安全区商店",
         SafetyMeditation => "开始冥想",
+        SafetyRest => "安全区休息",
+        SafetyTrain => "安全区训练",
         SafetyGoldFlash => "选择金色闪光",
         MeditationConfirm => "确认冥想",
         StorageContinue => "处理存储数据",
@@ -205,7 +217,7 @@ fn action_label(action: ActionTag) -> &'static str {
         CodexReplace => "替换法典",
         FlashPresetConfirm => "确认预设闪光",
         CopyPresetConfirm => "确认复制",
-        CopyPresetSelect => "选择要复制的卡牌",
+        CopyPreviewClose => "关闭复制预览",
         FlashListRecovery => "重新打开闪光列表",
         BorrowedFlashSkip => "跳过借位闪光",
         ClinicCancel => "取消金币治疗",
@@ -217,14 +229,27 @@ fn action_label(action: ActionTag) -> &'static str {
         DismissModal => "处理确认弹窗",
         PopupPreference => "勾选不再显示",
         ClinicOpen => "打开治疗界面",
+        ClinicConsult => "免费咨询",
+        WorkshopProcess => "加工记忆",
+        WorkshopChange => "打开记忆更换",
+        MemoryRefresh => "刷新记忆",
+        MaskRefresh => "刷新面具或刻印",
+        PromiseConfirm => "确认约定",
         ClinicSelectPatient => "选择治疗角色",
         BattleCardChoice => "选择战斗卡牌",
         ExplorationResultContinue => "继续探索结算",
         CollapseTreat => "治疗崩溃角色",
         CollapseContinue => "继续处理崩溃提示",
         BattleStart => "开始战斗",
+        BattleAuto => "切换游戏自律",
+        BattleSpeed => "开启战斗加速",
+        BattlePlay => "打出手牌",
+        BattleEndTurn => "结束回合",
+        SortieOpen => "进入出击",
+        SortieDifficulty => "选择出击难度",
+        SortieStart => "开始出击",
+        SortieContinue => "继续出击",
         EnemyInfoClose => "关闭怪物简介",
-        ResetRound => "重置本轮",
         EventCopyReceipt => "核实事件复制",
         MaskConfirm => "确认面具",
         MaskEngravingConfirm => "确认面具刻印",
@@ -235,19 +260,7 @@ fn action_label(action: ActionTag) -> &'static str {
         SelectCard => "选择卡牌",
         Scroll => "滑动列表",
         HoldSwipe => "长按滑动",
-        ReleaseTouch => "释放触点",
     }
-}
-
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GoalRow {
-    label: String,
-    kind: String,
-    total: u32,
-    remaining: u32,
-    acquired: u32,
-    unavailable: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -468,7 +481,8 @@ impl From<&RouteChart> for RuntimeRouteChart {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RuntimeDecision {
-    pub text: &'static str,
+    pub text: Cow<'static, str>,
+    pub domain: Option<&'static str>,
     pub waiting: bool,
     pub action: Option<String>,
     pub event: Option<RuntimeEventDecision>,
@@ -497,7 +511,8 @@ impl RuntimeDecision {
             },
             EngineStep::Act(intent) => {
                 return Self {
-                    text: action_label(intent.action),
+                    text: action_label(intent.action).into(),
+                    domain: None,
                     waiting: false,
                     action: Some(format!("{:?}", intent.action)),
                     event,
@@ -513,7 +528,8 @@ impl RuntimeDecision {
             },
         };
         Self {
-            text,
+            text: text.into(),
+            domain: None,
             waiting: matches!(
                 step,
                 EngineStep::Wait(_)
@@ -532,7 +548,9 @@ impl RuntimeDecision {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {
+    pub battle: Option<sugar_runner::BattleReport>,
     pub state: &'static str,
+    pub collection_enabled: bool,
     pub session_id: Option<String>,
     pub session_start_unix_us: Option<u64>,
     pub resource_sha256: Option<String>,
@@ -544,8 +562,20 @@ pub struct RuntimeSnapshot {
     pub delay_multiplier: Option<u8>,
     pub page_id: Option<u16>,
     pub page_name: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene_transition: Option<SceneTransition>,
     pub proof: Option<String>,
     pub frame_ms: Option<f64>,
+    pub completed_rounds: u64,
+    pub consecutive_rounds: u16,
+    pub consecutive_limit: u16,
+    pub qualified_saves: u16,
+    pub qualified_limit: u16,
+    pub plan: Option<PlanView>,
+    #[serde(skip)]
+    pub(super) goal_source: Option<Arc<GoalLedger>>,
+    #[serde(skip)]
+    pub statistics: sugar_runner::StatisticsSnapshot,
     pub checkpoint: f64,
     pub quotas: Quotas,
     pub goals: Vec<GoalRow>,
@@ -572,6 +602,8 @@ impl Default for RuntimeSnapshot {
     fn default() -> Self {
         Self {
             state: "idle",
+            collection_enabled: false,
+            battle: None,
             session_id: None,
             session_start_unix_us: None,
             resource_sha256: None,
@@ -583,8 +615,17 @@ impl Default for RuntimeSnapshot {
             delay_multiplier: None,
             page_id: None,
             page_name: None,
+            scene_transition: None,
             proof: None,
             frame_ms: None,
+            completed_rounds: 0,
+            consecutive_rounds: 0,
+            consecutive_limit: 0,
+            qualified_saves: 0,
+            qualified_limit: 0,
+            plan: None,
+            goal_source: None,
+            statistics: sugar_runner::StatisticsSnapshot::default(),
             checkpoint: 0.0,
             quotas: Quotas::default(),
             goals: Vec::new(),
@@ -610,11 +651,14 @@ impl RuntimeSnapshot {
     pub(super) fn use_diagnosis(&mut self, diagnosis: &Diagnosis, elapsed_ms: Option<f64>) {
         let page = diagnosis.frame.page;
         self.page_id = Some(page.raw());
-        self.page_name = Some(match diagnosis.proof.as_deref() {
-            Some("crystal-recharge-fixed-icons") => "时之发条充能",
-            Some("extra-reward-disabled") => "战利品验证卡已用完",
-            _ => page_name(page),
-        });
+        self.scene_transition = diagnosis.transition;
+        self.page_name = Some(transition_name(diagnosis.transition).unwrap_or(
+            match diagnosis.proof.as_deref() {
+                Some("crystal-recharge-fixed-icons") => "时之发条充能",
+                Some("extra-reward-disabled") => "战利品验证卡已用完",
+                _ => page_name(page),
+            },
+        ));
         self.proof.clone_from(&diagnosis.proof);
         self.frame_ms = elapsed_ms;
         self.preview_sequence = Some(diagnosis.frame.sequence);
@@ -662,6 +706,7 @@ impl RuntimeSnapshot {
     }
 
     pub(super) fn use_runner(&mut self, status: &RunStatus) {
+        self.battle.clone_from(&status.battle);
         self.state = match status.state {
             RunState::Idle => "idle",
             RunState::Running => "running",
@@ -675,13 +720,35 @@ impl RuntimeSnapshot {
             self.route_chart = status.route_chart.as_ref().map(RuntimeRouteChart::from);
             self.route_chart_source = status.route_chart.clone();
         }
+        self.completed_rounds = status.completed_rounds;
+        self.consecutive_rounds = status.consecutive_rounds;
+        self.consecutive_limit = status.consecutive_limit;
+        self.qualified_saves = status.qualified_saves;
+        self.qualified_limit = status.qualified_limit;
+        self.plan = Some(PlanView::from_live(&status.plan, &status.ledger));
+        self.statistics.clone_from(&status.statistics);
         self.checkpoint = status.checkpoint;
         self.quotas = Quotas {
             remove: status.quotas.remove,
             copy: status.quotas.copy,
         };
-        self.goals = goal_rows(status);
-        self.pause = status.pause.map(pause_label);
+        if self
+            .goal_source
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &status.ledger))
+        {
+            self.goals = goal_rows(&status.ledger);
+            self.goal_source = Some(Arc::clone(&status.ledger));
+        }
+        self.pause = match status.pause {
+            Some(PauseReason::RunComplete)
+                if status.qualified_limit > 0
+                    && status.qualified_saves >= status.qualified_limit =>
+            {
+                Some("已留到指定份数的达标存档")
+            }
+            _ => status.pause.map(pause_label),
+        };
         self.pending = status.pending.iter().copied().map(Into::into).collect();
         if let Some(diagnosis) = status.diagnosis.as_ref() {
             self.use_diagnosis(diagnosis, status.frame_ms);
@@ -695,52 +762,6 @@ fn frame_crystal_state(diagnosis: &Diagnosis) -> Option<&'static str> {
         Some(sugar_core::CrystalSpend::ConfirmOnly) => Some("noSafeCancel"),
         None => None,
     }
-}
-
-fn goal_rows(status: &RunStatus) -> Vec<GoalRow> {
-    [
-        GoalKind::Gear(GearSlot::Weapon),
-        GoalKind::Gear(GearSlot::Armor),
-        GoalKind::Gear(GearSlot::Accessory),
-        GoalKind::Engraving,
-        GoalKind::Card,
-        GoalKind::Memory,
-        GoalKind::Mask,
-        GoalKind::MaskEngraving,
-        GoalKind::Desire,
-        GoalKind::Taboo,
-    ]
-    .into_iter()
-    .flat_map(|kind| {
-        let Some(item) = status.ledger.item(kind) else {
-            return Vec::new();
-        };
-        if kind == GoalKind::Card {
-            let cards = status.ledger.card_progress();
-            if !cards.is_empty() {
-                return cards
-                    .into_iter()
-                    .map(|(name, total, remaining)| GoalRow {
-                        label: name.as_str().to_owned(),
-                        kind: "Card".into(),
-                        total,
-                        remaining,
-                        acquired: total.saturating_sub(remaining),
-                        unavailable: item.unavailable(),
-                    })
-                    .collect();
-            }
-        }
-        vec![GoalRow {
-            label: item.label().to_owned(),
-            kind: format!("{kind:?}"),
-            total: item.total(),
-            remaining: item.remaining(),
-            acquired: item.total().saturating_sub(item.remaining()),
-            unavailable: item.unavailable(),
-        }]
-    })
-    .collect()
 }
 
 pub(super) fn pause_label(reason: PauseReason) -> &'static str {
@@ -758,11 +779,27 @@ pub(super) fn pause_label(reason: PauseReason) -> &'static str {
         PauseReason::RecoveryExhausted => "恢复次数已用尽",
         PauseReason::CounterExhausted => "操作计数达到上限",
         PauseReason::RunComplete => "已完成目标",
+        PauseReason::QualifiedPlanUnavailable => {
+            "当前法典无法满足停止条件，请检查终点和必达目标，或停止后调整设置"
+        }
+        PauseReason::BattleTakeover => "需要手动接管，请查看战斗详情",
+        PauseReason::BattleComplete => "已离开本场战斗，后续由你操作",
+        PauseReason::SortieComplete => "已达到出击次数",
+        PauseReason::OctopusTargetFound => "已刷出指定章鱼装备，请手动接管",
+        PauseReason::S5QualifiedFinalShop => "S5 存档已达标，已在最终首领前商店暂停，请手动接管",
     }
 }
 
-fn page_name(page: PageId) -> &'static str {
-    const NAMES: [&str; 74] = [
+fn transition_name(transition: Option<SceneTransition>) -> Option<&'static str> {
+    transition.map(|phase| match phase {
+        SceneTransition::Identifying => "正在识别画面",
+        SceneTransition::PageChange => "画面切换中",
+        SceneTransition::Battle => "战斗画面切换中",
+    })
+}
+
+pub(super) fn page_name(page: PageId) -> &'static str {
+    const NAMES: [&str; 75] = [
         "加载",
         "确认弹窗",
         "网络提示",
@@ -770,7 +807,7 @@ fn page_name(page: PageId) -> &'static str {
         "未知画面",
         "主页",
         "主页入口",
-        "公告",
+        "提示",
         "道具回执",
         "探索入口",
         "探索入口",
@@ -837,8 +874,16 @@ fn page_name(page: PageId) -> &'static str {
         "首领选择",
         "隧道地图",
         "展开地图",
+        "独立出击",
     ];
     NAMES[usize::from(page.raw() - 1)]
+}
+
+#[cfg(test)]
+#[test]
+fn notices_and_announcements_have_distinct_names() {
+    assert_eq!(page_name(PageId::Notice), "提示");
+    assert_eq!(page_name(PageId::Announcement), "公告");
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -864,6 +909,80 @@ pub(super) fn epoch_us() -> u64 {
         .unwrap_or_default()
 }
 
+fn decision_frame(diagnosis: &Diagnosis) -> Value {
+    let timing = diagnosis.timing.as_deref();
+    let evidence = diagnosis.evidence.as_deref().filter(|value| {
+        value.get("modalDecision").is_some()
+            || value.get("noticeDecision").is_some()
+            || value.get("equipmentReason").is_some()
+            || value.get("combatReason").is_some()
+            || value["kind"] == "story"
+            || value["kind"] == "mask"
+    });
+    json!({
+        "sequence": diagnosis.frame.sequence,
+        "decisionDomain": diagnosis.last_decision.as_ref()
+            .filter(|decision| decision.sequence == diagnosis.frame.sequence)
+            .map(|decision| decision.domain.label()),
+        "pageId": diagnosis.frame.page.raw(),
+        "subtype": diagnosis.frame.subtype,
+        "proof": diagnosis.proof,
+        "frameAgeMs": timing.and_then(|timing| timing.decision_end_us.map(|end| {
+            end.saturating_sub(timing.capture_end_us) as f64 / 1_000.0
+        })),
+        "evidence": evidence,
+    })
+}
+
+pub(super) fn gateway_reason(diagnosis: Option<&Diagnosis>) -> Option<&str> {
+    let evidence = diagnosis?.evidence.as_deref()?;
+    evidence["modalDecision"]["reason"]
+        .as_str()
+        .or_else(|| evidence["noticeDecision"]["reason"].as_str())
+        .or_else(|| evidence["equipmentReason"].as_str())
+}
+
+pub(super) fn mask_action(
+    step: &EngineStep,
+    diagnosis: Option<&Diagnosis>,
+) -> Option<(&'static str, String)> {
+    let EngineStep::Act(intent) = step else {
+        return None;
+    };
+    let frame = diagnosis?;
+    let label = match (frame.frame.page, intent.action) {
+        (PageId::MaskOffer, ActionTag::MaskRefresh) => "刷新面具本体",
+        (PageId::MaskEngraving, ActionTag::MaskRefresh) => "刷新面具刻印",
+        (PageId::MaskOffer, ActionTag::SkipReward) => "跳过面具本体",
+        (PageId::MaskEngraving, ActionTag::SkipReward) => "跳过面具刻印",
+        _ => return None,
+    };
+    let mut parts = vec![label.to_owned()];
+    if let Some(scene) = frame.evidence.as_deref().filter(|s| s["kind"] == "mask") {
+        if let Some(actor) = match scene["targetActor"].as_str() {
+            Some("Top") => Some("上位"),
+            Some("Middle") => Some("中位"),
+            Some("Bottom") => Some("下位"),
+            _ => None,
+        } {
+            parts.push(actor.into());
+        }
+        if let Some(name) = scene["name"].as_str() {
+            parts.push(name.into());
+        }
+        if let Some(reason) = scene["maskReason"].as_str() {
+            parts.push(reason.into());
+        }
+        if let Some(remaining) = scene["refreshRemaining"].as_u64() {
+            parts.push(format!("操作前剩{remaining}次"));
+        } else if scene["refreshAvailable"].is_boolean() || intent.action == ActionTag::MaskRefresh
+        {
+            parts.push("剩余次数未看清".into());
+        }
+    }
+    Some((label, parts.join(" · ")))
+}
+
 impl RuntimeEvent {
     pub(super) fn new(kind: &'static str, detail: impl Into<String>, data: Value) -> Self {
         Self {
@@ -882,16 +1001,28 @@ impl RuntimeEvent {
                 frame_ms,
             } => (
                 "status",
-                format!("识别到 {}", page_name(diagnosis.frame.page)),
+                if diagnosis.frame.page == PageId::MaskEngraving
+                    && let Some(name) = diagnosis
+                        .evidence
+                        .as_ref()
+                        .and_then(|e| e["maskCredited"].as_str())
+                {
+                    format!("核实穿戴 · 面具「{name}」已到账")
+                } else if let Some(name) = transition_name(diagnosis.transition) {
+                    name.into()
+                } else {
+                    format!("识别到 {}", page_name(diagnosis.frame.page))
+                },
                 json!({
                     "pageId": diagnosis.frame.page.raw(),
                     "subtype": diagnosis.frame.subtype,
                     "sequence": diagnosis.frame.sequence,
                     "quality": format!("{:?}", diagnosis.frame.quality),
+                    "sceneTransition": diagnosis.transition,
                     "rotation": diagnosis.input_rotation.map(|rotation| format!("{rotation:?}")),
                     "proof": diagnosis.proof,
                     "frameMs": frame_ms,
-                    "maskEvidence": if matches!(diagnosis.frame.page, PageId::MaskOffer | PageId::MaskEngraving) { diagnosis.evidence.as_deref() } else { None },
+                    "maskEvidence": diagnosis.evidence.as_deref().filter(|e| e["kind"] == "maskBodyNotice" || e["kind"] == "mask" || e["maskCredited"].is_string()),
                     "routeEvidence": if diagnosis.frame.page == PageId::Route { diagnosis.evidence.as_deref() } else { None },
                 }),
             ),
@@ -902,19 +1033,73 @@ impl RuntimeEvent {
             ),
             RunEvent::InputRejected { attempt, reason } => (
                 "decision",
-                "动作送达前被拦截".into(),
+                match &reason {
+                    InputRejection::ForeignForeground => "前台是其他应用，动作未发出",
+                    InputRejection::ForegroundUnavailable => "无法核实游戏前台，动作未发出",
+                    InputRejection::ForegroundProbe(
+                        sugar_driver::DriverError::DeadlineExceeded,
+                    ) => "前台检查超时，请检查模拟器的 ADB 连接",
+                    InputRejection::ForegroundProbe(_) => "前台核验失败，动作未发出",
+                    InputRejection::StaleFrame => "画面已过期，重新看图",
+                    _ => "动作送达前被拦截",
+                }
+                .into(),
                 json!({"attemptId": attempt.0.to_string(), "reason": format!("{reason:?}")}),
             ),
-            RunEvent::Decision(EngineStep::Act(intent), event, route) => {
+            RunEvent::Decision(ref step @ EngineStep::Act(ref intent), event, route, diagnosis) => {
                 let action = format!("{:?}", intent.action);
-                let action_name = action_label(intent.action);
+                let mask = mask_action(step, diagnosis.as_deref());
+                let action_name = if let Some((label, _)) = &mask {
+                    *label
+                } else if intent.action == ActionTag::UnknownSafeTap && intent.visit.0 == 0 {
+                    "启动时轻点唤出菜单"
+                } else {
+                    action_label(intent.action)
+                };
+                let modal = diagnosis
+                    .as_deref()
+                    .and_then(|frame| frame.evidence.as_deref());
+                let fallback_detail = || {
+                    modal
+                        .filter(|evidence| evidence["shopPaidRefreshText"] == true)
+                        .filter(|evidence| {
+                            matches!(&intent.input, sugar_core::InputCommand::Tap(point)
+                            if evidence["safeCancelPoint"] == json!(point.0))
+                        })
+                        .and_then(|evidence| {
+                            evidence["modalDecision"]["shopOwnership"]["blockers"]
+                                .as_array()
+                                .filter(|blockers| !blockers.is_empty())
+                        })
+                        .map_or_else(
+                            || action_name.into(),
+                            |blockers| {
+                                format!(
+                                    "取消付费刷新 · {}",
+                                    blockers
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join("、")
+                                )
+                            },
+                        )
+                };
+                let reason = gateway_reason(diagnosis.as_deref());
+                let detail = reason
+                    .or_else(|| mask.as_ref().map(|(_, text)| text.as_str()))
+                    .map_or_else(fallback_detail, str::to_owned);
                 (
                     "action",
-                    action_name.into(),
+                    detail,
                     json!({
                         "attemptId": intent.attempt.0.to_string(),
                         "transactionId": intent.transaction.map(|id| id.0.to_string()),
                         "action": action, "actionName": action_name, "input": format!("{:?}", intent.input),
+                        "pageVisit": intent.visit.0,
+                        "gatewayReason": reason,
+                        "maskDetail": mask.map(|(_,text)|text),
+                        "frame": diagnosis.as_deref().map(decision_frame),
                         "event": event.as_deref().map(RuntimeEventDecision::from),
                         "route": route.as_deref().map(RuntimeRouteDecision::from),
                     }),
@@ -933,17 +1118,36 @@ impl RuntimeEvent {
                     json!({"attemptId": attempt.0.to_string(), "report": format!("{report:?}")}),
                 )
             }
-            RunEvent::Decision(EngineStep::HoldForUser(reason), ..) => (
+            RunEvent::Decision(EngineStep::HoldForUser(reason), _, _, diagnosis) => (
                 "pause",
-                pause_label(reason).into(),
-                json!({"reason": format!("{reason:?}")}),
+                if let Some(detail) = diagnosis.as_deref().and_then(Diagnosis::combat_reason) {
+                    format!("需要手动接管 · {detail}")
+                } else {
+                    gateway_reason(diagnosis.as_deref())
+                        .unwrap_or_else(|| pause_label(reason))
+                        .into()
+                },
+                json!({"reason": format!("{reason:?}"), "frame": diagnosis.as_deref().map(decision_frame)}),
             ),
-            RunEvent::Decision(EngineStep::Collected(evidence), ..) => (
-                "receipt",
-                "交易已核实".into(),
-                json!(PendingReceipt::from(evidence)),
-            ),
-            RunEvent::Decision(EngineStep::Recover(intent), event, _)
+            RunEvent::Decision(EngineStep::Collected(evidence), _, _, diagnosis) => {
+                let reason = gateway_reason(diagnosis.as_deref());
+                let mut data = json!(PendingReceipt::from(evidence));
+                if let Some(reason) = reason {
+                    data["gatewayReason"] = json!(reason);
+                }
+                let detail = if let Some(name) = diagnosis
+                    .as_ref()
+                    .and_then(|d| d.evidence.as_ref())
+                    .and_then(|e| e["maskCredited"].as_str())
+                {
+                    data["maskCredited"] = json!(name);
+                    format!("面具到账 · {name}")
+                } else {
+                    reason.unwrap_or("交易已核实").into()
+                };
+                ("receipt", detail, data)
+            }
+            RunEvent::Decision(EngineStep::Recover(intent), event, _, diagnosis)
                 if matches!(
                     intent.reason,
                     Recovery::Watchdog | Recovery::StaticUnknown | Recovery::RepeatedPageLoop
@@ -952,28 +1156,51 @@ impl RuntimeEvent {
                 let event_reason = event.as_ref().and_then(|event| event.recovery_reason);
                 (
                     "watchdog",
-                    if intent.reason == Recovery::RepeatedPageLoop {
-                        "检测到页面反复往返，尝试脱困".into()
-                    } else {
-                        event_reason.unwrap_or("检测到流程停滞").into()
-                    },
-                    json!({"reason": format!("{:?}", intent.reason), "eventReason": event_reason}),
+                    event_reason
+                        .unwrap_or(match intent.reason {
+                            Recovery::RepeatedPageLoop => "检测到页面反复往返，尝试脱困",
+                            Recovery::StaticUnknown
+                                if diagnosis
+                                    .as_ref()
+                                    .and_then(|d| d.timing.as_ref())
+                                    .is_some_and(|timing| timing.page_visit == Some(0)) =>
+                            {
+                                "启动后持续未识别到可操作画面，尝试脱困"
+                            }
+                            Recovery::StaticUnknown => "画面持续无法识别，尝试脱困",
+                            _ => "检测到流程停滞，尝试脱困",
+                        })
+                        .into(),
+                    json!({
+                        "reason": format!("{:?}", intent.reason),
+                        "ticket": intent.ticket.map(|ticket| ticket.0.to_string()),
+                        "eventReason": event_reason,
+                        "frame": diagnosis.as_deref().map(decision_frame),
+                    }),
                 )
             }
             RunEvent::RecoveryFinished {
                 ticket,
                 succeeded,
                 retry_scheduled,
+                handler_available,
             } => (
                 "watchdog",
                 if succeeded {
                     "游戏恢复已提交，等待新画面".into()
                 } else if retry_scheduled {
                     "本次恢复未完成，进入退避后继续重试".into()
+                } else if !handler_available {
+                    "没有可用的自动恢复动作，已暂停".into()
                 } else {
                     "恢复已中止，等待人工操作".into()
                 },
-                json!({"ticket": ticket.0.to_string(), "succeeded": succeeded, "retryScheduled": retry_scheduled}),
+                json!({
+                    "ticket": ticket.0.to_string(),
+                    "succeeded": succeeded,
+                    "retryScheduled": retry_scheduled,
+                    "handlerAvailable": handler_available,
+                }),
             ),
             RunEvent::CaptureFailed(error) => (
                 "error",

@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use sugar_core::{
-    ActionIntent, ActionTag, DeliveryReport, EngineEvent, EngineStep, GoalLedger, InputCommand,
+    ActionIntent, ActionTag, DeliveryReport, EngineEvent, EngineStep, EventQuotas, GoalActor,
+    GoalConfig, GoalFact, GoalKind, GoalLedger, GoalReceipt, GoalSection, InputCommand,
     LogicalPoint, PageId,
-    round::Round,
+    round::{Round, RoundConfig},
     settings::{SettingsCatalog, SugarSettings},
 };
 use sugar_ocr_onnx::{ModelConfig, ModelHashes};
@@ -22,6 +23,68 @@ fn frame(path: impl AsRef<Path>) -> RgbaFrame {
     let image = image::open(path).unwrap().into_rgba8();
     let (width, height) = image.dimensions();
     RgbaFrame::from_capture(image.into_raw(), width, height).unwrap()
+}
+
+#[test]
+#[ignore = "requires the private real safety-area frame and local runtime assets"]
+fn safety_meditation_uses_right_anchored_credit_ocr_when_digits_are_unread() {
+    use sugar_vision::{Crop, OcrProvider, OcrResult, OcrSite, Rect};
+
+    struct AnchoredCredits;
+
+    impl OcrProvider for AnchoredCredits {
+        fn supports(&self, site: OcrSite) -> bool {
+            site == OcrSite::ShopCredits
+        }
+
+        fn recognize(&self, site: OcrSite, crop: Crop<'_>) -> Option<OcrResult> {
+            assert_eq!(site, OcrSite::ShopCredits);
+            assert_eq!(
+                crop.rect(),
+                Rect {
+                    x: 938,
+                    y: 20,
+                    w: 66,
+                    h: 36
+                }
+            );
+            Some(OcrResult::Number(1_881))
+        }
+    }
+
+    let mut screen = image::open(fixture("SUGAR_SHOP_SAFETY"))
+        .unwrap()
+        .into_rgba8();
+    for y in 20..56 {
+        for x in 800..1004 {
+            screen.put_pixel(x, y, image::Rgba([42, 37, 37, 255]));
+        }
+    }
+    for (x, y) in [(900, 25), (899, 30), (904, 38)] {
+        screen.put_pixel(x, y, image::Rgba([245, 200, 100, 255]));
+    }
+    let image = RgbaFrame::new(screen.into_raw()).unwrap();
+    let mut observer = LiveObserver::load(
+        fixture("SUGAR_SHOP_ASSETS"),
+        Config::default(),
+        AnchoredCredits,
+        None,
+    )
+    .unwrap();
+    let mut config = RoundConfig::default();
+    config.routes.safety.prefer_meditation = true;
+    config.routes.safety.meditation_minimum = 1_500;
+    let goals = GoalLedger::new(GoalConfig {
+        actor: GoalActor::Middle,
+        section: GoalSection::FullFlow,
+        opening_chapter: false,
+        linked_s3: false,
+        targets: Vec::new(),
+        quotas: EventQuotas::default(),
+    });
+    let observed = observer.observe(&image, 1, &config, &goals).unwrap();
+    assert_eq!(observed.diagnosis.frame.page, PageId::Safety);
+    assert_eq!(observed.rules.route.safety.meditation_credits, Some(1_881));
 }
 
 fn setup(
@@ -95,7 +158,13 @@ fn advance(
     seq: u64,
 ) -> Option<ActionIntent> {
     let observed = observer
-        .observe(image, seq, &round.config, &round.goals)
+        .observe_with_confirmation_hint(
+            image,
+            seq,
+            &round.config,
+            &round.goals,
+            round.can_skip_confirmation_ocr(seq * 250),
+        )
         .unwrap();
     assert_eq!(observed.diagnosis.frame.page, page);
     match round
@@ -110,6 +179,44 @@ fn advance(
             Some(action)
         }
         _ => None,
+    }
+}
+
+#[test]
+#[ignore = "requires local CN shop and gold flash frames"]
+fn real_shop_return_replays_gold_and_ordinary_safety_images_without_route_metadata() {
+    use sugar_core::route_safety::GoldFlash;
+
+    let shop = frame(fixture("SUGAR_SHOP_SHELF"));
+    let samples = fixture("SUGAR_SAFETY_SAMPLES");
+    for (file, has_gold) in [
+        ("000077-000002.png", true),
+        ("20261114-cloud-normal-385.png", false),
+        ("20261114-cloud-normal-519.png", false),
+    ] {
+        let (mut observer, mut round) = setup(|_| {});
+        assert!(round.config.routes.safety.enabled);
+        let image = frame(samples.join(file));
+        for seq in 1..=2 {
+            assert!(advance(&mut observer, &mut round, &shop, PageId::Shop, seq).is_none());
+        }
+        let seen = observer
+            .observe(&image, 3, &round.config, &round.goals)
+            .unwrap();
+        let GoldFlash::Present(point) = seen.rules.route.safety.gold else {
+            assert!(!has_gold, "{file} did not detect a gold marker");
+            let ordinary = (3..30)
+                .find_map(|seq| advance(&mut observer, &mut round, &image, PageId::Safety, seq))
+                .unwrap();
+            assert_ne!(ordinary.action, ActionTag::SafetyGoldFlash, "{file}");
+            continue;
+        };
+        assert!(has_gold, "gold false positive on {file}: {point:?}");
+        let pickup = (3..30)
+            .find_map(|seq| advance(&mut observer, &mut round, &image, PageId::Safety, seq))
+            .unwrap();
+        assert_eq!(pickup.action, ActionTag::SafetyGoldFlash);
+        assert_eq!(pickup.input, InputCommand::Tap(point));
     }
 }
 
@@ -144,20 +251,68 @@ fn target_card_on_real_shelf_opens_the_matching_detail() {
 }
 
 #[test]
+#[ignore = "requires the private real shop shelf and validated local PP-OCR models"]
+fn real_shelf_with_completed_card_quota_leaves_without_preview_or_free_refresh() {
+    let (mut observer, mut round) = for_card(32);
+    let shelf = frame(fixture("SUGAR_SHOP_SHELF"));
+    let observed = observer
+        .observe(&shelf, 0, &round.config, &round.goals)
+        .unwrap();
+    assert_eq!(
+        observed.rules.route.shop.refresh_price,
+        Some(sugar_core::route_shop::RefreshPrice::Free)
+    );
+    let target = observed.rules.shop_item_names[3]
+        .clone()
+        .expect("OCR reads fourth shelf name");
+    assert!(round.goals.wants(GoalKind::Card, Some(&target)));
+    assert!(
+        observed.rules.shop_item_names[..3]
+            .iter()
+            .flatten()
+            .any(|name| name != &target)
+    );
+    let (seq, preview) = (1..12)
+        .find_map(|seq| {
+            advance(&mut observer, &mut round, &shelf, PageId::Shop, seq)
+                .map(|action| (seq, action))
+        })
+        .expect("OCR should skip other shelf names and open the matching fourth slot");
+    assert_eq!(preview.action, ActionTag::ShopOpen);
+    assert_eq!(
+        preview.input,
+        InputCommand::Tap(LogicalPoint::new(830, 599))
+    );
+    let actor = round.goals.actor();
+    assert!(
+        round
+            .goals
+            .receive(GoalReceipt {
+                id: "offline-last-shop-target".into(),
+                fact: GoalFact::Card(target),
+                confirmed: true,
+                actor: Some(actor),
+            })
+            .unwrap()
+    );
+    assert!(!round.goals.wants(GoalKind::Card, None));
+    assert!(
+        round.config.routes.shop.neutral_target,
+        "the saved initial setting is still enabled"
+    );
+    let action = (seq + 1..seq + 12)
+        .find_map(|seq| advance(&mut observer, &mut round, &shelf, PageId::Shop, seq))
+        .expect("a completed shelf should leave");
+    assert_eq!(action.action, ActionTag::LeaveShop);
+}
+
+#[test]
 #[ignore = "requires the private real shop frames and validated local PP-OCR models"]
 fn repeated_free_refresh_dialog_then_unchanged_shelf_leaves() {
     let (mut observer, mut round) = for_card(0); // a card absent from this shelf
     let shelf = frame(fixture("SUGAR_SHOP_SHELF"));
     let dialog = frame(fixture("SUGAR_SHOP_FREE_DIALOG"));
-    let confirm = observer
-        .observe(&dialog, 0, &round.config, &round.goals)
-        .unwrap()
-        .rules
-        .route
-        .shop
-        .free_refresh_confirm
-        .expect("free refresh text and its visible confirm button");
-    assert!((800..=900).contains(&confirm.0[0]) && (440..=470).contains(&confirm.0[1]));
+    let confirm = LogicalPoint::new(843, 454);
     let mut on_dialog = false;
     let mut refreshes = 0;
     let mut confirms = 0;
@@ -292,7 +447,7 @@ fn light_engraving_target_skips_unrelated_dark_shelf_item() {
     } else {
         assert!(matches!(
             first.action,
-            ActionTag::Navigate | ActionTag::LeaveShop
+            ActionTag::ShopRefresh | ActionTag::LeaveShop
         ));
     }
 }

@@ -65,6 +65,10 @@ pub struct FrameTiming {
     pub attempt_id: Option<u64>,
     pub outcome: &'static str,
     pub decision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_domain: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<&'static str>,
 }
 
 impl FrameTiming {
@@ -109,6 +113,11 @@ pub struct InputTiming {
     pub transaction_id: Option<u64>,
     pub page_visit: u64,
     pub action: String,
+    pub logical_input: String,
+    pub source_page_id: Option<u16>,
+    pub source_proof: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<&'static str>,
     pub dispatch_start_us: u64,
     pub foreground_start_us: Option<u64>,
     pub foreground_end_us: Option<u64>,
@@ -116,4 +125,8 @@ pub struct InputTiming {
     pub report_us: u64,
     pub report: String,
     pub crossed_delivery_boundary: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejection: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_error: Option<String>,
 }

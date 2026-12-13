@@ -311,5 +311,5 @@ fn paid_desire_requires_an_exact_shop_title() {
     view.paid_ready = Some(true);
     let confirm = decide(&mut state, 650, &view);
     assert_eq!(tag(&confirm), Some(ActionTag::PaidRewardConfirm));
-    assert!(confirm.commit.desire_purchase);
+    assert!(confirm.commit.shop_purchase);
 }

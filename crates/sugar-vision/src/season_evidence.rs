@@ -70,7 +70,9 @@ impl Recognizer<'_> {
                 ],
             );
         }
-        if matches!(page, Some(PageId::Unknown | PageId::ExpandedMap)) {
+        if matches!(page, Some(PageId::Unknown | PageId::ExpandedMap))
+            || (page == Some(PageId::NetworkDialog) && result.frame.subtype == Some(0))
+        {
             let candidates = [
                 pixels,
                 image.view(pixels.rotation.other(), pixels.exclusion),
@@ -194,7 +196,10 @@ impl Recognizer<'_> {
                     );
                 }
             }
-            if let Some(Asset::Desire(data)) = self.rule_assets().entries.get("desire_data.json")
+            if let Some(kind) = route.event.reflected_desire {
+                evidence.s4.reflected = Some(kind);
+            } else if let Some(Asset::Desire(data)) =
+                self.rule_assets().entries.get("desire_data.json")
                 && result.frame.subtype == Some(3)
                 && glyph_name(pixels, area(18, 142, 50, 50), &data.event_badge, title_ink)
                     == Some("reflected")
@@ -268,11 +273,14 @@ impl Recognizer<'_> {
                     }
                     Some(DesireStage::Manifest | DesireStage::Inherit) => view.skip_ready,
                     Some(DesireStage::Receipt) => {
+                        // A named receipt can appear as a notice before its level fades in.
+                        // Leave the level check and its deadline to the receipt owner.
                         view.close_ready
-                            && view
-                                .receipt
-                                .as_ref()
-                                .is_some_and(|card| card.kind.is_some() && card.level.is_some())
+                            && view.receipt.as_ref().is_some_and(|card| {
+                                card.kind.is_some()
+                                    && (card.level.is_some()
+                                        || (page == Some(PageId::Notice) && card.name.is_some()))
+                            })
                     }
                     None => false,
                 };
@@ -447,6 +455,12 @@ fn linked(white: &impl Fn(i32, i32) -> bool, x: i32, y: i32, target: i32) -> boo
         >= 16
 }
 
+pub(crate) fn desire_actor_available(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
+    pixels
+        .absolute(560, 161 + actor * 160)
+        .map(|[r, g, b]| r >= 190 && g >= 95 && r.saturating_sub(b) >= 65)
+}
+
 fn read_desire(
     pixels: Pixels<'_>,
     data: &Desire,
@@ -457,17 +471,26 @@ fn read_desire(
         (DesireStage::Manifest, "manifest", area(570, 72, 140, 25)),
         (DesireStage::Inherit, "inherit", area(511, 91, 260, 28)),
         (DesireStage::Offer, "offer", area(171, 655, 151, 29)),
+        // Returning from the three-card manifest adds a Back button and
+        // moves "查看欲望协同" right. Card and recipient coordinates stay put.
+        (DesireStage::Offer, "offer", area(367, 655, 151, 29)),
         (DesireStage::Receipt, "receipt", area(573, 62, 135, 39)),
     ];
     let stage = captions.into_iter().find_map(|(stage, caption, rect)| {
         (glyph_name(pixels, rect, &data.pages, white) == Some(caption)).then_some(stage)
     });
     let skip = [(856, 650), (879, 688), (928, 650)].map(|(x, y)| pixels.absolute(x, y));
+    // The translucent Skip button drops to 232 on dark offer backgrounds.
+    let skip_min = if stage == Some(DesireStage::Offer) {
+        230
+    } else {
+        235
+    };
     let mut evidence = S4Evidence {
         stage,
         skip_ready: skip
             .iter()
-            .all(|sample| sample.is_some_and(|c| c.into_iter().all(|v| v >= 235))),
+            .all(|sample| sample.is_some_and(|c| c.into_iter().all(|v| v >= skip_min))),
         skip_obscured: skip.iter().any(Option::is_none),
         confirm_ready: confirm_ready(pixels),
         ..S4Evidence::default()
@@ -484,9 +507,7 @@ fn read_desire(
                     .absolute(544, 163 + shift)
                     .zip(pixels.absolute(1150, 215 + shift))
                     .map(|(a, b)| selected(a) && selected(b));
-                evidence.actor_available[index] = pixels
-                    .absolute(560, 161 + shift)
-                    .map(|[r, g, b]| r >= 190 && g >= 95 && r.saturating_sub(b) >= 65);
+                evidence.actor_available[index] = desire_actor_available(pixels, index as i32);
             }
         }
         Some(DesireStage::Manifest) => {
@@ -942,7 +963,7 @@ fn glyph_score(
     let target = Glyph::from_json(model)?;
     Some(similarity(&sample, &target, 0.88, 0.06))
 }
-fn glyph_name<'a>(
+pub(crate) fn glyph_name<'a>(
     pixels: Pixels<'_>,
     rect: Rect,
     rows: &'a [Value],

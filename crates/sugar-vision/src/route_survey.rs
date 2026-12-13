@@ -22,22 +22,40 @@ impl Recognizer<'_> {
         image: &RgbaFrame,
         result: &Recognition,
         season: Option<i64>,
-    ) -> Option<MapView> {
+        session: &mut crate::Session,
+    ) -> Option<(MapView, sugar_core::Rotation)> {
+        let page = PageId::from_raw(result.frame.page_id)?;
+        let weak = page == PageId::NetworkDialog && result.frame.subtype == Some(0);
         if result.frame.incomplete
-            || !matches!(
-                PageId::from_raw(result.frame.page_id),
-                Some(PageId::Unknown | PageId::ExpandedMap)
-            )
+            || !(weak || matches!(page, PageId::Unknown | PageId::ExpandedMap))
         {
             return None;
         }
         let pixels = self.rule_pixels(image, result);
-        read_route_survey(pixels, season).or_else(|| {
-            read_route_survey(
-                image.view(pixels.rotation.other(), pixels.exclusion),
-                season,
-            )
-        })
+        for candidate in [
+            pixels,
+            image.view(pixels.rotation.other(), pixels.exclusion),
+        ] {
+            let Some(view) = read_route_survey(candidate, season) else {
+                continue;
+            };
+            if weak
+                && (crate::m3_evidence::standard_confirmation_footer(candidate)
+                    || !view.links.values().any(|targets| !targets.is_empty()))
+            {
+                return None;
+            }
+            // Do not carry an upside-down dialog probe into the next frame.
+            if weak {
+                session.rotation = Some(candidate.rotation);
+            }
+            let rotation = match candidate.rotation {
+                crate::Rotation::Normal => sugar_core::Rotation::Normal,
+                crate::Rotation::Reversed => sugar_core::Rotation::Reversed,
+            };
+            return Some((view, rotation));
+        }
+        None
     }
 }
 

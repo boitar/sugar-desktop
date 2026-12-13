@@ -12,13 +12,13 @@ use crate::{
     reward_cards::CardsConfig,
     reward_equipment::EquipmentConfig,
     reward_handlers::RecipientConfig,
-    round::RoundConfig,
+    round::{RoundConfig, SeasonRunCohort},
     route_events::{EventConfig, EventOptionId, EventStageId, OpeningPolicy, RewardKind},
     route_handlers::{GearRouteProfile, GearRouteProfiles, RouteConfig},
     route_map::{FloorProgress, MapConfig, RouteNode, RouteOrderMode},
     route_safety::SafetyConfig,
     route_shop::ShopConfig,
-    rules_common::{CheckpointEnd, ClinicMode, CommonConfig},
+    rules_common::{ClinicMode, CommonConfig},
     season_s1::S1Config,
     season_s3::{
         S3Config, S3Gate, S3RouteStyle, S3ServiceTiming, S3ShopOrder, S3Stage as RuntimeStage,
@@ -30,9 +30,9 @@ use crate::{
 
 use super::{
     AffixFamily, CollectionTarget, ControlValues, DesireType, EQUIP, EventPriority, GoalAction,
-    Locale, OctopusExit, OpeningEvent, Result, RewardOrder, S3RouteMode, S3Stage, SavedBoss,
-    ServiceTiming, SettingsCatalog, SettingsError, ShopOrder, StageStyle, SugarSettings,
-    desire_type, row_name, table,
+    Locale, OpeningEvent, Result, RewardOrder, S3RouteMode, S3Stage, SavedBoss, ServiceTiming,
+    SettingsCatalog, SettingsError, ShopOrder, StageStyle, SugarSettings, desire_type, row_name,
+    table,
 };
 
 #[derive(Clone, Debug)]
@@ -65,7 +65,6 @@ impl SugarSettings {
     ) -> Result<CompiledSettings> {
         let controls = self.controls();
         let run = self.run();
-        let season = self.season();
         let chapter = self.chapter(catalog);
         let actor = actor(controls);
         let collecting = allow_collection && run.collection_mode;
@@ -119,25 +118,300 @@ impl SugarSettings {
                     .map_err(|_| SettingsError::Invalid("gear targets"))?,
             );
         }
+        let active = self.season_run_cohort(
+            catalog,
+            chapter.effective,
+            collecting,
+            any_octopus,
+            strict_octopus,
+        )?;
+        targets.extend(active.targets.iter().cloned());
+        let season_cohorts = if chapter.season_chapter {
+            Vec::new()
+        } else {
+            [None, Some(1), Some(3), Some(4), Some(5)]
+                .into_iter()
+                .map(|element| {
+                    if element == chapter.effective {
+                        Ok(active.clone())
+                    } else {
+                        self.season_run_cohort(
+                            catalog,
+                            element,
+                            collecting,
+                            any_octopus,
+                            strict_octopus,
+                        )
+                    }
+                })
+                .collect::<Result<_>>()?
+        };
+        let continue_after = collecting || run.continue_after_qualified;
+        let common = CommonConfig {
+            debug: run.debug,
+            reconnect: true,
+            clinic: if controls.index(27) == 2 {
+                ClinicMode::Gold
+            } else {
+                ClinicMode::Disabled
+            },
+            extra_reward: run.claim_extra_rewards && !collecting,
+            save_cleared_runs: run.save_cleared_runs && !collecting,
+            ..Default::default()
+        };
+        let entry = EntryConfig {
+            enabled: true,
+            chapter: if chapter.season_chapter {
+                Chapter::Season
+            } else {
+                Chapter::Zero
+            },
+            mode: if controls.index(24) == 0 {
+                TeamMode::Normal
+            } else {
+                TeamMode::Nightmare
+            },
+            reconnect: ReconnectPolicy::Immediate,
+            difficulty: if self.season.use_current_difficulty {
+                SeasonDifficulty::Current
+            } else {
+                SeasonDifficulty::Index(controls.index(23))
+            },
+            continue_after_goal: continue_after,
+            ..Default::default()
+        };
+        let profiles = route_profiles(catalog);
+        let aliases = profiles.aliases.clone();
+        let general_priority = if collecting {
+            if collect_events {
+                routes(&[7, 2, 4, 3, 0, 5, 1, 6])
+            } else {
+                routes(&[4, 7, 2, 3, 0, 5, 1, 6])
+            }
+        } else {
+            routes(&run.route_priority)
+        };
+        let reward_order = if collecting {
+            [
+                EventPriority::Credits,
+                EventPriority::Flash,
+                EventPriority::Copy,
+                EventPriority::Reflash,
+                EventPriority::Remove,
+            ]
+        } else {
+            self.event_reward_priority
+        };
+        let route_config = RouteConfig {
+            map: MapConfig {
+                farming: true,
+                route_order: general_priority,
+                general_weights: run.route_weights,
+                season_weights: std::array::from_fn(|index| {
+                    self.season.route_weights.get(&(index as u8 + 1)).copied()
+                }),
+                route_element: chapter.event_season,
+                use_saved_order: true,
+                collection: collecting,
+                capture_event_titles: collect_events
+                    || run.action_evidence && run.event_evidence.unwrap_or(true),
+                debug: run.debug,
+                ..Default::default()
+            },
+            event: EventConfig {
+                enabled: true,
+                debug: run.debug,
+                collecting: collect_events,
+                declare_battle: self.event_combat && !collecting,
+                opening_policy: match run.opening_event {
+                    OpeningEvent::Auto => OpeningPolicy::Auto,
+                    OpeningEvent::First => OpeningPolicy::First,
+                    OpeningEvent::RemoveTwo => OpeningPolicy::RemoveTwo,
+                    OpeningEvent::NeutralCard => OpeningPolicy::NeutralCard,
+                },
+                smart: run.event_remove_goal != 0 || run.event_copy_goal != 0,
+                remove_remaining: run.event_remove_goal.min(u16::MAX.into()) as u16,
+                copy_remaining: run.event_copy_goal.min(u16::MAX.into()) as u16,
+                preferred: if collecting {
+                    Default::default()
+                } else {
+                    self.event_preferences
+                        .iter()
+                        .map(|(event, options)| {
+                            (
+                                EventStageId::from(event.as_str()),
+                                options
+                                    .iter()
+                                    .map(|id| EventOptionId::from(id.as_str()))
+                                    .collect(),
+                            )
+                        })
+                        .collect()
+                },
+                reward_order: Some(reward_order.into_iter().map(reward).collect()),
+                ..Default::default()
+            },
+            shop: ShopConfig {
+                enabled: true,
+                debug: run.debug,
+                removal_allowed: true,
+                skip_removal_without_preset: run.skip_removal_when_no_preset,
+                removal_minimum: run
+                    .shop_removal_limit
+                    .then_some(saturating_currency(run.shop_removal_minimum)),
+                refresh_minimum: run
+                    .shop_refresh_limit
+                    .then_some(saturating_currency(run.shop_refresh_minimum)),
+                neutral_target: !collecting && controls.flag(3),
+                gear_target: !collecting && EQUIP.iter().any(|slot| controls.flag(slot.enabled)),
+                ..Default::default()
+            },
+            safety: SafetyConfig {
+                enabled: true,
+                debug: run.debug,
+                collecting,
+                collect_equipment,
+                prefer_meditation: run.safe_meditation,
+                meditation_minimum: saturating_currency(run.meditation_minimum),
+                train: !collecting && controls.flag(3),
+            },
+            gear_profiles: profiles,
+            ..Default::default()
+        };
+        let cards = CardsConfig {
+            enabled: true,
+            debug: run.debug,
+            actor: Some(actor),
+            destiny_scoring: Some(destiny(catalog)?),
+            destiny_priority: run
+                .destiny_priority
+                .iter()
+                .map(|name| DestinyName::from(name.as_str()))
+                .collect(),
+            skip_after_no_removal_preset: run.skip_removal_when_no_preset,
+            taboo: None,
+        };
+        let equipment = EquipmentConfig {
+            actor,
+            enabled: true,
+            debug: run.debug,
+            supplemental: controls.index(44) == 1,
+            octopus_retry: run.octopus_retry && !collecting,
+            aliases,
+            ..Default::default()
+        };
+        let recipient = RecipientConfig {
+            actor,
+            enabled: true,
+            debug: run.debug,
+            taboo: None,
+            desire_target: None,
+        };
+        let power = PowerConfig {
+            collecting,
+            debug: run.debug,
+            actor: Some(actor),
+            ..Default::default()
+        };
+        let goals = GoalConfig {
+            actor,
+            section: active.section,
+            opening_chapter: chapter.season_chapter,
+            linked_s3: active.s3_linked,
+            targets,
+            quotas: EventQuotas {
+                remove: run.event_remove_goal,
+                copy: run.event_copy_goal,
+            },
+        };
+        let engine = EngineConfig {
+            mode: if run.debug {
+                RunMode::Debug
+            } else {
+                RunMode::Formal
+            },
+            performance: match controls.index(37) {
+                0 => Performance::Fast,
+                1 => Performance::Normal,
+                _ => Performance::Slow,
+            },
+            watchdog: if !controls.flag(28) {
+                Watchdog::Disabled
+            } else if controls.index(29) == 2 {
+                Watchdog::ObserveOnly
+            } else {
+                Watchdog::Recover
+            },
+            delay_multiplier: controls.index(33),
+        };
+        let mut round = RoundConfig {
+            combat: Default::default(),
+            entered_codex: None,
+            disable_route_survey: false,
+            neutral: catalog.neutral.clone(),
+            neutral_event_map: chapter.map.map(str::to_owned),
+            neutral_event_season: chapter.event_season,
+            neutral_season: chapter.effective,
+            common,
+            routes: route_config,
+            cards,
+            equipment,
+            recipient,
+            power,
+            entry,
+            codex: self.codex(catalog, &chapter),
+            season: self.season_config(&chapter, actor, collecting),
+            octopus: crate::octopus::OctopusConfig {
+                retry_missed_target: run.octopus_retry && !collecting,
+                retry_missing_first_floor: run.octopus_missing_first_floor && !collecting,
+                pause_on_target: run.octopus_pause_on_target && !collecting,
+                exit: run.octopus_exit_mode,
+            },
+            season_cohorts,
+        };
+        active.apply(&mut round);
+        Ok(CompiledSettings {
+            engine,
+            round,
+            goals,
+            effective_season: chapter.effective,
+            event_season: chapter.event_season,
+            locale: run.recognition_locale,
+            collecting,
+            map: chapter.map.map(str::to_owned),
+            precision_index: controls.index(32),
+            detect_rotation_live: controls.index(36) == 1,
+            save_cleared_runs: run.save_cleared_runs && !collecting,
+        })
+    }
+
+    fn season_run_cohort(
+        &self,
+        catalog: &SettingsCatalog<'_>,
+        element: Option<u8>,
+        collecting: bool,
+        any_octopus: bool,
+        strict_octopus: bool,
+    ) -> Result<SeasonRunCohort> {
+        let controls = self.controls();
+        let run = self.run();
+        let season = self.season();
+        let mut targets = Vec::new();
         let targets_for_season = season.target_enabled.as_ref();
         let active_power = |enabled: fn(&super::TargetEnabled) -> bool| {
-            targets_for_season.map_or(
-                chapter.effective == Some(season.season) && controls.flag(20),
-                enabled,
-            )
+            targets_for_season.map_or(element == Some(season.season) && controls.flag(20), enabled)
         };
         let engraving = !collecting
-            && chapter.effective == Some(3)
+            && element == Some(3)
             && targets_for_season.map_or(season.season == 3 && controls.flag(17), |targets| {
                 targets.engraving
             })
             && season.s3.gear.iter().any(|name| !name.is_empty());
         let mask = !collecting
-            && chapter.effective == Some(3)
+            && element == Some(3)
             && active_power(|targets| targets.mask)
             && !season.s3.mask.is_empty();
-        let memory =
-            !collecting && chapter.effective == Some(5) && active_power(|targets| targets.memory);
+        let memory = !collecting && element == Some(5) && active_power(|targets| targets.memory);
         let power_required = controls.index(19) == 1;
         let strict_marks = engraving
             && add_marks(
@@ -192,27 +466,34 @@ impl SugarSettings {
             };
             targets.push(GoalTarget::memory(name, power_required, identity));
         }
-        let desired_name = (!collecting && chapter.effective == Some(4))
-            .then(|| season.desire_cards.first())
-            .flatten();
-        if let Some(name) = desired_name.filter(|_| !season.desire_inheritance.is_empty())
-            && let Some(base) = desire_type(name)
-        {
-            let attributes = std::iter::once(base)
-                .chain(season.desire_inheritance.iter().copied())
-                .map(|kind| kind.label())
-                .collect::<Vec<_>>()
-                .join(" / ");
-            targets.push(GoalTarget::collection(
-                GoalKind::Desire,
-                format!("{name} · {attributes}"),
-                vec![name.as_str().into()],
-                1,
-                false,
-            ));
-        }
+        let desire = if collecting || element != Some(4) {
+            None
+        } else {
+            season.desire_cards.first().and_then(|name| {
+                let base = desire_type(name)?;
+                let display = if season.desire_inheritance.is_empty() {
+                    name.clone()
+                } else {
+                    let attributes = std::iter::once(base)
+                        .chain(season.desire_inheritance.iter().copied())
+                        .map(|kind| kind.label())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    format!("{name} · {attributes}")
+                };
+                let name: GoalName = name.as_str().into();
+                targets.push(GoalTarget::collection(
+                    GoalKind::Desire,
+                    display,
+                    vec![name.clone()],
+                    1,
+                    false,
+                ));
+                Some(name)
+            })
+        };
 
-        let season3 = chapter.effective == Some(3);
+        let season3 = element == Some(3);
         let linked_s3 = season3 && !collecting && (engraving || mask || any_octopus);
         let configured_section = section(controls.index(25));
         let full_s3 = linked_s3
@@ -225,261 +506,44 @@ impl SugarSettings {
         let route_end = end
             .checkpoint()
             .and_then(|point| floor_from_tenths((point * 10.0).round() as u8));
-        let continue_after = collecting || run.continue_after_qualified;
-        let full_flow = end == GoalSection::FullFlow;
-        let common = CommonConfig {
-            debug: run.debug,
-            reconnect: true,
-            clinic: if controls.index(27) == 2 {
-                ClinicMode::Gold
-            } else {
-                ClinicMode::Disabled
-            },
-            extra_reward: run.claim_extra_rewards && !collecting,
-            save_cleared_runs: run.save_cleared_runs && !collecting,
-            checkpoint_end: route_end.map_or(CheckpointEnd::FullFlow, |floor| {
-                CheckpointEnd::AtTenths(u16::from(floor.tenths()))
-            }),
-        };
-        let entry = EntryConfig {
-            enabled: true,
-            chapter: if chapter.season_chapter {
-                Chapter::Season
-            } else {
-                Chapter::Zero
-            },
-            mode: if controls.index(24) == 0 {
-                TeamMode::Normal
-            } else {
-                TeamMode::Nightmare
-            },
-            reconnect: ReconnectPolicy::Immediate,
-            difficulty: if season.use_current_difficulty {
-                SeasonDifficulty::Current
-            } else {
-                SeasonDifficulty::Index(controls.index(23))
-            },
-            requires_storage: full_flow && controls.index(26) == 0 && !collecting,
-            track_full_flow: full_flow,
-            complete_rounds: 0,
-            debug_rounds: 0,
-            continue_after_goal: continue_after,
-        };
-        let profiles = route_profiles(catalog);
-        let aliases = profiles.aliases.clone();
-        let season_priority = chapter
-            .effective
-            .and_then(|season| self.season.route_priority.get(&season))
-            .map_or_else(Vec::new, |order| routes(order));
-        let general_priority = if collecting {
-            if collect_events {
-                routes(&[7, 2, 4, 3, 0, 5, 1, 6])
-            } else {
-                routes(&[4, 7, 2, 3, 0, 5, 1, 6])
-            }
-        } else {
-            routes(&run.route_priority)
-        };
-        let reward_order = if collecting {
-            [
-                EventPriority::Credits,
-                EventPriority::Flash,
-                EventPriority::Copy,
-                EventPriority::Reflash,
-                EventPriority::Remove,
-            ]
-        } else {
-            self.event_reward_priority
-        };
-        let route_config = RouteConfig {
-            map: MapConfig {
-                farming: true,
-                full_flow,
-                finish_at: route_end,
-                route_order: general_priority,
-                season_order: season_priority,
-                order_mode: if collecting {
-                    RouteOrderMode::General
-                } else if season3
-                    && (season.s3.simple_mode || season.s3.route_mode == super::S3RouteMode::Custom)
-                {
-                    RouteOrderMode::SeasonCustom
-                } else {
-                    RouteOrderMode::GeneralOrSeasonal
-                },
-                use_saved_order: true,
-                collection: collecting,
-                capture_event_titles: collect_events
-                    || run.action_evidence && run.event_evidence.unwrap_or(true),
-                debug: run.debug,
-            },
-            event: EventConfig {
-                enabled: true,
-                debug: run.debug,
-                collecting: collect_events,
-                declare_battle: self.event_combat && !collecting,
-                opening_policy: match run.opening_event {
-                    OpeningEvent::Auto => OpeningPolicy::Auto,
-                    OpeningEvent::First => OpeningPolicy::First,
-                    OpeningEvent::RemoveTwo => OpeningPolicy::RemoveTwo,
-                    OpeningEvent::NeutralCard => OpeningPolicy::NeutralCard,
-                },
-                smart: run.event_remove_goal != 0 || run.event_copy_goal != 0,
-                remove_remaining: run.event_remove_goal.min(u16::MAX.into()) as u16,
-                copy_remaining: run.event_copy_goal.min(u16::MAX.into()) as u16,
-                prefer_engraving: season3 && !collecting && season.engraving_events_first,
-                preferred: if collecting {
-                    Default::default()
-                } else {
-                    self.event_preferences
-                        .iter()
-                        .map(|(event, options)| {
-                            (
-                                EventStageId::from(event.as_str()),
-                                options
-                                    .iter()
-                                    .map(|id| EventOptionId::from(id.as_str()))
-                                    .collect(),
-                            )
-                        })
-                        .collect()
-                },
-                reward_order: Some(reward_order.into_iter().map(reward).collect()),
-                ..Default::default()
-            },
-            shop: ShopConfig {
-                enabled: true,
-                debug: run.debug,
-                gear_first: linked_s3
-                    && (season.s3.simple_mode
-                        || season.s3.route_mode == super::S3RouteMode::Efficiency
-                        || season.s3.policy.shop_order == super::ShopOrder::Gear
-                        || season.s3.policy.shop_order == super::ShopOrder::Strict && strict_marks),
-                removal_allowed: true,
-                skip_removal_without_preset: run.skip_removal_when_no_preset,
-                removal_minimum: run
-                    .shop_removal_limit
-                    .then_some(saturating_currency(run.shop_removal_minimum)),
-                refresh_minimum: run
-                    .shop_refresh_limit
-                    .then_some(saturating_currency(run.shop_refresh_minimum)),
-                neutral_target: !collecting && controls.flag(3),
-                desire_target: desired_name.is_some(),
-                gear_target: !collecting && EQUIP.iter().any(|slot| controls.flag(slot.enabled)),
-                engraving_target: engraving,
-                gear_complete: false,
-                farming_needs_engraving: linked_s3 && engraving,
-            },
-            safety: SafetyConfig {
-                enabled: true,
-                debug: run.debug,
-                collecting,
-                collect_equipment,
-                prefer_meditation: run.safe_meditation,
-                meditation_minimum: saturating_currency(run.meditation_minimum),
-                train: !collecting && controls.flag(3),
-            },
-            gear_profiles: profiles,
-            season3,
-        };
-        let cards = CardsConfig {
-            enabled: true,
-            debug: run.debug,
-            actor: Some(actor),
-            destiny_scoring: Some(destiny(catalog)?),
-            destiny_priority: run
-                .destiny_priority
-                .iter()
-                .map(|name| DestinyName::from(name.as_str()))
-                .collect(),
-            skip_after_no_removal_preset: run.skip_removal_when_no_preset,
-            taboo: None,
-        };
-        let equipment = EquipmentConfig {
-            actor,
-            enabled: true,
-            debug: run.debug,
-            supplemental: controls.index(44) == 1,
-            engraving_enabled: engraving,
-            s3_linked: linked_s3,
-            octopus_retry: run.octopus_retry && !collecting,
-            aliases,
-        };
-        let recipient = RecipientConfig {
-            actor,
-            enabled: true,
-            debug: run.debug,
-            taboo: None,
-            desire_target: desired_name.map(|name| name.as_str().into()),
-        };
-        let power = PowerConfig {
-            memory_enabled: memory,
-            mask_enabled: mask,
-            mask_mark_enabled: mask_has_marks,
-            collecting,
-            collect_masks: collect_equipment && season3,
-            debug: run.debug,
-            actor: Some(actor),
-        };
-        let goals = GoalConfig {
-            actor,
+        Ok(SeasonRunCohort {
+            season: element.map_or(Season::Unspecified, Season::from_element),
+            filter_free_map: full_s3 && !run.codex_affix_exclusions.is_empty(),
             section: end,
-            opening_chapter: chapter.season_chapter,
-            linked_s3,
             targets,
-            quotas: EventQuotas {
-                remove: run.event_remove_goal,
-                copy: run.event_copy_goal,
-            },
-        };
-        let engine = EngineConfig {
-            mode: if run.debug {
-                RunMode::Debug
+            s3_linked: linked_s3,
+            engraving,
+            mask,
+            mask_marks: mask_has_marks,
+            memory,
+            collect_masks: collecting
+                && season3
+                && run
+                    .collection_targets
+                    .contains(&CollectionTarget::Equipment),
+            prefer_engraving: season3 && !collecting && season.engraving_events_first,
+            shop_gear_first: linked_s3
+                && (season.s3.simple_mode
+                    || season.s3.route_mode == S3RouteMode::Efficiency
+                    || season.s3.policy.shop_order == ShopOrder::Gear
+                    || season.s3.policy.shop_order == ShopOrder::Strict && strict_marks),
+            desire,
+            route_order: element
+                .and_then(|season| self.season.route_priority.get(&season))
+                .map_or_else(Vec::new, |order| routes(order)),
+            route_order_mode: if collecting {
+                RouteOrderMode::General
+            } else if season3
+                && (season.s3.simple_mode || season.s3.route_mode == S3RouteMode::Custom)
+            {
+                RouteOrderMode::SeasonCustom
             } else {
-                RunMode::Formal
+                RouteOrderMode::GeneralOrSeasonal
             },
-            performance: match controls.index(37) {
-                0 => Performance::Fast,
-                1 => Performance::Normal,
-                _ => Performance::Slow,
-            },
-            watchdog: if !controls.flag(28) {
-                Watchdog::Disabled
-            } else if controls.index(29) == 2 {
-                Watchdog::ObserveOnly
-            } else {
-                Watchdog::Recover
-            },
-            delay_multiplier: controls.index(33),
-        };
-        Ok(CompiledSettings {
-            engine,
-            round: RoundConfig {
-                entered_codex: None,
-                disable_route_survey: false,
-                neutral: catalog.neutral.clone(),
-                neutral_event_map: chapter.map.map(str::to_owned),
-                neutral_event_season: chapter.event_season,
-                neutral_season: chapter.effective,
-                common,
-                routes: route_config,
-                cards,
-                equipment,
-                recipient,
-                power,
-                entry,
-                codex: self.codex(catalog, &chapter, full_s3),
-                season: self.season_config(&chapter, actor, collecting),
-            },
-            goals,
-            effective_season: chapter.effective,
-            event_season: chapter.event_season,
-            locale: run.recognition_locale,
-            collecting,
-            map: chapter.map.map(str::to_owned),
-            precision_index: controls.index(32),
-            detect_rotation_live: controls.index(36) == 1,
-            save_cleared_runs: run.save_cleared_runs && !collecting,
+            route_end,
+            requires_storage: end == GoalSection::FullFlow
+                && controls.index(26) == 0
+                && !collecting,
         })
     }
 
@@ -523,12 +587,7 @@ impl SugarSettings {
         }
     }
 
-    fn codex(
-        &self,
-        catalog: &SettingsCatalog<'_>,
-        chapter: &ChapterSettings<'_>,
-        full_s3: bool,
-    ) -> CodexConfig {
+    fn codex(&self, catalog: &SettingsCatalog<'_>, chapter: &ChapterSettings<'_>) -> CodexConfig {
         let values = self.controls();
         let run = self.run();
         let maps = catalog
@@ -591,7 +650,7 @@ impl SugarSettings {
             regular_element: values.index(42),
             maps,
             allow_god: run.allow_god_codex,
-            filter_free_map: full_s3 && !run.codex_affix_exclusions.is_empty(),
+            filter_free_map: false, // Applied with the active season cohort.
             codex_exclusions: exclusions(&run.codex_affix_exclusions),
             season_exclusions: exclusions(&run.season_affix_exclusions),
         }
@@ -609,21 +668,14 @@ impl SugarSettings {
         let policy = &saved.policy;
         let simple = saved.simple_mode;
         let efficiency = !simple && saved.route_mode == S3RouteMode::Efficiency;
-        let stage_routes = policy
-            .stage_routes
-            .iter()
-            .map(|(&stage, order)| {
-                let mapped = match stage {
-                    S3Stage::PrepareOctopus => RuntimeStage::PrepareOctopus,
-                    S3Stage::HuntOctopus => RuntimeStage::HuntOctopus,
-                    S3Stage::ShopAndHunt => RuntimeStage::ShopAndHunt,
-                    S3Stage::Engraving => RuntimeStage::Engraving,
-                    S3Stage::Mask => RuntimeStage::Mask,
-                    S3Stage::Finish => RuntimeStage::Finish,
-                };
-                (mapped, routes(order))
-            })
-            .collect();
+        let runtime_stage = |stage| match stage {
+            S3Stage::PrepareOctopus => RuntimeStage::PrepareOctopus,
+            S3Stage::HuntOctopus => RuntimeStage::HuntOctopus,
+            S3Stage::ShopAndHunt => RuntimeStage::ShopAndHunt,
+            S3Stage::Engraving => RuntimeStage::Engraving,
+            S3Stage::Mask => RuntimeStage::Mask,
+            S3Stage::Finish => RuntimeStage::Finish,
+        };
         let timing = |timing| match timing {
             ServiceTiming::Normal => S3ServiceTiming::Always,
             ServiceTiming::AfterWaypoint => S3ServiceTiming::AfterSecondWaypoint,
@@ -688,7 +740,20 @@ impl SugarSettings {
                 stage_routes: if simple {
                     Default::default()
                 } else {
-                    stage_routes
+                    policy
+                        .stage_routes
+                        .iter()
+                        .map(|(&stage, order)| (runtime_stage(stage), routes(order)))
+                        .collect()
+                },
+                stage_weights: if simple {
+                    Default::default()
+                } else {
+                    policy
+                        .stage_weights
+                        .iter()
+                        .map(|(&stage, weights)| (runtime_stage(stage), *weights))
+                        .collect()
                 },
                 target_reward_priority: !simple && policy.reward_priority == RewardOrder::Target,
                 gear_first: if simple || efficiency {
@@ -721,13 +786,6 @@ impl SugarSettings {
                     gate(policy.waypoint2_minimum)
                 },
                 waypoint_octopus_exception: simple || policy.waypoint2_octopus_exception,
-                first_floor_octopus: run.octopus_missing_first_floor,
-                octopus_retry: run.octopus_retry && !collecting,
-                safe_octopus_exit: match run.octopus_exit_mode {
-                    OctopusExit::ByChapter => !chapter.season_chapter,
-                    OctopusExit::Direct => false,
-                    OctopusExit::Safe => true,
-                },
                 pause_after_qualified: saved.on_goal == GoalAction::Pause,
                 prefer_engraving_events: options.engraving_events_first && !collecting,
                 opening_messenger_first: simple || efficiency || policy.opening_messenger_first,
@@ -739,6 +797,7 @@ impl SugarSettings {
                 slow_frames: self.controls.index(37) == 2,
             },
             s5: S5Config {
+                pause_qualified_final_shop: options.s5_pause_qualified_final_shop && !collecting,
                 boss: match options.s5_boss {
                     SavedBoss::Auto => BossPreference::Auto,
                     SavedBoss::JudgmentSeraph => BossPreference::Named(BossId::JudgmentSeraph),

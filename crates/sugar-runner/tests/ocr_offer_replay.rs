@@ -1,3 +1,4 @@
+mod ocr_fixture;
 use std::path::PathBuf;
 
 use sugar_core::{
@@ -6,7 +7,7 @@ use sugar_core::{
     round::RoundConfig,
     settings::{SettingsCatalog, SugarSettings},
 };
-use sugar_ocr_onnx::{LocalOcr, ModelConfig, ModelHashes};
+use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{LiveObserver, Observer};
 use sugar_vision::{Config, RgbaFrame};
 
@@ -14,23 +15,18 @@ fn required_path(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("set {name}")))
 }
 
-fn sha(hex: &str) -> [u8; 32] {
-    std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+fn setup_with(models: ModelConfig) -> (LiveObserver<LocalOcr>, RoundConfig, GoalLedger) {
+    setup_for_season(models, None)
 }
 
-fn setup() -> (LiveObserver<LocalOcr>, RoundConfig, GoalLedger) {
-    let models = ModelConfig::from_directory(
-        required_path("SUGAR_AUDIT_OCR"),
-        ModelHashes {
-            detector: sha("a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d"),
-            recognizer: sha("da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092"),
-            dictionary: sha("d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b"),
-            runtime: sha("c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39"),
-        },
-    );
+fn setup_for_season(
+    models: ModelConfig,
+    season: Option<i64>,
+) -> (LiveObserver<LocalOcr>, RoundConfig, GoalLedger) {
     let observer = LiveObserver::load_local(
         required_path("SUGAR_AUDIT_ASSETS"),
         Config {
+            season,
             locale: Some("zh-CN".into()),
             farming_mode: true,
             ..Config::default()
@@ -61,9 +57,233 @@ fn capture(path: PathBuf) -> RgbaFrame {
 }
 
 #[test]
+#[ignore = "requires the local CN shelf/selected equipment pair and portable OCR"]
+fn s3_shop_detail_preserves_the_engraving_through_checkout() {
+    use sugar_core::{
+        ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, FrameSnapshot, GearSlot,
+        GoalActor, GoalConfig, GoalKind, GoalSection, GoalTarget, MarkKind,
+        reward_equipment::EngravingRead,
+        round::{Round, RoundObservation},
+        season_s3::{S3Gate, S3RouteStyle},
+        seasons::Season,
+    };
+    let (mut observer, _, _) = setup_for_season(ocr_fixture::models(), Some(3));
+    let root = required_path("SUGAR_AUDIT_ASCRIPT_ROOT")
+        .join("checks/evidence/20261125-v3-018-test-collection/cn/1795601724-7cc69318");
+    let shelf = capture(root.join("商店_装备变体_货架/000141-023470.png"));
+    let detail = capture(root.join("商店_装备变体_详情/000139-023480.png"));
+    let mut round_config = RoundConfig::default();
+    observer.prepare(&mut round_config);
+    round_config.season.season = Season::S3;
+    round_config.season.farming = true;
+    round_config.season.s3.route_style = S3RouteStyle::Fixed;
+    round_config.season.s3.first_floor_gate = S3Gate::Minimum(1);
+    round_config.routes.shop.enabled = true;
+    round_config.routes.safety.enabled = true;
+    round_config.equipment.enabled = true;
+    round_config.equipment.s3_linked = true;
+    round_config.equipment.engraving_enabled = true;
+    round_config.recipient.enabled = true;
+    let ledger = GoalLedger::new(GoalConfig {
+        actor: GoalActor::Top,
+        section: GoalSection::FullFlow,
+        linked_s3: true,
+        opening_chapter: false,
+        quotas: Default::default(),
+        targets: vec![
+            GoalTarget::strict_marks(
+                MarkKind::Equipment,
+                "装备刻印",
+                vec!["双弃抽安息".into(), "迅捷增伤".into()],
+                vec![],
+            )
+            .unwrap(),
+        ],
+    });
+    let mut round = Round::new(EngineConfig::default(), round_config, ledger, 0);
+    let mut seq = 0;
+    for (image, tag) in [
+        (&shelf, ActionTag::ShopOpen),
+        (&detail, ActionTag::SelectCard),
+        (&detail, ActionTag::PaidRewardConfirm),
+    ] {
+        let mut sent = false;
+        for _ in 0..10 {
+            seq += 1;
+            let mut result = observer
+                .observe(image, seq, &round.config, &round.goals)
+                .unwrap();
+            if tag == ActionTag::ShopOpen {
+                assert_eq!(result.diagnosis.frame.page, PageId::Shop);
+                assert_eq!(result.rules.shop_item_names[3], Some("黑曜石剑".into()));
+                result.rules.season.s3.floor1_end_shop = true;
+            } else {
+                assert_eq!(result.diagnosis.frame.page, PageId::EquipmentRecipient);
+                assert_eq!(
+                    result.rules.equipment.recipient.mark,
+                    EngravingRead::Known("双弃抽安息".into())
+                );
+                assert_eq!(result.rules.recipient.selected[0], Some(true));
+                assert_eq!(result.rules.recipient.paid_ready, Some(true));
+            }
+            let step = round.on_frame(seq * 300, result.diagnosis.frame, &result.rules);
+            if let EngineStep::Act(intent) = step.engine {
+                assert_eq!(intent.action, tag, "{intent:?}");
+                if tag == ActionTag::ShopOpen {
+                    assert_eq!(round.routes.shop.choice().unwrap().index, 3);
+                }
+                round.control(
+                    seq * 300 + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+                sent = true;
+                break;
+            }
+        }
+        assert!(sent, "{tag:?}");
+    }
+    let card = capture(
+        required_path("SUGAR_AUDIT_ASCRIPT_ROOT")
+            .join("checks/evidence/20261130-s4-manual-run/28-shop-golden-nest-receipt.png"),
+    );
+    seq += 1;
+    let other = observer
+        .observe(&card, seq, &round.config, &round.goals)
+        .unwrap();
+    assert!(other.rules.recipient.readback.purchase_gear.is_none());
+    assert_eq!(other.diagnosis.frame.page, PageId::DesireReward);
+
+    // The archive captured a preview, not a completed purchase. Inject only the
+    // subsequent named result, never a mark, wear fact or ledger adjustment.
+    assert!(round.goals.progress_unknown());
+    let mut notice = RoundObservation::default();
+    notice.recipient.readback.purchase_gear = Some((GearSlot::Weapon, "黑曜石剑".into()));
+    for page in [
+        PageId::Notice,
+        PageId::Notice,
+        PageId::Shop,
+        PageId::Shop,
+        PageId::Safety,
+        PageId::Safety,
+    ] {
+        seq += 1;
+        let blank = RoundObservation::default();
+        round.on_frame(
+            seq * 300,
+            FrameSnapshot::known(seq, page),
+            if page == PageId::Notice {
+                &notice
+            } else {
+                &blank
+            },
+        );
+    }
+    assert_eq!(
+        round
+            .goals
+            .target_receipt_count(GoalKind::Engraving, &"双弃抽安息".into()),
+        1
+    );
+    assert!(!round.goals.progress_unknown());
+    assert!(!round.season.s3.abort_ready());
+}
+
+#[test]
+#[ignore = "requires the portable OCR bundle, assets, and local CN workshop frame manifest"]
+fn workshop_titles_keep_the_bottom_strokes_and_ignore_the_level() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        path: PathBuf,
+        expected: String,
+    }
+    let (mut observer, round, goals) = setup_with(ocr_fixture::models());
+    let cases: Vec<Case> =
+        serde_json::from_slice(&std::fs::read(required_path("SUGAR_AUDIT_WORKSHOP")).unwrap())
+            .unwrap();
+    for expected in ["贪婪", "丧失", "万花筒"] {
+        assert!(cases.iter().any(|case| case.expected == expected));
+    }
+    for (index, case) in cases.into_iter().enumerate() {
+        let seen = observer
+            .observe(
+                &capture(case.path.clone()),
+                index as u64 + 1,
+                &round,
+                &goals,
+            )
+            .unwrap();
+        assert_eq!(
+            seen.diagnosis.frame.page,
+            PageId::Workshop,
+            "{:?}",
+            case.path
+        );
+        assert_eq!(
+            seen.rules
+                .power
+                .workshop_title
+                .as_ref()
+                .map(|name| name.as_str()),
+            Some(case.expected.as_str()),
+            "{:?}",
+            case.path
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires SUGAR_AUDIT_EVENTS with manually transcribed four-line CN options"]
+fn extended_event_lines_preserve_tail_digits_without_authorizing_blind_taps() {
+    use sugar_core::route_events::EventPanelSafety;
+    #[derive(serde::Deserialize)]
+    struct Panel {
+        visible_lines: Vec<String>,
+        game_ellipsis: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Case {
+        path: PathBuf,
+        event_panels: Vec<Panel>,
+    }
+    let cases: Vec<Case> =
+        serde_json::from_slice(&std::fs::read(required_path("SUGAR_AUDIT_EVENTS")).unwrap())
+            .unwrap();
+    assert!(
+        cases
+            .iter()
+            .flat_map(|c| &c.event_panels)
+            .any(|p| p.game_ellipsis)
+    );
+    let (mut observer, mut round, goals) = setup_with(ocr_fixture::models());
+    round.routes.event.enabled = true;
+    let letters = |text: &str| {
+        text.chars()
+            .filter(|c| c.is_alphanumeric() || matches!(c, '%' | '+' | '-'))
+            .collect::<String>()
+    };
+    for (i, case) in cases.into_iter().enumerate() {
+        let read = observer
+            .observe(&capture(case.path.clone()), i as u64 + 1, &round, &goals)
+            .unwrap();
+        assert_eq!(read.diagnosis.frame.page, PageId::Event, "{:?}", case.path);
+        let panels = &read.rules.route.event.panel_text;
+        for expected in case.event_panels {
+            let want = letters(&expected.visible_lines.concat());
+            let panel = panels
+                .iter()
+                .find(|p| letters(&p.lines.concat()) == want)
+                .unwrap_or_else(|| panic!("{:?}: missing {want} in {panels:?}", case.path));
+            if expected.game_ellipsis {
+                assert_eq!(panel.safety, EventPanelSafety::Unread);
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the local OCR model, runtime assets, and photographed card offers"]
 fn card_offer_reads_bright_and_dim_titles() {
-    let (mut observer, round, goals) = setup();
+    let (mut observer, round, goals) = setup_with(ocr_fixture::models());
     let fixtures = required_path("SUGAR_AUDIT_OCR_SAMPLES");
     for (seq, (file, expected)) in [
         (
@@ -97,7 +317,7 @@ fn card_offer_reads_bright_and_dim_titles() {
 #[test]
 #[ignore = "requires the local OCR model, runtime assets, and photographed memory offers"]
 fn memory_offer_reads_five_and_six_refreshes() {
-    let (mut observer, round, goals) = setup();
+    let (mut observer, round, goals) = setup_with(ocr_fixture::models());
     let evidence = required_path("SUGAR_AUDIT_ASCRIPT_IMAGES").join("../checks/evidence");
     for (seq, (file, remaining)) in [
         (
@@ -121,5 +341,56 @@ fn memory_offer_reads_five_and_six_refreshes() {
             [Some(remaining); 3],
             "{file}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires the local CN workshop and exhausted refresh captures"]
+fn f04_workshop_and_zero_refresh_are_distinct_from_unread_controls() {
+    let (mut observer, mut round, goals) = setup_for_season(ocr_fixture::models(), Some(5));
+    round.power.memory_enabled = true;
+    let root = required_path("SUGAR_AUDIT_ASCRIPT_IMAGES").join("回归样本/加工");
+    for (seq, (file, page)) in [
+        ("标题与材料位置/workshop-live-13.png", PageId::Workshop),
+        (
+            "加工成功确认/workshop-success-live.png",
+            PageId::MemoryUpgrade,
+        ),
+        ("记忆加工/workshop-choice.png", PageId::MemoryReplacement),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seen = observer
+            .observe(&capture(root.join(file)), seq as u64, &round, &goals)
+            .unwrap();
+        let p = seen.rules.power;
+        assert_eq!(seen.diagnosis.frame.page, page);
+        if page == PageId::Workshop {
+            assert_eq!(
+                (p.workshop_process, p.workshop_change),
+                (Some(true), Some(true))
+            );
+            assert_eq!(p.workshop_title, Some("强制".into()));
+        } else if page == PageId::MemoryReplacement {
+            assert!(
+                p.candidates
+                    .iter()
+                    .all(|c| c.title.as_ref().is_some_and(|name| name.as_str() == "丧失"))
+            );
+        }
+    }
+    let seen = observer
+        .observe(
+            &capture(required_path("SUGAR_AUDIT_MEMORY_ZERO")),
+            4,
+            &round,
+            &goals,
+        )
+        .unwrap();
+    assert_eq!(seen.diagnosis.frame.page, PageId::MemoryOffer);
+    for row in seen.rules.power.candidates {
+        assert_eq!(row.refresh_remaining, Some(0));
+        assert!(row.refresh_exhausted);
     }
 }

@@ -112,6 +112,9 @@ impl Recognizer<'_> {
                 let paid = result.frame.subtype == Some(1);
                 equipment.recipient = gear(&mut models, assets, WEAR, paid, engraving_targets);
                 recipient.selected = [0, 1, 2].map(|actor| equipment_selected(pixels, actor));
+                if paid {
+                    read_shop_wear(pixels, assets, &equipment.recipient, &mut recipient);
+                }
                 equipment.refine_ready = matches!(result.frame.subtype, None | Some(0))
                     && refine_colors(pixels)
                     && (self.rule_mask(pixels, "equipmentRefineLive", 190, true)
@@ -130,6 +133,10 @@ impl Recognizer<'_> {
             Some(PageId::CardRecipient) => {
                 let paid = result.frame.subtype == Some(2);
                 recipient.selected = [0, 1, 2].map(|actor| card_selected(pixels, actor));
+                if paid && config.season == Some(4) {
+                    recipient.desire_available = [0, 1, 2]
+                        .map(|actor| crate::season_evidence::desire_actor_available(pixels, actor));
+                }
                 recipient.free_ready = crate::flash::confirm(pixels);
                 recipient.paid_ready = paid.then(|| paid_confirm(pixels)).flatten();
                 recipient.free_leave_ready =
@@ -177,13 +184,12 @@ impl Recognizer<'_> {
                     )
                     .is_some_and(|name| name == "receipt");
                     if result.frame.page_id == PageId::Notice.raw() && receipt {
+                        // This glyph says 获得卡牌. Gear has a separate heading.
                         if let Some(items) = items {
                             let area = rect(566, 170, 198, 35);
                             recipient.readback.notice_name = items
                                 .desire(pixels, area)
                                 .or_else(|| items.card(pixels, area));
-                            recipient.readback.purchase_gear =
-                                items.gear(pixels, area).map(|gear| (gear.slot, gear.name));
                         } else {
                             recipient.readback.notice_name = models
                                 .read("判据_卡牌", [411, 467, 567, 737])
@@ -735,6 +741,77 @@ fn card_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
     Some(colors.into_iter().all(|[r, g, b]| {
         r >= 220 && g >= 180 && (100..=215).contains(&b) && r.saturating_sub(b) >= 30
     }))
+}
+
+fn read_shop_wear(
+    pixels: Pixels<'_>,
+    assets: &Assets,
+    gear: &GearEvidence,
+    view: &mut RecipientEvidence,
+) {
+    let (GearIdentity::Known, Some(slot), Some(name)) = (gear.identity, gear.slot, &gear.name)
+    else {
+        return;
+    };
+    let mut selected = view
+        .selected
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s == Some(true));
+    let Some((row, _)) = selected.next() else {
+        return;
+    };
+    if selected.next().is_some() {
+        return;
+    }
+    let x = match slot {
+        GearSlot::Weapon => 972,
+        GearSlot::Armor => 1062,
+        GearSlot::Accessory => 1152,
+    };
+    let y = 231 + 160 * row as i32;
+    // Occupied slots show a double arrow until the replacement actually lands.
+    let swap = [-10, 0, 10].into_iter().all(|dx| {
+        [-5, 4].into_iter().all(|dy| {
+            pixels
+                .absolute(x + dx, y + dy)
+                .is_some_and(|[r, g, b]| r >= 230 && g >= 220 && b >= 155)
+        })
+    });
+    if swap || empty_actors(pixels, assets, slot).is_some_and(|empty| empty[row]) {
+        view.shop_preview = true;
+        return;
+    }
+    // Same art rendered at two scales. Compare the center only, excluding the
+    // rarity stars, class symbol, engraving badge and animated slot border.
+    let mut hits = 0;
+    for dy in -4..=4 {
+        for dx in -4..=4 {
+            let (Some(a), Some(b)) = (
+                pixels.absolute(150 + dx * 9, 376 + dy * 9),
+                pixels.absolute(x + dx * 5, y + dy * 5),
+            ) else {
+                return;
+            };
+            let difference: u16 = a
+                .into_iter()
+                .zip(b)
+                .map(|(l, r)| u16::from(l.abs_diff(r)))
+                .sum();
+            hits += i32::from(difference < 135);
+        }
+    }
+    if hits >= 70 {
+        view.readback.shop_wear = Some(sugar_core::reward_flow::ShopWear {
+            actor: [GoalActor::Top, GoalActor::Middle, GoalActor::Bottom][row],
+            slot,
+            name: name.clone(),
+            mark: match &gear.mark {
+                EngravingRead::Known(mark) => Some(mark.clone()),
+                _ => None,
+            },
+        });
+    }
 }
 
 fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {

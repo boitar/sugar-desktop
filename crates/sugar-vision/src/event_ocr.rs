@@ -8,6 +8,7 @@ use sugar_core::route_events::{
     EventCandidate, EventEvidence, EventIdentity, EventPanelRead, EventPanelSafety,
     EventReviewIssue, EventStageId, EventTextReview, EventTitle,
 };
+use sugar_core::season_s4::DesireKind;
 
 use crate::{Glyph, OcrLine, OcrProvider, OcrSite, Pixels, Rect, entry_ocr};
 
@@ -27,6 +28,7 @@ pub(crate) struct EventOcrCatalog {
     legacy: BTreeMap<Vec<String>, Vec<usize>>,
     by_title: BTreeMap<String, Vec<usize>>,
     collection_only: BTreeSet<String>,
+    reflections: BTreeMap<String, (String, String)>,
 }
 
 pub(super) struct EventTextFrame<'a> {
@@ -39,7 +41,14 @@ pub(super) struct EventTextFrame<'a> {
 
 impl EventOcrCatalog {
     pub(crate) fn new(assets: &Assets) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            reflections: serde_json::from_str(include_str!(concat!(
+                env!("OUT_DIR"),
+                "/s4-reflections.json"
+            )))
+            .expect("checked S4 title index"),
+            ..Self::default()
+        };
         let (Some(Asset::Events(catalog)), Some(Asset::Objects(objects))) = (
             assets.entries.get("event_catalog.json"),
             assets.entries.get("object_data.json"),
@@ -267,7 +276,21 @@ impl EventOcrCatalog {
             evidence.text_review = Some(review);
             return;
         }
-        let (panels, panel_text): (Vec<_>, Vec<_>) = columns
+        let read = |area| {
+            // Crop extra ink for recognition only. The original panel remains
+            // the safety boundary even if OCR loses the game's ellipsis.
+            let crop = option_text_crop(pixels, area);
+            let rows = entry_ocr::lines(pixels, provider, OcrSite::EventChoiceText, crop)
+                .unwrap_or_default();
+            let mut panel = self.read_panel(&rows, area);
+            if let Some(panel) = &mut panel {
+                panel.blank_body =
+                    panel.body.is_empty() && uncovered_text_rows(pixels, area, &rows) == 0;
+            }
+            let proof = panel_safety(pixels, area, &rows, panel.as_ref());
+            (panel, proof)
+        };
+        let (mut panels, mut panel_text): (Vec<_>, Vec<_>) = columns
             .iter()
             .enumerate()
             .map(|(index, &x)| {
@@ -282,17 +305,6 @@ impl EventOcrCatalog {
                     w: 297,
                     h: 98,
                 };
-                let read = |area| {
-                    let rows = entry_ocr::lines(pixels, provider, OcrSite::EventChoiceText, area)
-                        .unwrap_or_default();
-                    let mut panel = self.read_panel(&rows, area);
-                    if let Some(panel) = &mut panel {
-                        panel.blank_body =
-                            panel.body.is_empty() && uncovered_text_rows(pixels, area, &rows) == 0;
-                    }
-                    let proof = panel_safety(pixels, area, &rows, panel.as_ref());
-                    (panel, proof)
-                };
                 let (panel, proof) = read(area);
                 if panel.is_some() || shift == 0 {
                     return (panel, proof);
@@ -305,12 +317,68 @@ impl EventOcrCatalog {
                 })
             })
             .unzip();
+        // A bright background can hide the raised marker or add a stray glyph
+        // above the first label. Only retry the raised crop on this exact pair.
+        if reflected_kind(&panels).is_none()
+            && let [_, Some(random), Some(exit)] = panels.as_slice()
+            && reflection_tail(random, exit)
+            && let (Some(candidate), proof) = read(Rect {
+                x: columns[0],
+                y: 518,
+                w: 263,
+                h: 58,
+            })
+            && reflection_reward(&candidate).is_some()
+        {
+            panels[0] = Some(candidate);
+            panel_text[0] = proof;
+        }
         evidence.panel_text = panel_text;
+        if let [_, _, Some(last)] = panels.as_mut_slice()
+            && matches!(last.label.as_str(), "觊舰更深层的东西" | "凯觎更深层的东西")
+            && last.body.starts_with("滚动骰子12")
+        {
+            last.label = "觊觎更深层的东西".into();
+        }
+        if let [_, _, Some(last)] = panels.as_mut_slice()
+            && last.label == "闭上眼睛晴不看"
+            && matches!(last.body.as_str(), "所有主战员压力减少9" | "己方压力减少9")
+        {
+            last.label = "闭上眼睛不看".into();
+        }
         review.options = panels
             .iter()
             .map(|panel| panel.as_ref().map(|read| read.label.clone()))
             .collect();
         let labels = review.options.iter().cloned().collect::<Option<Vec<_>>>();
+        if let Some(kind) = reflected_kind(&panels)
+            && !title
+                .as_ref()
+                .is_some_and(|name| self.by_title.contains_key(name))
+        {
+            let known = title.as_ref().and_then(|name| self.reflections.get(name));
+            if known.is_none_or(|(_, expected)| DesireKind::from_catalog(expected) == Some(kind)) {
+                // The same choices appear under several titles. Bind the actual stage
+                // only when it was read; folded boards still have a unique reward.
+                evidence.reflected_desire = Some(kind);
+                evidence.identity = EventIdentity::Verified;
+                if let Some((stage, _)) = known {
+                    evidence.name.clone_from(&title);
+                    evidence.event_id = Some(stage.as_str().into());
+                    evidence.stage = Some(stage.as_str().into());
+                    evidence.title = EventTitle::Verified;
+                }
+                for (i, option) in evidence.options.iter_mut().enumerate() {
+                    if let Some((stage, _)) = known {
+                        option.key = format!("{stage}_s{}", i + 1).into();
+                    }
+                    option.label.clone_from(&review.options[i]);
+                }
+                review.issue = None;
+                evidence.text_review = Some(review);
+                return;
+            }
+        }
         let match_title = |event: &str| {
             title.as_ref().is_none_or(|title| {
                 catalog.events.iter().any(|row| {
@@ -322,7 +390,13 @@ impl EventOcrCatalog {
             })
         };
         let exact = exact_board(objects, full);
-        let verified = if let Some(labels) = &labels {
+        let verified = if let Some(bound) = s4_text_variant(&panels)
+            && match_title(&bound.event)
+            && exact.as_ref().is_none_or(|other| other == &bound)
+            && labels_match(catalog, &bound, &panels)
+        {
+            Some(bound)
+        } else if let Some(labels) = &labels {
             let decision = self.unique(labels, match_title);
             match decision {
                 Ok(bound) => {
@@ -713,7 +787,7 @@ impl EventOcrCatalog {
             .filter_map(|line| Some((line.rect?, line.text.as_str())))
             .collect();
         rows.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
-        let (([left, top, right, bottom], text), rest) = rows.split_first()?;
+        let (([left, top, right, bottom], text), mut rest) = rows.split_first_mut()?;
         if *left < -2.0
             || *right > f64::from(area.w) + 2.0
             || *top < -2.0
@@ -724,7 +798,18 @@ impl EventOcrCatalog {
             return None;
         }
         let mut label = option_label(text);
-        let mut rest = rest;
+        // A skill badge and its label can arrive as separate boxes on the same row.
+        if let Some(tag) = label.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+            && SKILLS.contains(&tag)
+            && let Some(([x, y, end, _], word)) = rest.first()
+            && *x > *left
+            && *end > *right
+            && (*y - *top).abs() <= 10.0
+            && self.labels.contains(&option_label(word))
+        {
+            label = option_label(word);
+            rest = &mut rest[1..];
+        }
         if !self.labels.contains(&label)
             && let Some(([_, next_top, _, next_bottom], continuation)) = rest.first()
             && *next_top <= *bottom + 5.0
@@ -733,7 +818,7 @@ impl EventOcrCatalog {
             let joined = format!("{label}{}", option_label(continuation));
             if self.labels.contains(&joined) {
                 label = joined;
-                rest = &rest[1..];
+                rest = &mut rest[1..];
             }
         }
         // A second candidate in the header band is ambiguous. The description can legitimately
@@ -742,10 +827,18 @@ impl EventOcrCatalog {
             let text = option_label(row);
             *other_top <= 23.0 && text != label && self.labels.contains(&text)
         });
-        let body: String = rest
-            .iter()
-            .map(|(_, row)| normalized_chinese(row))
-            .collect();
+        // Match the detector's 10 px line band at 2x scale. Anchor each band
+        // to its first box so vertical jitter cannot chain two lines together.
+        let mut body = String::new();
+        while let Some(((first, _), tail)) = rest.split_first() {
+            let count = 1 + tail.partition_point(|(rect, _)| rect[1] - first[1] < 5.0);
+            let (line, next) = rest.split_at_mut(count);
+            line.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+            for (_, part) in line {
+                body.push_str(&normalized_chinese(part));
+            }
+            rest = next;
+        }
         Some(PanelText {
             label,
             body,
@@ -761,6 +854,60 @@ struct PanelText {
     body: String,
     conflicting: bool,
     blank_body: bool,
+}
+
+// No screenshot key or title list is required for a reflection. The three
+// complete choice texts distinguish it from other events sharing the first label.
+fn reflected_kind(panels: &[Option<PanelText>]) -> Option<DesireKind> {
+    let [Some(first), Some(random), Some(leave)] = panels else {
+        return None;
+    };
+    if !reflection_tail(random, leave) {
+        return None;
+    }
+    reflection_reward(first)
+}
+
+fn reflection_tail(random: &PanelText, leave: &PanelText) -> bool {
+    !random.conflicting
+        && !leave.conflicting
+        && matches!(random.label.as_str(), "被欲望裹挟" | "被欲望里挟")
+        && random.body == "随机获得1张欲望卡牌"
+        && leave.label == "打起精神"
+        && leave.body == "事件结束"
+}
+
+fn reflection_reward(first: &PanelText) -> Option<DesireKind> {
+    if first.conflicting || first.label != "接纳欲望" {
+        return None;
+    }
+    let kind = first
+        .body
+        .strip_prefix("随机获得1张欲望:")
+        .or_else(|| first.body.strip_prefix("随机获得1张饮望:"))?;
+    DesireKind::from_catalog(kind.strip_suffix("卡牌")?)
+}
+
+// The single molt continuation omits the normal branches. The manuscript
+// note branch was previously available only in the collection index.
+fn s4_text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
+    let (stage, slots): (&str, &[u8]) = match panels {
+        [Some(molt)] if molt.body == "赋予1张所选卡牌维托尔闪光" => {
+            ("uk_403_s01_99a", &[3])
+        }
+        [Some(note), Some(chest), Some(leave)]
+            if note.body == "触发事件[一半解答]"
+                && chest.body == "信用点增加160"
+                && leave.body == "随机获得1张欲望:生存卡牌,所有主战员压力减少3" =>
+        {
+            ("uk_403_s01_14b", &[1, 2, 3])
+        }
+        _ => return None,
+    };
+    Some(ChoiceBinding {
+        event: stage.into(),
+        options: slots.iter().map(|id| format!("{stage}_s{id}")).collect(),
+    })
 }
 
 fn prefer_context(
@@ -843,6 +990,33 @@ fn dialogue_without_body(option: &Value) -> bool {
             })
 }
 
+/// A fourth line can extend below the normal panel by four pixels. Require
+/// strokes on two rows so a single highlight cannot resize the whole panel.
+fn option_text_crop(pixels: Pixels<'_>, panel: Rect) -> Rect {
+    let extended = Rect {
+        h: panel.h + 4,
+        ..panel
+    };
+    let Some(crop) = pixels.crop(extended) else {
+        return panel;
+    };
+    let has_strokes = |&y: &i32| {
+        (8..panel.w - 9)
+            .filter(|&x| {
+                let rgb = crop.rgb(x, y);
+                rgb.iter().any(|&v| v >= 146) && rgb.into_iter().filter(|&v| v >= 110).count() >= 2
+            })
+            .take(5)
+            .count()
+            == 5
+    };
+    if (panel.h..panel.h + 4).filter(has_strokes).nth(1).is_some() {
+        extended
+    } else {
+        panel
+    }
+}
+
 fn uncovered_text_rows(pixels: Pixels<'_>, area: Rect, lines: &[OcrLine]) -> usize {
     // The body uses bright neutral/gold text. Check its interior, outside the
     // OCR boxes, before treating missing boxes as an actually empty panel.
@@ -850,7 +1024,7 @@ fn uncovered_text_rows(pixels: Pixels<'_>, area: Rect, lines: &[OcrLine]) -> usi
         .filter(|&y| {
             (8..area.w - 9)
                 .filter(|&x| {
-                    let Some([r, g, b]) = pixels.pixel(area.x + x, area.y + y) else {
+                    let Some([r, g, b]) = pixels.absolute(area.x + x, area.y + y) else {
                         return false;
                     };
                     let low = r.min(g).min(b);
@@ -1193,6 +1367,140 @@ fn option_label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_is_recognized_by_rewards_without_a_reference_image() {
+        let read = |label: &str, body: &str| {
+            Some(PanelText {
+                label: label.into(),
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        for (name, kind) in [
+            ("占有", DesireKind::Possession),
+            ("探寻", DesireKind::Explore),
+            ("控制", DesireKind::Control),
+            ("生存", DesireKind::Survival),
+        ] {
+            let mut panels = [
+                read("接纳欲望", &format!("随机获得1张欲望:{name}卡牌")),
+                read("被欲望裹挟", "随机获得1张欲望卡牌"),
+                read("打起精神", "事件结束"),
+            ];
+            assert_eq!(reflected_kind(&panels), Some(kind));
+            panels.swap(1, 2);
+            assert_eq!(reflected_kind(&panels), None);
+            panels.swap(1, 2);
+            panels[1] = read("索取想要的东西", "滚动骰子10");
+            assert_eq!(reflected_kind(&panels), None);
+            panels[1] = None;
+            assert_eq!(reflected_kind(&panels), None);
+        }
+    }
+
+    #[test]
+    fn overlapping_skill_and_label_boxes_still_require_a_catalog_label_on_the_same_line() {
+        let mut catalog = EventOcrCatalog::default();
+        catalog.labels.insert("查看错误答案".into());
+        let area = Rect {
+            x: 495,
+            y: 556,
+            w: 297,
+            h: 98,
+        };
+        let mut lines = [
+            ("[分析]", [6., 7., 78., 30.]),
+            ("查看错误答案", [70., 10., 205., 32.]),
+            ("滚动骰子9", [6., 37., 100., 56.]),
+        ]
+        .map(|(text, rect)| OcrLine {
+            text: text.into(),
+            rect: Some(rect),
+        });
+        let panel = catalog.read_panel(&lines, area).unwrap();
+        assert_eq!(panel.label, "查看错误答案");
+        assert_eq!(panel.body, "滚动骰子9");
+        lines[1].rect = Some([70., 35., 205., 58.]);
+        assert_ne!(
+            catalog.read_panel(&lines, area).unwrap().label,
+            "查看错误答案"
+        );
+    }
+
+    #[test]
+    fn split_body_reads_left_to_right_without_widening_panel_safety() {
+        use crate::{FRAME_BYTES, RgbaFrame, Rotation};
+        let area = Rect {
+            x: 495,
+            y: 556,
+            w: 297,
+            h: 98,
+        };
+        // A split third line: the right box starts 1.5 crop pixels higher.
+        let lines = [
+            ("[欺诈]威胁他退下", [7.5, 8.5, 152.5, 29.5]),
+            ("滚动骰子6", [8.0, 36.0, 101.0, 58.0]),
+            ("成功时，", [9.0, 60.0, 93.5, 80.5]),
+            ("获得装备[泰坦型战斗", [82.0, 58.5, 271.0, 81.0]),
+            ("强化服]，信用点增加40", [6.0, 80.5, 218.5, 102.0]),
+        ]
+        .map(|(text, rect)| OcrLine {
+            text: text.into(),
+            rect: Some(rect),
+        });
+        let panel = EventOcrCatalog::default().read_panel(&lines, area).unwrap();
+        assert_eq!(panel.label, "威胁他退下");
+        assert_eq!(
+            panel.body,
+            "滚动骰子6成功时,获得装备[泰坦型战斗强化服],信用点增加40"
+        );
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        assert_eq!(
+            panel_safety(pixels, area, &lines, Some(&panel)).safety,
+            EventPanelSafety::Unread
+        );
+    }
+
+    #[test]
+    fn fourth_line_uses_the_same_origin_even_when_lifted_and_respects_exclusion() {
+        use crate::{FRAME_BYTES, RgbaFrame, Rotation, WIDTH};
+        for y in [556, 511] {
+            let panel = Rect {
+                x: 495,
+                y,
+                w: 297,
+                h: 98,
+            };
+            let extended = Rect { h: 102, ..panel };
+            let mut bytes = vec![0; FRAME_BYTES];
+            for row in 0..2 {
+                let start = ((y + 98 + row) * WIDTH + panel.x + 15) as usize * 4;
+                bytes[start..start + 24].fill(205);
+                let frame = RgbaFrame::new(bytes.clone()).unwrap();
+                let expected = if row == 0 { panel } else { extended };
+                assert_eq!(
+                    option_text_crop(frame.view(Rotation::Normal, None), panel),
+                    expected
+                );
+                assert_eq!(
+                    option_text_crop(frame.reversed().view(Rotation::Reversed, None), panel),
+                    expected
+                );
+                let blocked = Rect {
+                    x: panel.x + 15,
+                    y: y + 99,
+                    w: 9,
+                    h: 2,
+                };
+                assert_eq!(
+                    option_text_crop(frame.view(Rotation::Normal, Some(blocked)), panel),
+                    panel
+                );
+            }
+        }
+    }
 
     #[test]
     fn appraisal_fixed_choice_rejects_changed_order_or_an_unrelated_branch() {

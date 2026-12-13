@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod battle_preview;
 mod platform;
 mod runtime;
 mod settings;
@@ -16,6 +17,7 @@ struct DesktopState {
     platform: Arc<PlatformStore>,
     settings: Arc<LocalSettings>,
     runtime: Arc<RuntimeManager>,
+    offline_review: bool,
 }
 
 async fn read_local<T: Send + 'static>(
@@ -75,7 +77,81 @@ async fn settings_action(
 }
 
 #[tauri::command]
+async fn battle_preview(
+    state: State<'_, DesktopState>,
+    image: String,
+    priority: sugar_core::combat::Priority,
+    target: sugar_core::combat::Target,
+    read_names: Option<bool>,
+) -> Result<Value, String> {
+    review_battle(
+        state,
+        ReviewInput::Single(image),
+        priority,
+        target,
+        read_names,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn battle_replay(
+    state: State<'_, DesktopState>,
+    images: Vec<battle_preview::ReplayImage>,
+    priority: sugar_core::combat::Priority,
+    target: sugar_core::combat::Target,
+    read_names: Option<bool>,
+) -> Result<Value, String> {
+    review_battle(
+        state,
+        ReviewInput::Sequence(images),
+        priority,
+        target,
+        read_names,
+    )
+    .await
+}
+
+enum ReviewInput {
+    Single(String),
+    Sequence(Vec<battle_preview::ReplayImage>),
+}
+
+async fn review_battle(
+    state: State<'_, DesktopState>,
+    input: ReviewInput,
+    priority: sugar_core::combat::Priority,
+    target: sugar_core::combat::Target,
+    read_names: Option<bool>,
+) -> Result<Value, String> {
+    let store = Arc::clone(&state.platform);
+    read_local(move || {
+        let preferences = store.preferences()?;
+        let (archive, assets) = store.assets(&preferences)?;
+        let models = if read_names == Some(true) {
+            preferences.models().ok().flatten()
+        } else {
+            None
+        };
+        let targets = battle_preview::CardTargets::load(archive.parent());
+        match input {
+            ReviewInput::Single(image) => {
+                battle_preview::inspect(assets, &image, priority, target, models.as_ref(), &targets)
+            }
+            ReviewInput::Sequence(images) => {
+                battle_preview::replay(assets, &images, priority, target, models.as_ref(), &targets)
+            }
+        }
+        .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn runtime_list_instances(state: State<'_, DesktopState>) -> Result<Value, String> {
+    if state.offline_review {
+        return Ok(Value::Array(Vec::new()));
+    }
     serialize(state.runtime.list_instances().await?)
 }
 
@@ -84,6 +160,9 @@ async fn runtime_connect(
     state: State<'_, DesktopState>,
     mut request: ConnectRequest,
 ) -> Result<Value, String> {
+    if state.offline_review {
+        return Err("离线预览模式不连接设备".into());
+    }
     let store = Arc::clone(&state.platform);
     let settings = Arc::clone(&state.settings);
     let (path, preferences, active) = read_local(move || {
@@ -108,7 +187,7 @@ async fn runtime_connect(
                 active,
                 preferences.models().unwrap_or(None),
                 watchdog,
-                preferences.complete_rounds,
+                preferences.run_limit(),
             )
             .await?,
     )
@@ -117,6 +196,23 @@ async fn runtime_connect(
 #[tauri::command]
 async fn runtime_snapshot(state: State<'_, DesktopState>) -> Result<Value, String> {
     serialize(state.runtime.snapshot().await)
+}
+
+#[tauri::command]
+async fn runtime_round_statistics(
+    state: State<'_, DesktopState>,
+    offset: usize,
+    latest_only: Option<bool>,
+    compare_offset: Option<usize>,
+) -> Result<Value, String> {
+    Ok(state
+        .runtime
+        .statistics_page(
+            offset,
+            latest_only.unwrap_or(false),
+            compare_offset.unwrap_or_default(),
+        )
+        .await)
 }
 
 #[tauri::command]
@@ -129,10 +225,15 @@ async fn runtime_control(
     state: State<'_, DesktopState>,
     request: ControlRequest,
 ) -> Result<Value, String> {
-    state
-        .runtime
-        .control(request, Some(Arc::clone(&state.settings)))
-        .await?;
+    let start = if request.action == runtime::ControlAction::Start {
+        Some((
+            Arc::clone(&state.settings),
+            state.platform.preferences()?.run_limit(),
+        ))
+    } else {
+        None
+    };
+    state.runtime.control(request, start).await?;
     serialize(state.runtime.snapshot().await)
 }
 
@@ -197,13 +298,38 @@ async fn runtime_diagnostic_export(
     .await
 }
 
+#[tauri::command]
+async fn runtime_log_export(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let directory = state.platform.preferences()?.diagnostic_path();
+    let path = state.runtime.export_logs(directory).await?;
+    Ok(serde_json::json!({"path": path}))
+}
+
+#[tauri::command]
+async fn runtime_log_clear(state: State<'_, DesktopState>) -> Result<Value, String> {
+    let removed = state.runtime.clear_logs().await?;
+    Ok(serde_json::json!({"removedFiles": removed}))
+}
+
+#[tauri::command]
+fn runtime_collection_status(state: State<'_, DesktopState>) -> Value {
+    serde_json::json!({"enabled": state.runtime.collection_enabled()})
+}
+
+#[tauri::command]
+fn runtime_collection_set(state: State<'_, DesktopState>, enabled: bool) -> Value {
+    state.runtime.set_collection_enabled(enabled);
+    runtime_collection_status(state)
+}
+
 fn serialize(value: impl serde::Serialize) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
 }
 
 fn main() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == "--offline-smoke") {
+    let mode = args.next();
+    if mode.as_deref().is_some_and(|arg| arg == "--offline-smoke") {
         let [Some(input), Some(output), None] = [args.next(), args.next(), args.next()] else {
             std::process::exit(2);
         };
@@ -217,15 +343,26 @@ fn main() {
         }
         return;
     }
+    let offline_review = mode.is_some_and(|arg| arg == "--offline-review");
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             let path = app.path();
+            let review_data = || -> std::io::Result<PathBuf> {
+                Ok(std::env::current_exe()?.with_file_name("offline-review-data"))
+            };
             let data_root = std::env::var_os("SUGAR_DESKTOP_DATA")
                 .map(PathBuf::from)
                 .map(Ok)
-                .unwrap_or_else(|| path.app_local_data_dir())?;
+                .unwrap_or_else(|| {
+                    if offline_review {
+                        review_data().map_err(Into::into)
+                    } else {
+                        path.app_local_data_dir()
+                    }
+                })?;
             let executable = std::env::current_exe()?;
-            let acceptance_read_only = std::env::var_os("SUGAR_DESKTOP_ACCEPTANCE").is_some();
+            let acceptance_read_only =
+                offline_review || std::env::var_os("SUGAR_DESKTOP_ACCEPTANCE").is_some();
             let platform = PlatformStore::for_executable(
                 data_root.clone(),
                 &executable,
@@ -234,9 +371,18 @@ fn main() {
             )
             .map_err(std::io::Error::other)?;
             let platform = Arc::new(platform);
+            let statistics_path = if acceptance_read_only {
+                data_root.join("statistics.json")
+            } else {
+                executable
+                    .parent()
+                    .unwrap_or(&data_root)
+                    .join("statistics.json")
+            };
             let runtime = Arc::new(RuntimeManager::new(
                 data_root.join("logs"),
                 Arc::clone(&platform),
+                statistics_path,
             ));
             let mut events = runtime.subscribe();
             let app_handle = app.handle().clone();
@@ -254,6 +400,7 @@ fn main() {
                 platform,
                 settings: Arc::new(LocalSettings::new(data_root)),
                 runtime,
+                offline_review,
             });
             Ok(())
         })
@@ -264,12 +411,10 @@ fn main() {
                 let state = window.state::<DesktopState>();
                 let runtime = Arc::clone(&state.runtime);
                 tauri::async_runtime::spawn(async move {
-                    match runtime.disconnect().await {
-                        Ok(()) => {
-                            let _ = window.destroy();
-                        }
-                        Err(error) => runtime.report_error(error),
+                    if let Err(error) = runtime.disconnect().await {
+                        runtime.report_error(error);
                     }
+                    let _ = window.destroy();
                 });
             }
         })
@@ -279,9 +424,12 @@ fn main() {
             save_desktop_preferences,
             settings_boot,
             settings_action,
+            battle_preview,
+            battle_replay,
             runtime_list_instances,
             runtime_connect,
             runtime_snapshot,
+            runtime_round_statistics,
             runtime_preview,
             runtime_control,
             runtime_route_navigation,
@@ -290,6 +438,10 @@ fn main() {
             runtime_diagnostic_list,
             runtime_diagnostic_preview,
             runtime_diagnostic_export,
+            runtime_log_export,
+            runtime_log_clear,
+            runtime_collection_set,
+            runtime_collection_status,
         ])
         .run(tauri::generate_context!())
         .expect("could not launch the Sugar desktop app");

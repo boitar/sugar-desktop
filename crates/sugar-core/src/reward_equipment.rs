@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use crate::{
     ActionSpec, ActionTag, Completion, GearQuality, GearSlot, GoalActor, GoalFact, GoalItem,
     GoalKind, GoalLedger, GoalName, LogicalPoint, PageId, PageVisit, RuleContext, TransactionId,
+    octopus::is_octopus as octopus,
     reward_flow::{RewardPlan, RewardProof},
     reward_handlers::{
         RecipientTarget, escape_menu, leave_recipient, leaving, same_page, stop, tap, wait,
@@ -13,6 +14,7 @@ use crate::{
 const OFFER_POINTS: [LogicalPoint; 2] = [LogicalPoint::new(401, 166), LogicalPoint::new(401, 406)];
 const OFFER_CONFIRM: LogicalPoint = LogicalPoint::new(1130, 669);
 const OFFER_REFINE: LogicalPoint = LogicalPoint::new(870, 669);
+const FREE_REVIEW_MS: u64 = 2_500;
 const ENGRAVING_CONFIRM: LogicalPoint = LogicalPoint::new(1130, 672);
 const ENGRAVING_CANCEL: LogicalPoint = LogicalPoint::new(896, 674);
 const ENGRAVING_NEXT: &[PageId] = &[
@@ -152,7 +154,6 @@ pub struct EquipmentEvidence {
     pub prior_page: Option<PageId>,
     pub gear_exempt: bool,
     pub engraving_only_shop: bool,
-    pub s3_progress_known: bool,
     pub watch_first_floor: bool,
     pub refresh: FreeEquipmentRefresh,
 }
@@ -173,6 +174,52 @@ struct Candidate {
 }
 
 impl Candidate {
+    fn reason(&self, ledger: &GoalLedger) -> Option<&'static str> {
+        let slot = self.slot?;
+        if self.reserved {
+            return Some(match slot {
+                GearSlot::Weapon => "武器位还要垫必达刻印，先跳过这件装备。",
+                GearSlot::Armor => "防具位还要垫必达刻印，先跳过这件装备。",
+                GearSlot::Accessory => "饰品位还要垫必达刻印，先跳过这件装备。",
+            });
+        }
+        if ledger.has_target_mark(slot) {
+            if self.excluded
+                && !self.mark.unread()
+                && ledger
+                    .slot_engraving(slot)
+                    .is_some_and(|old| !self.mark.inherits(old))
+            {
+                return Some("这件装备会覆盖目标刻印，跳过。");
+            }
+            if self.mark_fact().is_some() {
+                return Some("优先补齐严苛刻印，替换宽松刻印。");
+            }
+            return (!self.facts.is_empty()).then_some(
+                if ledger
+                    .slot_engraving(slot)
+                    .is_some_and(|old| self.mark.inherits(old))
+                {
+                    "可以保留目标刻印，换上目标装备。"
+                } else {
+                    "装备档位提升，允许替换宽松刻印。"
+                },
+            );
+        }
+        self.mark_fact()?;
+        Some(
+            if self
+                .facts
+                .iter()
+                .any(|fact| matches!(fact, GoalFact::Gear { .. }))
+            {
+                "装备和刻印都符合目标。"
+            } else {
+                "先用这件装备垫目标刻印。"
+            },
+        )
+    }
+
     fn wear(&self) -> Option<GearWearEvidence> {
         Some(GearWearEvidence {
             name: self.name.clone(),
@@ -207,8 +254,9 @@ struct EngravingChoice {
 
 #[derive(Clone, Debug, Default)]
 pub struct EquipmentState {
+    reason: Option<(u64, &'static str)>,
     visit: Option<PageVisit>,
-    entered_at: u64,
+    review_started: Option<u64>,
     unread: [Option<(GoalName, Option<GearSlot>, u64)>; 3],
     unread_engraving: Option<u64>,
     offer_selected_at: Option<(u64, bool)>,
@@ -217,10 +265,20 @@ pub struct EquipmentState {
     engraving_choice: Option<EngravingChoice>,
     pub first_floor_octopus_seen: bool,
     pub first_floor_octopus_unread: bool,
-    pub octopus_retry_pending: bool,
+    pub(crate) octopus_retry_reason: Option<&'static str>,
 }
 
 impl EquipmentState {
+    pub fn octopus_retry_pending(&self) -> bool {
+        self.octopus_retry_reason.is_some()
+    }
+
+    pub fn reason(&self, sequence: u64) -> Option<&'static str> {
+        self.reason
+            .filter(|(seq, _)| *seq == sequence)
+            .map(|(_, reason)| reason)
+    }
+
     pub fn recipient_target(&self) -> Option<&RecipientTarget> {
         self.recipient.as_ref()
     }
@@ -235,14 +293,16 @@ impl EquipmentState {
     ) -> Option<RewardPlan> {
         if self.visit != Some(ctx.visit) {
             self.visit = Some(ctx.visit);
-            self.entered_at = ctx.now_ms;
+            self.review_started = None;
             self.unread = Default::default();
             self.unread_engraving = None;
             self.offer_selected_at = None;
             self.recipient = None;
             self.engraving_choice = None;
         }
-        let age = ctx.now_ms.saturating_sub(self.entered_at);
+        let age = ctx
+            .now_ms
+            .saturating_sub(*self.review_started.get_or_insert(ctx.now_ms));
         if !matches!(
             ctx.frame.page,
             PageId::EquipmentOffer | PageId::EquipmentRecipient | PageId::GearEngraving
@@ -303,7 +363,7 @@ impl EquipmentState {
             .then(|| ledger.item(GoalKind::Engraving))
             .flatten();
         if ctx.frame.page == PageId::EquipmentOffer {
-            return Some(self.offer(ctx, cfg, view, ledger, marks));
+            return Some(self.offer(ctx, cfg, view, ledger, marks, age));
         }
         self.recipient = None;
         if !shop && view.transaction_pending {
@@ -339,7 +399,7 @@ impl EquipmentState {
             cfg,
             ledger,
             marks,
-            progress_known: view.s3_progress_known && !ledger.progress_unknown(),
+            progress_known: !ledger.progress_unknown(),
         };
         let candidate = match read_gear(
             &scope,
@@ -348,7 +408,7 @@ impl EquipmentState {
             &mut self.unread[2],
             ctx.frame.sequence,
         ) {
-            GearRead::Pending if !cfg.debug && age >= 2_500 => {
+            GearRead::Pending if !cfg.debug && age >= FREE_REVIEW_MS => {
                 return Some(if shop || view.refine_ready {
                     leave_recipient(true, shop, age)
                 } else {
@@ -359,8 +419,15 @@ impl EquipmentState {
             GearRead::Blocked => return Some(stop()),
             GearRead::Ready(candidate) => candidate,
         };
-        if !shop && let Some(plan) = self.refresh(&scope, view, std::slice::from_ref(&candidate)) {
+        if !shop && let Some(plan) = self.refresh(&scope, view, std::iter::once(&candidate), age) {
             return Some(plan);
+        }
+        if !shop
+            || !view.engraving_only_shop
+            || candidate.excluded
+            || candidate.mark_fact().is_some()
+        {
+            self.reason = candidate.reason(ledger).map(|s| (ctx.frame.sequence, s));
         }
         if candidate.excluded
             || candidate.other_octopus
@@ -369,6 +436,7 @@ impl EquipmentState {
             let mut plan = leave_recipient(true, shop, age);
             plan.commit.reject_wrong_shop_engraving = shop
                 && view.engraving_only_shop
+                && candidate.facts.is_empty()
                 && matches!(&view.recipient.mark, EngravingRead::Known(name)
                     if marks.is_some_and(|target| !target.accepted().contains(name)));
             return Some(plan);
@@ -422,6 +490,7 @@ impl EquipmentState {
         view: &EquipmentEvidence,
         ledger: &GoalLedger,
         marks: Option<&GoalItem>,
+        age: u64,
     ) -> RewardPlan {
         if let Some((selected_at, held)) = self.offer_selected_at {
             if view.transaction_pending || ctx.now_ms.saturating_sub(selected_at) < 500 {
@@ -442,7 +511,7 @@ impl EquipmentState {
             cfg,
             ledger,
             marks,
-            progress_known: view.s3_progress_known && !ledger.progress_unknown(),
+            progress_known: !ledger.progress_unknown(),
         };
         let priorities = GearSlot::ALL.into_iter().any(|slot| {
             ledger
@@ -452,7 +521,9 @@ impl EquipmentState {
         let ranked = priorities
             || marks.is_some_and(|goal| goal.remaining() > 0)
             || scope.has_target_octopus();
-        let mut candidates = Vec::new();
+        self.observe_octopus_names(&scope, view);
+        // A missing row must not move the other item's tap coordinate.
+        let mut candidates = [None, None];
         for (index, evidence) in view.offer.iter().enumerate() {
             match read_gear(
                 &scope,
@@ -461,41 +532,61 @@ impl EquipmentState {
                 &mut self.unread[index],
                 ctx.frame.sequence,
             ) {
-                GearRead::Ready(candidate) if !ranked && !candidate.facts.is_empty() => {
+                GearRead::Ready(candidate)
+                    if !ranked
+                        && !candidate.facts.is_empty()
+                        && candidates[..index].iter().all(Option::is_some) =>
+                {
                     return self.select_offer(ctx, index, true);
                 }
-                GearRead::Ready(candidate) => candidates.push(candidate),
+                GearRead::Ready(candidate) => candidates[index] = Some(candidate),
+                GearRead::Pending if !cfg.debug => {}
                 GearRead::Pending => return wait(),
                 GearRead::Blocked => return stop(),
             }
         }
-        if let Some(plan) = self.refresh(&scope, view, &candidates) {
+        if candidates.iter().any(Option::is_none)
+            && (age < FREE_REVIEW_MS || view.transaction_pending)
+        {
+            return wait();
+        }
+        if let Some(plan) = self.refresh(&scope, view, candidates.iter().flatten(), age) {
             return plan;
         }
-        let choice = candidates
+        // Tiers are comparable within a slot. Across slots keep the
+        // existing preference for a required engraving on equal gains.
+        let same_slot = !matches!(&candidates, [Some(a), Some(b)] if a.slot != b.slot);
+        let mut rows = candidates
             .iter()
             .enumerate()
+            .filter_map(|(i, c)| c.as_ref().map(|c| (i, c)));
+        let choice = rows
+            .clone()
             .filter(|(_, candidate)| !candidate.facts.is_empty())
             .min_by_key(|(_, candidate)| {
                 let mark = candidate.mark_fact();
                 let prepared = mark.is_some_and(|(_, slot)| scope.target_octopus_slot(slot));
                 let strict = mark.is_some_and(|(mark, _)| {
-                    marks
-                        .and_then(GoalItem::strict_pending)
-                        .is_some_and(|pending| pending.contains(mark))
+                    marks.is_some_and(|goal| required_mark(goal, Some(mark)))
+                });
+                let adds_body = candidate.facts.iter().any(|fact| {
+                    matches!(fact, GoalFact::Gear {slot,..} if ledger.item(GoalKind::Gear(*slot))
+                        .is_some_and(|body| body.required_remaining() > 0))
                 });
                 (
+                    std::cmp::Reverse(u8::from(strict) + u8::from(adds_body)),
                     !candidate.target_octopus,
-                    mark.is_none(),
                     !prepared,
-                    !strict,
+                    !same_slot && !strict,
                     candidate.rank,
+                    mark.is_none(),
                 )
             });
-        if let Some((index, _)) = choice {
+        if let Some((index, chosen)) = choice {
+            self.reason = chosen.reason(ledger).map(|s| (ctx.frame.sequence, s));
             return self.select_offer(ctx, index, true);
         }
-        let preview = candidates.iter().position(|candidate| {
+        let preview = rows.clone().find(|(_, candidate)| {
             !candidate.other_octopus
                 && !candidate.excluded
                 && candidate.slot.is_some()
@@ -504,10 +595,13 @@ impl EquipmentState {
                     .is_some_and(|quality| quality != GearQuality::Mythic)
         });
         if cfg.supplemental
-            && let Some(index) = preview
+            && let Some((index, _)) = preview
         {
             return self.select_offer(ctx, index, true);
         }
+        self.reason = rows
+            .find_map(|(_, c)| c.reason(ledger))
+            .map(|s| (ctx.frame.sequence, s));
         self.held_offer = false;
         leaving(ActionTag::RefineFreeEquipment, OFFER_REFINE)
     }
@@ -519,29 +613,23 @@ impl EquipmentState {
         plan
     }
 
-    fn refresh(
+    fn refresh<'a>(
         &mut self,
         scope: &ScanScope<'_>,
         view: &EquipmentEvidence,
-        offers: &[Candidate],
+        mut offers: impl Iterator<Item = &'a Candidate> + Clone,
+        age: u64,
     ) -> Option<RewardPlan> {
         if !scope.cfg.octopus_retry
             || view.prior_page == Some(PageId::Shop)
-            || offers.iter().any(|row| row.unknown)
             || !offers
-                .iter()
+                .clone()
                 .any(|row| octopus(canonical(scope.cfg, &row.name)))
         {
             return None;
         }
-        let needs_octopus = GearSlot::ALL.into_iter().any(|slot| {
-            scope
-                .ledger
-                .gear_targets(slot)
-                .iter()
-                .any(|name| octopus(canonical(scope.cfg, name)))
-        });
-        let got_octopus = offers.iter().any(|row| {
+        let needs_octopus = crate::octopus::wants_octopus(scope.ledger, scope.cfg);
+        let got_octopus = offers.clone().any(|row| {
             !row.excluded
                 && !row.other_octopus
                 && GearSlot::ALL.into_iter().any(|slot| {
@@ -553,13 +641,32 @@ impl EquipmentState {
                 })
         });
         if !needs_octopus || got_octopus {
+            self.octopus_retry_reason = None;
             return None;
         }
+        let mut miss = "章鱼未出目标装备";
         if scope.cfg.s3_linked {
             if view.transaction_pending {
                 return Some(wait());
             }
-            let reserved = offers.iter().any(|row| {
+            if offers.clone().any(|row| {
+                row.target_octopus
+                    && row.unknown
+                    && row.mark.unread()
+                    && row.slot.is_some_and(|slot| {
+                        scope
+                            .ledger
+                            .gear_targets(slot)
+                            .into_iter()
+                            .any(|wanted| wanted == &row.name)
+                    })
+            }) {
+                if age < FREE_REVIEW_MS {
+                    return Some(wait());
+                }
+                miss = "章鱼目标装备刻印未读清";
+            }
+            let reserved = offers.any(|row| {
                 row.target_octopus
                     && row.reserved
                     && row.slot.is_some_and(|slot| {
@@ -569,22 +676,58 @@ impl EquipmentState {
                             .is_some_and(GoalItem::required)
                     })
             });
-            if !reserved {
-                match view.refresh {
-                    FreeEquipmentRefresh::Unread => return Some(wait()),
-                    FreeEquipmentRefresh::Available(position) => {
-                        return Some(tap(
-                            ActionTag::SimpleRewardConfirm,
-                            position,
-                            Completion::Advanced,
-                        ));
-                    }
-                    FreeEquipmentRefresh::Unavailable => {}
+            if reserved {
+                self.octopus_retry_reason = Some("章鱼目标装备未垫好必达刻印");
+                return None;
+            }
+            match view.refresh {
+                FreeEquipmentRefresh::Unread if age < FREE_REVIEW_MS => return Some(wait()),
+                FreeEquipmentRefresh::Available(position) => {
+                    // A refresh can replace the items without changing the page visit.
+                    self.review_started = None;
+                    self.unread = Default::default();
+                    return Some(tap(
+                        ActionTag::SimpleRewardConfirm,
+                        position,
+                        Completion::Advanced,
+                    ));
                 }
+                FreeEquipmentRefresh::Unread | FreeEquipmentRefresh::Unavailable => {}
             }
         }
-        self.octopus_retry_pending = true;
+        self.octopus_retry_reason = Some(miss);
         None
+    }
+
+    fn observe_octopus_names(&mut self, scope: &ScanScope<'_>, view: &EquipmentEvidence) {
+        if !scope.cfg.octopus_retry || view.prior_page == Some(PageId::Shop) {
+            return;
+        }
+        let observed = view.offer.iter().filter_map(|row| {
+            row.name
+                .as_ref()
+                .filter(|_| row.identity == GearIdentity::Known)
+        });
+        let mut has_octopus = false;
+        for name in observed
+            .map(|name| canonical(scope.cfg, name))
+            .filter(|name| octopus(name))
+        {
+            has_octopus = true;
+            if GearSlot::ALL.into_iter().any(|slot| {
+                scope
+                    .ledger
+                    .gear_targets(slot)
+                    .into_iter()
+                    .any(|target| canonical(scope.cfg, target) == name)
+            }) {
+                self.octopus_retry_reason = None;
+                return;
+            }
+        }
+        if has_octopus && crate::octopus::wants_octopus(scope.ledger, scope.cfg) {
+            self.octopus_retry_reason = Some("章鱼未出目标装备");
+        }
     }
 
     fn engrave(
@@ -638,15 +781,28 @@ impl EquipmentState {
             self.unread_engraving = Some(ctx.frame.sequence);
             return wait();
         };
+        let goal = target.unwrap();
+        let eligible_slots = |strict: bool| {
+            slots
+                .clone()
+                .filter(move |(s, _)| strict || !ledger.mark_reserved(*s))
+        };
         let Some(choice) = &mut self.engraving_choice else {
-            let Some(option) = target
-                .unwrap()
+            let Some(option) = goal
                 .pending()
                 .iter()
-                .find_map(|wanted| options.iter().find(|o| &o.name == wanted))
+                .filter_map(|wanted| options.iter().find(|o| &o.name == wanted))
+                .min_by_key(|opt| !required_mark(goal, Some(&opt.name)))
             else {
                 return skip();
             };
+            // Don't tap a preference just to back out when all usable slots
+            // are reserved. An unread slot can still become available.
+            if !required_mark(goal, Some(&option.name))
+                && !eligible_slots(false).any(|(_, state)| state != EngravableSlot::Unavailable)
+            {
+                return skip();
+            }
             let point = LogicalPoint::new(option.x, option.y);
             if !point.in_bounds() {
                 return skip();
@@ -691,7 +847,17 @@ impl EquipmentState {
             return RewardPlan::tracked(action, Some(fact), RewardProof::Pages(ENGRAVING_NEXT))
                 .with_actor(cfg.actor);
         }
-        for (slot, evidence) in slots {
+        let strict = required_mark(goal, Some(&choice.option.name));
+        let slots = eligible_slots(strict);
+        let preferred = slots.clone().find(|(s, evidence)| {
+            strict
+                && matches!(evidence, EngravableSlot::Available(..))
+                && ledger
+                    .gear_targets(*s)
+                    .iter()
+                    .any(|name| octopus(canonical(cfg, name)))
+        });
+        for (slot, evidence) in preferred.into_iter().chain(slots) {
             match evidence {
                 EngravableSlot::Unread if age < 2500 => return wait(),
                 EngravableSlot::Available(x, y) => {
@@ -772,50 +938,17 @@ impl ScanScope<'_> {
                 .then_some(GearSlot::Weapon)
             })
     }
+}
 
-    fn mark_reserved(&self, slot: GearSlot, target: &GoalItem) -> bool {
-        let Some(body) = self.ledger.item(GoalKind::Gear(slot)) else {
-            return false;
-        };
-        if !self.cfg.s3_linked
-            || !self.progress_known
-            || target.remaining() == 0
-            || body.remaining() == 0
-        {
-            return false;
-        }
-        let available = GearSlot::ALL
-            .into_iter()
-            .filter(|&other| {
-                other != slot
-                    && self
-                        .ledger
-                        .slot_engraving(other)
-                        .is_none_or(|name| !target.accepted().contains(name))
-                    && self
-                        .ledger
-                        .item(GoalKind::Gear(other))
-                        .is_none_or(|body| body.remaining() > 0)
-            })
-            .count() as u32;
-        target.required_remaining() > available
-            || !body.required() && target.remaining() > available
-    }
-
-    fn carrier(&self, slot: GearSlot, body: &GoalItem, mark: Option<&GoalName>) -> bool {
-        let Some(goal) = self.marks else { return false };
-        let acceptable = goal.strict_pending().unwrap_or_else(|| goal.pending());
-        self.cfg.s3_linked
-            && goal.required_remaining() > 0
-            && mark.is_some_and(|name| acceptable.contains(name))
-            && body.owned_gear().is_some_and(|owned| {
-                !octopus(canonical(self.cfg, &owned.name)) && transfer_quality(owned.quality)
-            })
-            && self
-                .ledger
-                .slot_engraving(slot)
-                .is_none_or(|existing| !goal.accepted().contains(existing))
-    }
+// A shelf can only tell us whether inspection is worthwhile. A detail
+// decision also needs a matching name and a transferable incoming item.
+fn required_mark(goal: &GoalItem, mark: Option<&GoalName>) -> bool {
+    goal.required_remaining() > 0
+        && mark.is_none_or(|name| {
+            goal.strict_pending()
+                .unwrap_or_else(|| goal.pending())
+                .contains(name)
+        })
 }
 
 fn needs_gear(ledger: &GoalLedger, marks: Option<&GoalItem>) -> bool {
@@ -825,15 +958,63 @@ fn needs_gear(ledger: &GoalLedger, marks: Option<&GoalItem>) -> bool {
             .any(|slot| ledger.need(GoalKind::Gear(slot)).is_some())
 }
 
-fn octopus(name: &GoalName) -> bool {
-    matches!(
-        name.as_str(),
-        "混沌之识" | "乱世之触" | "怪异之壳" | "灾难之像" | "随机之球" | "乱数球体" | "错乱之骰"
-    )
+pub(crate) fn canonical<'a>(cfg: &'a EquipmentConfig, name: &'a GoalName) -> &'a GoalName {
+    cfg.aliases.get(name).unwrap_or(name)
 }
 
-fn canonical<'a>(cfg: &'a EquipmentConfig, name: &'a GoalName) -> &'a GoalName {
-    cfg.aliases.get(name).unwrap_or(name)
+impl EquipmentConfig {
+    // gear_targets contains upgrades only. Keep the original list for
+    // matching aliases, validating the slot and comparing mark carriers.
+    pub(crate) fn listed_gear<'a>(
+        &self,
+        ledger: &'a GoalLedger,
+        name: &GoalName,
+    ) -> Option<(GearSlot, usize, &'a GoalName)> {
+        let name = canonical(self, name);
+        GearSlot::ALL.into_iter().find_map(|slot| {
+            let body = ledger.item(GoalKind::Gear(slot))?;
+            let (tier, wanted) = body
+                .accepted()
+                .iter()
+                .enumerate()
+                .find(|(_, n)| canonical(self, n) == name)?;
+            Some((slot, tier, wanted))
+        })
+    }
+
+    fn can_carry(
+        &self,
+        ledger: &GoalLedger,
+        slot: GearSlot,
+        body: &GoalItem,
+        mark: Option<&GoalName>,
+    ) -> bool {
+        self.s3_linked
+            && self.engraving_enabled
+            && body.owned_gear().is_some_and(|owned| {
+                !octopus(canonical(self, &owned.name)) && transfer_quality(owned.quality)
+            })
+            && ledger.item(GoalKind::Engraving).is_some_and(|goal| {
+                required_mark(goal, mark) && ledger.required_slot_mark(slot).is_none()
+            })
+    }
+
+    // Called only when the shelf name cannot improve the body. Unknown
+    // carriers still need a detail check. Acquired gear cannot drop again.
+    pub(crate) fn reject_mark_preview(&self, ledger: &GoalLedger, name: &GoalName) -> bool {
+        let listed = self.listed_gear(ledger, name);
+        let Some((slot, _, wanted)) = listed else {
+            return GearSlot::ALL
+                .into_iter()
+                .any(|s| ledger.acquired_gear(s, name));
+        };
+        ledger.acquired_gear(slot, wanted)
+            || ledger.item(GoalKind::Gear(slot)).is_some_and(|body| {
+                body.has_priorities()
+                    && body.owned_gear().is_some()
+                    && (octopus(name) || !self.can_carry(ledger, slot, body, None))
+            })
+    }
 }
 
 fn transfer_quality(quality: Option<GearQuality>) -> bool {
@@ -859,14 +1040,9 @@ fn read_gear(
         .clone()
         .filter(|_| !unknown)
         .unwrap_or_else(|| "■".into());
-    for slot in GearSlot::ALL {
-        if let Some(wanted) = scope.ledger.need(GoalKind::Gear(slot)).and_then(|need| {
-            need.accepted
-                .into_iter()
-                .find(|wanted| canonical(scope.cfg, wanted) == canonical(scope.cfg, &name))
-        }) {
-            name = wanted.clone();
-        }
+    let listed = scope.cfg.listed_gear(scope.ledger, &name);
+    if let Some((_, _, wanted)) = listed {
+        name = wanted.clone();
     }
     let slot = evidence.slot;
     let target_slot = scope.octopus_slot(&name, shop);
@@ -919,23 +1095,22 @@ fn read_gear(
             protected.is_some() || target_slot.is_some() || preset && target.remaining() > 0
         } else if target_slot.is_some() && target_slot != slot {
             true
-        } else if let Some(existing) = protected {
-            !mark.inherits(existing)
-        } else if mark == EngravingRead::Blank && preset {
-            reserved = slot.is_some_and(|slot| scope.mark_reserved(slot, target));
-            reserved
-        } else if target_slot.is_some() {
-            !skip_mark
-                && off_target
-                && mark != EngravingRead::Blank
-                && (target.remaining() > 0
-                    || mark
-                        .name()
-                        .is_none_or(|name| !target.accepted().contains(name)))
         } else {
-            preset && !is_octopus && target.remaining() > 0 && off_target
+            let supplies_required = mark.name().is_some_and(|m| required_mark(target, Some(m)));
+            reserved = scope.cfg.s3_linked
+                && !supplies_required
+                && (preset || !off_target)
+                && slot.is_some_and(|s| scope.ledger.mark_reserved(s));
+            reserved
+                || protected.is_some_and(|old| !mark.inherits(old))
+                    && slot.is_some_and(|s| {
+                        scope.ledger.required_slot_mark(s).is_some()
+                            || !(scope.wants_body(s, &name) || supplies_required)
+                    })
         };
     }
+    excluded |= slot.is_some_and(|s| scope.ledger.acquired_gear(s, &name))
+        || listed.is_some_and(|(expected, _, _)| slot.is_some_and(|actual| actual != expected));
     let mut facts = if excluded || other_octopus {
         Vec::new()
     } else {
@@ -952,14 +1127,17 @@ fn read_gear(
     } else if scope.cfg.debug && unknown_mark {
         return GearRead::Blocked;
     }
-    let rank = facts
-        .iter()
-        .filter_map(|fact| match fact {
-            GoalFact::Gear { slot, name, .. } => scope.ledger.gear_priority(*slot, name),
-            _ => None,
-        })
-        .min()
-        .unwrap_or((2, 0));
+    let rank = listed.map_or((2, 0), |(slot, tier, _)| {
+        (
+            u8::from(
+                scope
+                    .ledger
+                    .item(GoalKind::Gear(slot))
+                    .is_some_and(|item| item.remaining() == 0),
+            ),
+            tier,
+        )
+    });
     GearRead::Ready(Candidate {
         name,
         slot,
@@ -969,7 +1147,7 @@ fn read_gear(
         facts,
         excluded,
         other_octopus,
-        target_octopus: target_slot.is_some(),
+        target_octopus: is_octopus && target_slot.is_some(),
         reserved,
         rank,
     })
@@ -983,29 +1161,34 @@ fn gear_facts(
     quality: Option<GearQuality>,
 ) -> Vec<GoalFact> {
     let body = slot.and_then(|slot| scope.ledger.item(GoalKind::Gear(slot)));
-    let owned_mark = scope.marks.is_some_and(|goal| {
-        slot.and_then(|slot| scope.ledger.slot_engraving(slot))
-            .is_some_and(|mark| goal.accepted().contains(mark))
-    });
+    let current = slot.and_then(|s| scope.ledger.slot_engraving(s));
+    let owned_mark = scope
+        .marks
+        .is_some_and(|goal| current.is_some_and(|old| goal.accepted().contains(old)));
+    // read_gear has already rejected any loss of required progress.
     let wants_mark = scope.marks.is_some_and(|goal| {
-        !owned_mark
-            && goal.remaining() > 0
-            && mark.is_some_and(|mark| goal.pending().contains(mark))
+        mark != current
+            && mark.is_some_and(|new| goal.pending().contains(new))
+            && (!owned_mark || required_mark(goal, mark))
     });
     let active_body = GearSlot::ALL
         .into_iter()
         .find(|&slot| scope.wants_body(slot, name));
     if let Some(slot) = slot {
         if let Some(body) = body.filter(|body| body.remaining() == 0) {
-            let invalid_replacement = !body.accepted().contains(name)
-                && !(wants_mark
-                    && name.as_str() != "■"
-                    && transfer_quality(quality)
-                    && scope.carrier(slot, body, mark));
+            let listed = body.accepted().contains(name);
             let downgrade = body.has_priorities()
                 && body.owned_gear().is_some_and(|owned| &owned.name != name)
                 && scope.ledger.gear_priority(slot, name).is_none();
-            if invalid_replacement || body.accepted().contains(name) && downgrade {
+            if !listed && body.required() {
+                return Vec::new();
+            }
+            if (!listed || downgrade)
+                && !(wants_mark
+                    && name.as_str() != "■"
+                    && transfer_quality(quality)
+                    && scope.cfg.can_carry(scope.ledger, slot, body, mark))
+            {
                 return Vec::new();
             }
         }

@@ -1,0 +1,468 @@
+//! Synthetic button geometry exercises the whole OCR-box → core boundary. A
+//! private, opt-in directory adds historical home frames without embedding them.
+use std::{cell::Cell, path::PathBuf};
+use sugar_core::{
+    ActionTag, FrameSnapshot, InputCommand, PageId, PageVisit, PauseReason, RuleContext,
+    RuleDecision,
+    sortie::{SortieConfig, SortieEvidence, SortiePanel, SortieState},
+};
+use sugar_vision::{
+    Crop, FRAME_BYTES, OcrLine, OcrProvider, OcrResult, OcrSite, RgbaFrame, Rotation,
+    sortie_evidence::read,
+};
+
+struct Labels {
+    data: Vec<OcrLine>,
+    calls: Cell<u32>,
+}
+
+impl OcrProvider for Labels {
+    fn recognize(&self, site: OcrSite, crop: Crop<'_>) -> Option<OcrResult> {
+        self.calls.set(self.calls.get() + 1);
+        assert_eq!(site, OcrSite::EntryList);
+        assert_eq!((crop.width(), crop.height()), (1280, 720));
+        Some(OcrResult::Text(self.data.clone()))
+    }
+}
+
+fn config() -> SortieConfig {
+    SortieConfig {
+        enabled: true,
+        accept_entry_cost: true,
+        difficulty: Some(65),
+        round_limit: 1,
+    }
+}
+
+fn labels(lines: &[&str], boxes: &[(&str, u16, u16, bool)]) -> (RgbaFrame, Labels) {
+    let mut bytes = vec![0; FRAME_BYTES];
+    let mut data: Vec<_> = lines
+        .iter()
+        .map(|text| OcrLine {
+            text: (*text).into(),
+            rect: None,
+        })
+        .collect();
+    for &(text, x, y, active) in boxes {
+        let (x, y) = (x as usize, y as usize);
+        for row in y - 14..y + 14 {
+            for col in x - 50..x + 50 {
+                let offset = (row * 1280 + col) * 4;
+                let rgb = if col % 6 < 2 {
+                    [244, 246, 250]
+                } else if active {
+                    [227, 116, 34]
+                } else {
+                    [83, 86, 90]
+                };
+                bytes[offset..offset + 3].copy_from_slice(&rgb);
+            }
+        }
+        data.push(OcrLine {
+            text: text.into(),
+            rect: Some([
+                (x - 50) as f64,
+                (y - 14) as f64,
+                (x + 50) as f64,
+                (y + 14) as f64,
+            ]),
+        });
+    }
+    (
+        RgbaFrame::new(bytes).unwrap(),
+        Labels {
+            data,
+            calls: Cell::new(0),
+        },
+    )
+}
+
+fn replay(page: PageId, lines: &[&str], boxes: &[(&str, u16, u16, bool)]) -> SortieEvidence {
+    let (frame, provider) = labels(lines, boxes);
+    read(
+        frame.view(Rotation::Normal, None),
+        page,
+        Some(&provider),
+        config(),
+    )
+}
+
+fn decide(view: SortieEvidence) -> RuleDecision {
+    let mut state = SortieState::default();
+    let mut ctx = RuleContext {
+        now_ms: 100,
+        visit: PageVisit(1),
+        has_suspended: false,
+        frame: view.normalize(FrameSnapshot::unknown(1, None)),
+    };
+    let _ = state.decide(&ctx, config(), &view);
+    ctx.frame.sequence = 2;
+    ctx.now_ms = 380;
+    state
+        .decide(&ctx, config(), &view)
+        .expect("sortie decision")
+}
+
+#[test]
+fn difficulty_is_label_driven_and_does_not_use_an_index_or_any_costed_action() {
+    let cases = [
+        (
+            PageId::Unknown,
+            &["出击", "难度选择"][..],
+            vec![("LV.80", 300, 300, true), ("ＬＶ．６５", 677, 326, false)],
+            ActionTag::SortieDifficulty,
+            [677, 326],
+        ),
+        (
+            PageId::Unknown,
+            &["出击记录", "次元奇点", "LV.65"],
+            vec![("出击准备", 973, 611, true)],
+            ActionTag::SortieOpen,
+            [973, 611],
+        ),
+        (
+            PageId::Formation,
+            &["出击", "危险变数", "硬核", "LV.65"],
+            vec![("进入", 1013, 643, true), ("10以太", 1190, 643, true)],
+            ActionTag::SortieStart,
+            [1013, 643],
+        ),
+        (
+            PageId::Formation,
+            &["出击", "可获得战利品", "无法获取存储数据", "LV.65"],
+            vec![("进入10以太", 1013, 643, true)],
+            ActionTag::SortieStart,
+            [1013, 643],
+        ),
+        (
+            PageId::ExplorationResult,
+            &["探险结果", "完成"],
+            vec![("出击记录", 453, 631, false), ("确认", 870, 632, true)],
+            ActionTag::SortieContinue,
+            [870, 632],
+        ),
+        (
+            PageId::Confirmation,
+            &["出击：LV.65", "是否以该难度进入？"],
+            vec![("模拟出击", 388, 361, true), ("出击", 800, 361, true)],
+            ActionTag::SortieStart,
+            [388, 361],
+        ),
+        (
+            PageId::NetworkDialog,
+            &[
+                "出击：LV.65",
+                "此前进行的出击信息仍然保留着。",
+                "是否继续？",
+            ],
+            vec![("确认", 731, 551, true)],
+            ActionTag::SortieContinue,
+            [731, 551],
+        ),
+        (
+            PageId::ExplorationResult,
+            &["探险结果", "出击记录", "完成"],
+            vec![("下一步", 905, 667, true)],
+            ActionTag::SortieContinue,
+            [905, 667],
+        ),
+    ];
+    for (page, labels, buttons, tag, point) in cases {
+        let evidence = replay(page, labels, &buttons);
+        let RuleDecision::Offer(spec) = decide(evidence) else {
+            panic!("{evidence:?}")
+        };
+        assert_eq!(spec.tag(), tag);
+        assert_eq!(spec.input_command(), &InputCommand::Tap(point.into()));
+    }
+}
+
+#[test]
+fn command_menu_chooses_the_solo_label_only_and_never_the_coop_card() {
+    let menu = replay(
+        PageId::Unknown,
+        &["作战指挥"],
+        &[("出击", 423, 532, false), ("联合作战", 870, 530, false)],
+    );
+    assert_eq!(menu.panel, SortiePanel::Command);
+    assert_eq!(menu.button, Some([423, 532].into()));
+    let home = replay(
+        PageId::Unknown,
+        &[],
+        &[
+            ("作战指挥", 1136, 190, false),
+            ("模拟", 1152, 252, false),
+            ("卡厄思", 1145, 314, false),
+        ],
+    );
+    assert_eq!(home.panel, SortiePanel::Home);
+    assert_eq!(home.button, Some([1136, 190].into()));
+    for labels in [
+        vec![("联合作战", 870, 530, false)],
+        vec![("出击", 813, 530, false), ("联合作战", 392, 530, false)],
+        vec![("出击", 398, 430, false), ("联合作战", 870, 530, false)],
+    ] {
+        assert_eq!(replay(PageId::Unknown, &["作战指挥"], &labels).button, None);
+    }
+}
+
+#[test]
+fn only_an_unambiguous_price_next_to_the_team_enter_button_can_be_offered() {
+    for (price, y) in [
+        ("10", 632),
+        ("10以太", 420),
+        ("30以太", 632),
+        ("30", 632),
+        ("30以太", 420),
+        ("60以太", 632),
+        ("30理性", 632),
+        ("以太不足", 632),
+        ("30水晶", 632),
+    ] {
+        let view = replay(
+            PageId::Formation,
+            &["出击", "危险变数", "LV.65"],
+            &[("进入", 921, 632, true), (price, 1159, y, true)],
+        );
+        assert_eq!(view.entry_cost, None, "{price}");
+        assert!(!matches!(decide(view), RuleDecision::Offer(_)));
+    }
+}
+
+#[test]
+fn carousel_requires_level_and_both_arrow_wings_and_wont_press_the_lock() {
+    let check = |level: &str, right: bool, complete: bool, locked: bool| {
+        let (frame, provider) = labels(
+            &["出击", "战术优化", "出击记录", "危险变量"],
+            &[(level, 635, 333, false), ("进入", 635, 659, true)],
+        );
+        let mut pixels = frame.bytes().to_vec();
+        let mut white = |x: i32, y: i32| {
+            let at = ((1280 * y + x) * 4) as usize;
+            pixels[at..at + 3].fill(244);
+        };
+        let (tip, dir) = if right { (902, -1) } else { (373, 1) };
+        for dy in -35i32..=35 {
+            if complete || dy < 0 {
+                white(tip + dir * dy.abs(), 363 + dy);
+                if dy.abs() <= 13 {
+                    white(tip + dir * 38, 363 + dy);
+                }
+            }
+        }
+        if locked {
+            for y in 657..669 {
+                for x in 790..800 {
+                    white(x, y);
+                }
+            }
+        }
+        read(
+            RgbaFrame::new(pixels).unwrap().view(Rotation::Normal, None),
+            PageId::Unknown,
+            Some(&provider),
+            config(),
+        )
+    };
+    for (name, right) in [("LV.50", true), ("LV.80", false)] {
+        let valid = check(name, right, true, false);
+        assert_eq!(valid.panel, SortiePanel::Lobby);
+        assert_eq!(valid.button, None);
+        let RuleDecision::Offer(spec) = decide(valid) else {
+            panic!("{valid:?}");
+        };
+        assert_eq!(spec.tag(), ActionTag::SortieDifficulty);
+        let InputCommand::Tap(point) = spec.input_command() else {
+            panic!("expected an arrow tap");
+        };
+        assert!(point.0[0].abs_diff(if right { 884 } else { 391 }) <= 2);
+        assert!(point.0[1].abs_diff(363) <= 2);
+        for invalid in [
+            check(name, !right, true, false),
+            check(name, right, false, false),
+        ] {
+            assert_eq!(invalid.level_button, None);
+            assert_eq!(decide(invalid), RuleDecision::Idle);
+        }
+    }
+    let unlocked = check("LV.65", true, true, false);
+    assert_eq!(unlocked.panel, SortiePanel::Lobby);
+    assert_eq!(unlocked.button, Some([635, 659].into()));
+    assert_eq!(check("LV.65", true, true, true).button, None);
+    assert_eq!(check("LV.?", true, true, false).button, None);
+}
+
+#[test]
+fn generic_confirm_or_unread_result_does_not_count_or_leave() {
+    for lines in [
+        vec!["探险结果", "完成"],
+        vec!["探险结果"],
+        vec!["探险结果", "完成", "失败"],
+    ] {
+        let evidence = replay(
+            PageId::ExplorationResult,
+            &lines,
+            &[("出击记录", 430, 635, false), ("确认", 828, 390, true)],
+        );
+        assert_eq!(evidence.button, None);
+        assert_eq!(decide(evidence), RuleDecision::Idle);
+    }
+}
+
+#[test]
+fn blocked_recharge_and_join_screens_never_take_the_underlying_go_button() {
+    for phrases in [
+        vec!["出击：LV.65", "是否以该难度进入？"],
+        vec!["理性不足。", "是否消耗30以太继续？"],
+        vec!["出击记录", "LV.65", "是否额外消耗1个资源进行出击？"],
+        vec!["请选择第二个会合的主战员。"],
+        vec!["出击", "危险变数", "硬核模式说明"],
+    ] {
+        let evidence = replay(
+            PageId::Unknown,
+            &phrases,
+            &[("出击", 980, 622, true), ("确认", 820, 380, true)],
+        );
+        assert_eq!(
+            decide(evidence),
+            RuleDecision::Hold(PauseReason::BattleTakeover)
+        );
+    }
+}
+
+#[test]
+fn title_alone_disabled_duplicate_and_unlocated_boxes_cannot_launch() {
+    assert_eq!(
+        replay(PageId::Unknown, &["出击"], &[]).panel,
+        SortiePanel::Absent
+    );
+    let labels = &["出击记录", "LV.65"];
+    for view in [
+        replay(PageId::Unknown, labels, &[("出击准备", 900, 452, false)]),
+        replay(
+            PageId::Unknown,
+            labels,
+            &[("出击准备", 900, 452, true), ("出击准备", 480, 480, true)],
+        ),
+        replay(PageId::Unknown, &["出击记录", "出击准备", "LV.65"], &[]),
+        replay(
+            PageId::Unknown,
+            &["出击记录", "出击准备", "LV.65"],
+            &[("出击准备", 790, 600, true)],
+        ),
+    ] {
+        assert_eq!(view.panel, SortiePanel::Lobby);
+        assert!(view.button.is_none());
+        assert_eq!(decide(view), RuleDecision::Idle);
+    }
+    let unrelated = replay(
+        PageId::ExplorationResult,
+        &["探险结果", "完成"],
+        &[("下一步", 860, 625, true)],
+    );
+    assert_eq!(unrelated.panel, SortiePanel::Absent);
+    let cancellation = replay(
+        PageId::Confirmation,
+        &["出击准备", "出击记录"],
+        &[("确认", 780, 412, true)],
+    );
+    assert_eq!(cancellation.panel, SortiePanel::Absent);
+}
+
+#[test]
+fn legacy_character_screen_text_can_only_block_never_start_a_sortie() {
+    for page in [PageId::CharacterFlash, PageId::CharacterCopy] {
+        assert_eq!(
+            replay(
+                page,
+                &["出击记录", "LV.65"],
+                &[("出击准备", 890, 531, true)]
+            )
+            .panel,
+            SortiePanel::Absent
+        );
+        let blocked = replay(
+            page,
+            &["理性不足", "是否消耗30以太继续？"],
+            &[("确认", 831, 563, true)],
+        );
+        assert_eq!(blocked.panel, SortiePanel::Payment);
+        assert_eq!(
+            blocked.normalize(FrameSnapshot::known(1, page)).page,
+            PageId::Sortie
+        );
+        assert_eq!(blocked.button, None);
+    }
+}
+
+#[test]
+fn shared_battle_and_farming_do_not_pay_for_sortie_ocr() {
+    let (image, ocr) = labels(
+        &["出击", "战术优化", "LV.65"],
+        &[("出击准备", 912, 614, true)],
+    );
+    for page in [
+        PageId::Battle,
+        PageId::Route,
+        PageId::Shop,
+        PageId::Dice,
+        PageId::Event,
+        PageId::Notice,
+    ] {
+        assert_eq!(
+            read(
+                image.view(Rotation::Normal, None),
+                page,
+                Some(&ocr),
+                config()
+            ),
+            SortieEvidence::default()
+        );
+    }
+    assert_eq!(
+        read(
+            image.view(Rotation::Normal, None),
+            PageId::Unknown,
+            Some(&ocr),
+            SortieConfig::default()
+        ),
+        SortieEvidence::default()
+    );
+    assert_eq!(ocr.calls.get(), 0);
+}
+
+#[test]
+#[ignore = "requires mainland home captures in SUGAR_SORTIE_HOME_FIXTURES"]
+fn historical_home_frames_if_supplied_use_the_verified_shortcut_in_both_orientations() {
+    let root =
+        std::env::var_os("SUGAR_SORTIE_HOME_FIXTURES").expect("set SUGAR_SORTIE_HOME_FIXTURES");
+    let mut n = 0;
+    for path in std::fs::read_dir(PathBuf::from(root)).unwrap() {
+        let path = path.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "png") {
+            continue;
+        }
+        let frame = RgbaFrame::new(image::open(&path).unwrap().into_rgba8().into_raw()).unwrap();
+        let ocr = Labels {
+            data: Vec::new(),
+            calls: Cell::new(0),
+        };
+        for (image, rotation) in [
+            (&frame, Rotation::Normal),
+            (&frame.reversed(), Rotation::Reversed),
+        ] {
+            let evidence = read(
+                image.view(rotation, None),
+                PageId::Home,
+                Some(&ocr),
+                config(),
+            );
+            assert_eq!(evidence.button, Some([1150, 192].into()), "{path:?}");
+            assert_eq!(evidence.panel, SortiePanel::Home);
+            assert_eq!(ocr.calls.get(), 0);
+            n += 1;
+        }
+    }
+    assert!(n > 0, "empty home fixture folder");
+    eprintln!("verified {n} home frames (both orientations)");
+}

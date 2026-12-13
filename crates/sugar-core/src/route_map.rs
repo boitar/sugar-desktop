@@ -98,6 +98,20 @@ pub struct MapTile {
 }
 
 impl MapTile {
+    // The expanded map reads terrain and badges separately. Keep the raw kind
+    // for stitching, but use the same player weights as the compact map.
+    pub(crate) fn scoring_kind(self) -> RouteNode {
+        if !self.reward.mask_body && !self.reward.desire {
+            return self.kind;
+        }
+        match self.kind {
+            RouteNode::Battle => RouteNode::BattleReward,
+            RouteNode::Elite => RouteNode::EliteReward,
+            RouteNode::Event => RouteNode::EventReward,
+            other => other,
+        }
+    }
+
     pub fn season_reward_name(self, season: crate::seasons::Season) -> Option<&'static str> {
         use crate::seasons::Season::*;
         match season {
@@ -145,7 +159,8 @@ impl RouteGraph {
             .flatten()
             .zip(new.tiles.iter().flatten())
         {
-            if stored.is_none() {
+            // Badge evidence can change without a change in the map fingerprint.
+            if current.is_some() {
                 *stored = *current;
             }
         }
@@ -163,9 +178,17 @@ impl RouteGraph {
     }
 }
 
+/// Only the next column is visible. A missing read never disproves a survey badge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompactBadge {
+    Mask(bool),
+    Desire(bool),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MapEvidence {
     origins: [[Option<bool>; 5]; 4],
+    badges: [[Option<CompactBadge>; 5]; 6],
     pub graph: RouteGraph,
     pub upper: Option<bool>,
     pub fingerprint: Option<BoardFingerprint>,
@@ -173,6 +196,23 @@ pub struct MapEvidence {
 }
 
 impl MapEvidence {
+    pub fn set_badge(&mut self, point: NodePosition, badge: Option<CompactBadge>) {
+        let (col, row) = point.indexes();
+        self.badges[col][row] = badge;
+        if let Some(tile) = self.graph.tiles[col][row].as_mut() {
+            match badge {
+                Some(CompactBadge::Desire(found)) => tile.reward.desire = found,
+                Some(CompactBadge::Mask(found)) => tile.reward.mask_body = found,
+                None => {}
+            }
+        }
+    }
+
+    pub fn badge(&self, point: NodePosition) -> Option<CompactBadge> {
+        let (col, row) = point.indexes();
+        self.badges[col][row]
+    }
+
     pub fn set_origin(&mut self, point: NodePosition, signal: Option<bool>) {
         let (col, row) = point.indexes();
         if let Some(col) = self.origins.get_mut(col) {
@@ -194,7 +234,7 @@ impl MapEvidence {
 pub struct RouteWeights(pub [f64; 8]);
 
 impl RouteWeights {
-    fn score(self, kind: RouteNode) -> f64 {
+    pub(crate) fn score(self, kind: RouteNode) -> f64 {
         let i = kind as usize;
         if i == 0 { 0.0 } else { self.0[i - 1] }
     }
@@ -207,6 +247,7 @@ pub struct RewardWeights {
     pub memory: f64,
     pub desire: f64,
     pub s3: Option<S3RewardPriority>,
+    pub custom_scale: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -221,29 +262,44 @@ pub struct S3RewardPriority {
 
 impl S3RewardPriority {
     pub fn bonus(self, reward: RouteReward, base: f64) -> f64 {
+        self.points(reward, base, false)
+    }
+
+    fn points(self, reward: RouteReward, base: f64, custom: bool) -> f64 {
         if base == 8_f64.powi(11) {
             return 0.0;
         }
         let mask =
             reward.mask_body && self.mask_needed || reward.mask_engraving && self.mark_needed;
         let tiebreak = base / 8_f64.powi(10) + f64::from(mask);
+        let priority = |rank, points| {
+            if custom {
+                points
+            } else {
+                8_f64.powi(rank) - base + tiebreak
+            }
+        };
         if mask && self.mask_first {
-            return 8_f64.powi(9) - base + tiebreak;
+            return priority(9, 100.0);
         }
         if self.gear_needed {
             if reward.light_engraving && self.light_needed
                 || reward.dark_engraving && self.dark_needed
             {
-                return 8_f64.powi(if self.mask_first { 8 } else { 10 }) - base + tiebreak;
+                return if self.mask_first {
+                    priority(8, 80.0)
+                } else {
+                    priority(10, 100.0)
+                };
             }
             if reward.equipment || reward.engraving {
-                return 8_f64.powi(8) - base + tiebreak;
+                return priority(8, 80.0);
             }
-            if reward.mask_only {
+            if reward.mask_only && !custom {
                 return 8_f64.powi(if mask { 5 } else { 3 }) - base;
             }
         }
-        f64::from(mask)
+        f64::from(mask) * if custom { 40.0 } else { 1.0 }
     }
 }
 
@@ -256,9 +312,18 @@ impl RewardWeights {
             (self.desire, reward.desire),
         ]
         .into_iter()
-        .filter_map(|(value, enabled)| enabled.then_some(value))
+        .filter_map(|(value, enabled)| {
+            enabled.then_some(if self.custom_scale {
+                value.min(100.0)
+            } else {
+                value
+            })
+        })
         .sum::<f64>();
-        generic + self.s3.map_or(0.0, |policy| policy.bonus(reward, base))
+        generic
+            + self
+                .s3
+                .map_or(0.0, |policy| policy.points(reward, base, self.custom_scale))
     }
 }
 
@@ -267,8 +332,9 @@ pub(crate) fn route_tile_score(
     weights: RouteWeights,
     bonus: Option<RewardWeights>,
 ) -> f64 {
-    let base = weights.score(tile.kind);
+    let base = weights.score(tile.scoring_kind());
     match bonus {
+        Some(bonus) if bonus.custom_scale => base + bonus.points(tile.reward, base),
         Some(bonus) => (base + bonus.points(tile.reward, base)).max(0.001),
         None => base,
     }
@@ -455,6 +521,9 @@ pub struct MapConfig {
     pub finish_at: Option<FloorProgress>,
     pub route_order: Vec<RouteNode>,
     pub season_order: Vec<RouteNode>,
+    pub general_weights: Option<[u8; 8]>,
+    pub season_weights: [Option<[u8; 8]>; 5],
+    pub route_element: Option<u8>,
     pub order_mode: RouteOrderMode,
     pub use_saved_order: bool,
     pub collection: bool,
@@ -470,6 +539,9 @@ impl Default for MapConfig {
             finish_at: None,
             route_order: Vec::new(),
             season_order: Vec::new(),
+            general_weights: None,
+            season_weights: [None; 5],
+            route_element: None,
             order_mode: RouteOrderMode::default(),
             use_saved_order: true,
             collection: false,
@@ -480,6 +552,24 @@ impl Default for MapConfig {
 }
 
 impl MapConfig {
+    fn custom_weights(&self) -> Option<(RouteWeightSource, [u8; 8])> {
+        if self.collection || !self.use_saved_order {
+            return None;
+        }
+        if self.order_mode != RouteOrderMode::General {
+            if let Some(season @ 1..=5) = self.route_element
+                && let Some(weights) = self.season_weights[usize::from(season - 1)]
+            {
+                return Some((RouteWeightSource::Season(season), weights));
+            }
+            if !self.season_order.is_empty() {
+                return None;
+            }
+        }
+        self.general_weights
+            .map(|weights| (RouteWeightSource::General, weights))
+    }
+
     pub(crate) fn saved_order(&self) -> &[RouteNode] {
         if !self.use_saved_order {
             return &[];
@@ -494,6 +584,23 @@ impl MapConfig {
                 &self.season_order
             }
             RouteOrderMode::GeneralOrSeasonal => &self.route_order,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteWeightSource {
+    General,
+    Season(u8),
+    Stage(crate::season_s3::S3Stage),
+}
+
+impl std::fmt::Display for RouteWeightSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::General => f.write_str("常规"),
+            Self::Season(season) => write!(f, "S{season}"),
+            Self::Stage(stage) => write!(f, "S3 · {}", stage.name()),
         }
     }
 }
@@ -592,6 +699,30 @@ pub struct MapSignals {
     pub node_order: Option<[RouteNode; 8]>,
     pub override_weights: Option<RouteWeights>,
     pub reward_weights: Option<RewardWeights>,
+    /// Display only. A missing bonus alone does not imply a completed goal.
+    pub fulfilled_reward_note: Option<&'static str>,
+    pub custom_weight_source: Option<RouteWeightSource>,
+}
+
+impl MapSignals {
+    pub(crate) fn set_custom_weights(&mut self, source: RouteWeightSource, values: [u8; 8]) {
+        self.custom_weight_source = Some(source);
+        self.override_weights = Some(RouteWeights(values.map(f64::from)));
+    }
+
+    pub(crate) fn apply_custom_weights(&mut self, cfg: &MapConfig) {
+        if self.override_weights.is_none()
+            && let Some((source, values)) = cfg.custom_weights()
+        {
+            self.set_custom_weights(source, values);
+        }
+        if self.custom_weight_source.is_some() {
+            self.node_order = None;
+            if let Some(reward) = &mut self.reward_weights {
+                reward.custom_scale = true;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -805,7 +936,9 @@ impl RouteMap {
             origin.column + 1,
             weights,
             signals.reward_weights,
-            cfg.capture_event_titles && signals.node_order.is_none(),
+            cfg.capture_event_titles
+                && signals.node_order.is_none()
+                && signals.custom_weight_source.is_none(),
         ) else {
             return self.unread(ctx, signals);
         };
@@ -893,11 +1026,11 @@ impl RouteMap {
         self.next_safety = selected_kind
             .filter(|kind| matches!(kind, RouteNode::Safety | RouteNode::Shop))
             .map(|kind| {
-                let before_boss = kind == RouteNode::Shop
-                    && origin.column == 3
+                let before_boss = kind == RouteNode::Shop && origin.column == 3;
+                let first_boss = before_boss
                     && matches!(
                         progress,
-                        Some(FloorProgress::First | FloorProgress::Second | FloorProgress::Third)
+                        Some(FloorProgress::First | FloorProgress::BeforeFirstBoss)
                     );
                 SafetyArrival {
                     kind,
@@ -905,10 +1038,8 @@ impl RouteMap {
                     source_sequence: ctx.frame.sequence,
                     arrival: None,
                     before_boss,
-                    first_boss: before_boss && progress == Some(FloorProgress::First),
-                    first_floor_end: before_boss
-                        && progress == Some(FloorProgress::First)
-                        && signals.first_floor_engraving_gate,
+                    first_boss,
+                    first_floor_end: first_boss && signals.first_floor_engraving_gate,
                 }
             });
         Self::tap(pick)
@@ -1017,6 +1148,38 @@ mod route_stability_tests {
     fn assert_pick(decision: RuleDecision, pick: RoutePick) {
         assert!(matches!(decision, RuleDecision::Offer(action)
             if *action.input_command() == crate::InputCommand::Tap(pick.point())));
+    }
+
+    #[test]
+    fn f06_local_fallback_uses_confirmed_desire_until_the_goal_is_met() {
+        let mut evidence = readable(NodePosition::new(3, 2).unwrap(), 1);
+        let target = NodePosition::new(4, 3).unwrap();
+        evidence.set_badge(target, Some(CompactBadge::Desire(true)));
+        for (bonus, pick) in [(100., RoutePick::Middle), (0., RoutePick::Upper)] {
+            let mut map = RouteMap::default();
+            let mut decide = |ctx| {
+                map.select(
+                    &ctx,
+                    &MapConfig {
+                        farming: true,
+                        full_flow: true,
+                        ..Default::default()
+                    },
+                    &RouteNeeds::default(),
+                    &evidence,
+                    MapSignals {
+                        override_weights: Some(RouteWeights([1.; 8])),
+                        reward_weights: Some(RewardWeights {
+                            desire: bonus,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+            };
+            assert_eq!(decide(frame(1, 0)), RuleDecision::Idle);
+            assert_pick(decide(frame(2, 500)), pick);
+        }
     }
 
     #[test]

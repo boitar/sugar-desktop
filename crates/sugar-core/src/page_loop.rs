@@ -2,11 +2,25 @@ use crate::{
     ActionIntent, ActionTag, AttemptId, DeliveryReport, FrameSnapshot, InputCommand, PageId,
     ReceiptPolicy, Rotation,
 };
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 // The observed skip/cancel cycle can take just under ten seconds per round trip.
 const LOOP_WINDOW_MS: u64 = 25_000;
 const PRIOR_ACTIONS: usize = 5;
+
+pub(crate) fn dialog_fingerprint(frame: FrameSnapshot) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (
+        frame.page,
+        frame.subtype,
+        frame.motion.map(|motion| motion.0),
+    )
+        .hash(&mut hash);
+    hash.finish()
+}
 
 /// Frame sequences from the two sides of a repeated navigation loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -35,18 +49,16 @@ impl Screen {
         {
             return None;
         }
-        let strict = matches!(
-            page,
-            PageId::Shop | PageId::Confirmation | PageId::NetworkDialog
-        );
-        let fingerprint = frame.flags.loop_fingerprint.or_else(|| {
-            if strict {
-                return None;
+        let fingerprint = frame.flags.loop_fingerprint.or_else(|| match page {
+            PageId::Shop => None,
+            PageId::Confirmation | PageId::NetworkDialog if frame.is_confirmation_dialog() => {
+                Some(dialog_fingerprint(frame))
             }
-            frame
+            PageId::NetworkDialog => None,
+            _ => frame
                 .board
                 .map(|board| board.0)
-                .or(frame.motion.map(|motion| motion.0))
+                .or(frame.motion.map(|motion| motion.0)),
         })?;
         Some(Self {
             page,
@@ -64,9 +76,22 @@ struct Sample {
     action: ActionTag,
     input: InputCommand,
     at_ms: u64,
+    has_receipt: bool,
 }
 
 impl Sample {
+    fn cancels_dialog(&self) -> bool {
+        matches!(
+            self.screen.page,
+            PageId::Confirmation | PageId::NetworkDialog
+        ) && matches!(
+            self.action,
+            ActionTag::DismissModal
+                | ActionTag::RemovalMemoryLimitCancel
+                | ActionTag::ExtraRewardCancel
+        ) && matches!(self.input, InputCommand::Tap(point) if point.0[0] < 640)
+    }
+
     fn matches(&self, other: &Self) -> bool {
         self.screen == other.screen
             && self.action == other.action
@@ -122,9 +147,7 @@ impl PageLoop {
         };
         let screen = Screen::from_frame(frame);
         let Some(screen) = screen.filter(|_| {
-            intent.transaction.is_none()
-                && intent.action.policy().receipt == ReceiptPolicy::None
-                && matches!(intent.input, InputCommand::Tap(_) | InputCommand::Back)
+            matches!(intent.input, InputCommand::Tap(_) | InputCommand::Back)
                 && !matches!(
                     intent.action,
                     CrystalCancel
@@ -149,6 +172,8 @@ impl PageLoop {
             action: intent.action,
             input: intent.input.clone(),
             at_ms: now_ms,
+            has_receipt: intent.transaction.is_some()
+                || intent.action.policy().receipt != ReceiptPolicy::None,
         };
         while self
             .sent
@@ -159,6 +184,9 @@ impl PageLoop {
         }
         let evidence = (self.sent.len() == PRIOR_ACTIONS
             && !same_page(self.sent[0].screen, self.sent[1].screen)
+            && ((!self.sent[0].has_receipt && !self.sent[1].has_receipt)
+                || self.sent[0].cancels_dialog()
+                || self.sent[1].cancels_dialog())
             && self.sent[0].matches(&self.sent[2])
             && self.sent[0].matches(&self.sent[4])
             && self.sent[1].matches(&self.sent[3])
@@ -202,4 +230,51 @@ impl PageLoop {
 
 fn same_page(first: Screen, second: Screen) -> bool {
     (first.page, first.subtype) == (second.page, second.subtype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BoardFingerprint, LogicalPoint, MotionFingerprint, PageVisit, TransactionId};
+
+    #[test]
+    fn a_transactional_entry_is_counted_with_a_cancel_but_not_with_a_confirm() {
+        for cancel in [false, true] {
+            let mut detector = PageLoop::default();
+            for seq in 1..=6 {
+                let entry = seq % 2 == 1;
+                let frame = if entry {
+                    FrameSnapshot::known(seq, PageId::CodexSynthesis)
+                        .with_board(BoardFingerprint(31))
+                } else {
+                    FrameSnapshot {
+                        subtype: Some(1),
+                        motion: Some(MotionFingerprint(22)),
+                        ..FrameSnapshot::known(seq, PageId::NetworkDialog)
+                    }
+                };
+                let intent = ActionIntent {
+                    attempt: AttemptId(seq),
+                    visit: PageVisit(seq),
+                    transaction: entry.then_some(TransactionId(seq)),
+                    action: if entry {
+                        ActionTag::CodexSynthesis
+                    } else {
+                        ActionTag::DismissModal
+                    },
+                    input: InputCommand::Tap(if entry {
+                        LogicalPoint::new(200, 665)
+                    } else {
+                        LogicalPoint::new(if cancel { 435 } else { 843 }, 496)
+                    }),
+                };
+                detector.observe(frame);
+                assert_eq!(
+                    detector.prepare(frame, seq * 1500, &intent).is_some(),
+                    cancel && seq == 6
+                );
+                detector.delivery(intent.attempt, DeliveryReport::Sent);
+            }
+        }
+    }
 }

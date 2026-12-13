@@ -48,7 +48,8 @@ impl DesireShopEvidence {
 #[derive(Clone, Debug, Default)]
 pub struct DesireShopState {
     target: Option<GoalName>,
-    began: Option<u64>,
+    inherit_since: Option<u64>,
+    receipt_since: Option<u64>,
     selected: Option<(usize, u64, u64)>,
     inherit_seen: bool,
     inherit_confirmed: bool,
@@ -101,8 +102,6 @@ impl DesireShopState {
             return None;
         }
         let target = self.target.clone()?;
-        let began = *self.began.get_or_insert(ctx.now_ms);
-        let timeout = ctx.now_ms.saturating_sub(began) >= 2_000;
         let idle = || Some(RewardPlan::plain(RuleDecision::Idle));
         let tap = |tag, point, completion| {
             Some(RewardPlan::plain(RuleDecision::Offer(
@@ -111,6 +110,7 @@ impl DesireShopState {
         };
         match view.stage {
             Some(DesireShopStage::Inherit) => {
+                let began = *self.inherit_since.get_or_insert(ctx.now_ms);
                 self.inherit_seen = true;
                 let candidate = if let Some((evidence, policy, _)) = season {
                     (0..2).find(|&slot| {
@@ -150,7 +150,7 @@ impl DesireShopState {
                         }
                     }
                 }
-                if timeout && view.skip_ready {
+                if ctx.now_ms.saturating_sub(began) >= 2_000 && view.skip_ready {
                     return tap(
                         ActionTag::DesireInheritSkip,
                         [915, 669],
@@ -159,8 +159,18 @@ impl DesireShopState {
                 }
                 idle()
             }
-            Some(DesireShopStage::Receipt) if view.close_ready => {
-                if view.receipt_name.is_none() && !timeout {
+            Some(DesireShopStage::Receipt) => {
+                let began = *self.receipt_since.get_or_insert(ctx.now_ms);
+                if !view.close_ready {
+                    return idle();
+                }
+                let incomplete = season.is_some_and(|(ev, policy, _)| {
+                    view.receipt_name.as_ref() == Some(&target)
+                        && policy.incomplete_receipt(ev.receipt.as_ref())
+                });
+                if (view.receipt_name.is_none() || incomplete)
+                    && ctx.now_ms.saturating_sub(began) < 2_000
+                {
                     return idle();
                 }
                 let Some(id) = tx else {
@@ -175,11 +185,15 @@ impl DesireShopState {
                 let qualified = verified && season.is_none_or(|(_, _, ready)| ready);
                 let action = ActionSpec::transaction(ActionTag::DesireReceiptClose, [640, 675], id)
                     .expect("pinned desire receipt");
-                Some(RewardPlan::tracked(
+                let mut plan = RewardPlan::tracked(
                     action,
                     qualified.then_some(GoalFact::Desire(target)),
                     RewardProof::OwnedDesireReceipt,
-                ))
+                );
+                if incomplete || view.receipt_name.is_none() {
+                    plan.commit.assignment = Some((crate::GoalKind::Desire, id));
+                }
+                Some(plan)
             }
             _ => idle(),
         }

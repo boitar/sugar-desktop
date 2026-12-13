@@ -67,6 +67,34 @@ fn shop_previews_affordable_gear_with_unread_engraving_before_refreshing() {
 }
 
 #[test]
+fn shop_removal_rechecks_an_unread_balance_before_accepting_or_leaving() {
+    for gear_first in [false, true] {
+        for (balance, expected) in [
+            (Some(500), ActionTag::Navigate),
+            (Some(499), ActionTag::LeaveShop),
+            (None, ActionTag::LeaveShop),
+        ] {
+            let mut shop = RouteShop::default();
+            let config = ShopConfig {
+                enabled: true,
+                gear_first,
+                removal_allowed: true,
+                removal_minimum: Some(500),
+                ..ShopConfig::default()
+            };
+            let mut view = ShopEvidence::default();
+            let first = context(PageId::Shop, 1, 1_000, 1, None);
+            assert_eq!(shop.decide(&first, &config, &view), RuleDecision::Idle);
+            assert_eq!(shop.decide(&first, &config, &view), RuleDecision::Idle);
+            view.credits = balance;
+            let next = context(PageId::Shop, 2, 1_250, 1, None);
+            assert_eq!(target(shop.decide(&next, &config, &view)).0, expected);
+            assert_eq!(shop.removal_requested(), expected == ActionTag::Navigate);
+        }
+    }
+}
+
+#[test]
 fn paid_refresh_requires_stable_stock_change_when_balance_is_unreadable() {
     let mut shop = RouteShop::default();
     let config = ShopConfig {
@@ -86,9 +114,11 @@ fn paid_refresh_requires_stable_stock_change_when_balance_is_unreadable() {
     };
     assert_eq!(
         target(shop.decide(&context(PageId::Shop, 1, 1000, 1, None), &config, &view)).0,
-        ActionTag::Navigate
+        ActionTag::ShopRefresh
     );
-    view.refresh_confirmation = Some(TransactionId(7));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(7),
+    ));
     assert_eq!(
         target(shop.decide(
             &context(PageId::Confirmation, 2, 1600, 2, None),
@@ -307,7 +337,9 @@ fn shop_trace(trace: &mut Trace) {
     trace.push(name, 1, shop.decide(&input(1, 2_100), &cfg, &view));
     view.credits = Some(350);
     trace.push(name, 2, shop.decide(&input(2, 2_250), &cfg, &view));
-    view.refresh_confirmation = Some(TransactionId(10));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(10),
+    ));
     let confirmation = shop.decide(
         &context(PageId::Confirmation, 3, 2_600, 2, None),
         &cfg,
@@ -336,10 +368,16 @@ fn shop_trace(trace: &mut Trace) {
     for (label, credits) in [("None", None), ("349", Some(349)), ("350", Some(350))] {
         let mut shop = RouteShop::default();
         view.credits = credits;
+        if credits.is_none() {
+            assert_eq!(
+                shop.decide(&input(1, 2_000), &cfg, &view),
+                RuleDecision::Idle
+            );
+        }
         trace.push(
             "shop-removal-limit",
             label,
-            shop.decide(&input(1, 2_000), &cfg, &view),
+            shop.decide(&input(2, 2_250), &cfg, &view),
         );
     }
 
@@ -457,7 +495,9 @@ fn shop_confirmation_requires_scoped_modal_and_cannot_be_reoffered() {
         ..ShopEvidence::default()
     };
     let mut modal = context(PageId::Confirmation, 3, 2_600, 2, None);
-    view.refresh_confirmation = Some(TransactionId(7));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(7),
+    ));
     assert_eq!(shop.decide(&modal, &cfg, &view), RuleDecision::Idle);
     let (_, _, completion) =
         target(shop.decide(&context(PageId::Shop, 1, 1_000, 1, None), &cfg, &view));
@@ -465,14 +505,18 @@ fn shop_confirmation_requires_scoped_modal_and_cannot_be_reoffered() {
     modal.frame.flags.network_retry = true;
     assert_eq!(shop.decide(&modal, &cfg, &view), RuleDecision::Idle);
     modal.frame.flags.network_retry = false;
-    view.refresh_confirmation = None;
+    view.refresh_modal = None;
     assert_eq!(shop.decide(&modal, &cfg, &view), RuleDecision::Idle);
-    view.refresh_confirmation = Some(TransactionId(7));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(7),
+    ));
     assert_eq!(
         target(shop.decide(&modal, &cfg, &view)).0,
         ActionTag::ShopRefreshConfirm
     );
-    view.refresh_confirmation = Some(TransactionId(8));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(8),
+    ));
     modal.frame.sequence = 4;
     assert_eq!(shop.decide(&modal, &cfg, &view), RuleDecision::Idle);
     let mut round = sugar_core::round::Round::new(
@@ -550,6 +594,76 @@ fn event_requires_separate_confirmation_and_bounds_title_retries() {
         target(events.decide(&input, &cfg, &view)).2,
         Completion::Advanced
     );
+}
+
+#[test]
+fn returning_from_a_shop_without_route_metadata_checks_for_a_visible_gold_flash() {
+    use sugar_core::{
+        GoalActor, GoalConfig, GoalLedger, GoalSection,
+        route_handlers::{RouteConfig, RouteObservation, Routes},
+        route_safety::SafetyArrival,
+    };
+
+    // A known ordinary shop has no gold pickup. A route fallback may have lost that classification.
+    for confirmed_ordinary in [false, true] {
+        let mut routes = Routes::default();
+        let mut ledger = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Top,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: false,
+            quotas: Default::default(),
+            targets: Vec::new(),
+        });
+        let mut cfg = RouteConfig::default();
+        cfg.safety.enabled = true;
+        cfg.safety.prefer_meditation = true;
+        let mut evidence = RouteObservation::default();
+        evidence.safety.meditation_allowed = true;
+        evidence.safety.arrival = confirmed_ordinary.then_some(SafetyArrival {
+            visit: PageVisit(1),
+            has_shop: true,
+            ..Default::default()
+        });
+
+        let first = context(PageId::Safety, 1, 100, 1, None);
+        routes.observe(&first, &evidence, &mut ledger);
+        assert_eq!(
+            routes.decide(&first, &cfg, &evidence, &ledger),
+            Some(RuleDecision::Idle)
+        );
+        let opening = context(PageId::Safety, 2, 1000, 1, None);
+        let tag = routes
+            .decide(&opening, &cfg, &evidence, &ledger)
+            .map(target)
+            .unwrap()
+            .0;
+        assert_eq!(
+            tag,
+            if confirmed_ordinary {
+                ActionTag::OpenSafetyShop
+            } else {
+                ActionTag::SafetyShopProbe
+            }
+        );
+        routes.observe(
+            &context(PageId::Shop, 3, 1300, 2, None),
+            &evidence,
+            &mut ledger,
+        );
+
+        evidence.safety.arrival = None;
+        let point = LogicalPoint::new(792, 233);
+        evidence.safety.gold = GoldFlash::Present(point);
+        let back = context(PageId::Safety, 4, 1600, 3, None);
+        routes.observe(&back, &evidence, &mut ledger);
+        let (action, clicked, _) = target(routes.decide(&back, &cfg, &evidence, &ledger).unwrap());
+        if confirmed_ordinary {
+            assert_eq!(action, ActionTag::SafetyMeditation);
+        } else {
+            assert_eq!((action, clicked), (ActionTag::SafetyGoldFlash, point));
+        }
+    }
 }
 
 #[test]
@@ -781,7 +895,9 @@ fn unconfirmed_paid_refresh_does_not_own_later_shop_dialogs() {
     view.refresh_available = Some(false);
     let _ = shop.decide(&at_shop(3, 4100), &cfg, &view);
     assert!(!shop.payment_pending());
-    view.refresh_confirmation = Some(TransactionId(7));
+    view.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        TransactionId(7),
+    ));
     assert_eq!(
         shop.decide(
             &context(PageId::Confirmation, 4, 4200, 2, None),

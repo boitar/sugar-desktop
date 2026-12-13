@@ -179,7 +179,9 @@ actions! {
     NightmareConfirm=>NAV, EscapeClose=>NAV, OpenSafetyShop=>NAV, LeaveShop=>NAV, SafetySkip=>NAV,
     CheckpointConfirm=>NAV, SkipReward=>NAV, RefineFreeEquipment=>NAV, WaypointReturn=>NAV,
     ClinicReportConfirm=>NAV, EnterSeason=>NAV, WorkshopLeave=>NAV, GearEngravingSkip=>NAV,
-    Reconnect=>dismiss(NAV,&[PageId::NetworkDialog]), CloseNotice=>dismiss(NAV,&[PageId::Notice,PageId::ItemReceipt]),
+    Reconnect=>dismiss(NAV,&[PageId::NetworkDialog]),
+    CloseNotice=>dismiss(ActionPolicy {timeout_ms:1500,retry:RetryPolicy::Limited(2),..NAV},&[PageId::Notice,PageId::ItemReceipt]),
+    CloseInterrupt=>dismiss(ActionPolicy {retry:RetryPolicy::Limited(1), ..NAV},&[PageId::Notice]),
     CloseAnnouncement=>dismiss(NAV,&[PageId::Announcement]), CloseCardDetail=>dismiss(NAV,&[PageId::CardDetail]),
     FlashEffectSkip=>dismiss(STATE_RETRY,&[PageId::FlashEffect,PageId::FlashEffectNext]),
     FlashEffectChoose=>dismiss(ActionPolicy::stateful(1500,3),&[PageId::FlashEffect,PageId::FlashEffectNext]),
@@ -192,8 +194,9 @@ actions! {
     StorySafeTap=>STATE,
     TeamModeSwitch=>STATE_RETRY, TeamEnter=>STATE_RETRY, CodexEnter=>STATE_RETRY, SeasonEnter=>STATE_RETRY,
     SeasonSelectionReturn=>STATE_RETRY, BossSelect=>STATE_RETRY, EventTitleReveal=>STATE_RETRY,
-    EventChoice=>STATE_RETRY, EventFallbackConfirm=>STATE_RETRY, EventBadge=>STATE_RETRY,
+    EventChoice=>STATE_RETRY, EventConfirm=>STATE_RETRY, EventFallbackConfirm=>STATE_RETRY, EventBadge=>STATE_RETRY,
     SafetyShopProbe=>STATE, SafetyMeditation=>STATE_RETRY, SafetyGoldFlash=>STATE_RETRY,
+    SafetyRest=>NAV, SafetyTrain=>NAV, ClinicConsult=>NAV, ShopRefresh=>NAV,
     MeditationConfirm=>STATE_RETRY, StorageContinue=>STATE_RETRY, StorageDelete=>STATE, ClinicExitAfterPayment=>STATE_RETRY,
     ExtraRewardCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]), RemovalMemoryLimitCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Confirmation]),
     RemovalSafeSkip=>STATE_RETRY, RemovalPreviewSelect=>STATE_RETRY,
@@ -205,18 +208,38 @@ actions! {
     MemoryConfirm=>ActionPolicy {timeout_ms:5000, retry:RetryPolicy::Navigation {fast_retries:3,backoff_ms:6000}, ..STATE},
     CodexRewardSelect=>STATE_RETRY, CodexOpen=>STATE_RETRY, CodexReplace=>STATE_RETRY,
     FlashPresetConfirm=>STATE_RETRY, CopyPresetConfirm=>ActionPolicy::stateful(3000,3),
-    CopyPresetSelect=>STATE_RETRY, FlashListRecovery=>STATE_RETRY, BorrowedFlashSkip=>STATE_RETRY,
-    ClinicCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Clinic]), DesireReceiptClose=>dismiss(TRACKED,&[PageId::Notice,PageId::ItemReceipt,PageId::DesireReward]), DesireInheritSkip=>STATE_RETRY,
+    FlashListRecovery=>STATE_RETRY, BorrowedFlashSkip=>STATE_RETRY,
+    ClinicCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Clinic]),
+    DesireReceiptClose=>dismiss(ActionPolicy {timeout_ms:1500,retry:RetryPolicy::Limited(2),..TRACKED},&[PageId::Notice,PageId::ItemReceipt,PageId::DesireReward]), DesireInheritSkip=>STATE_RETRY,
     DesireLeave=>STATE_RETRY, DesireConfirm=>STATE_RETRY, DesireActor=>STATE_RETRY,
     DismissModal=>dismiss(NAV,&[PageId::Confirmation,PageId::NetworkDialog]),
     PopupPreference=>dismiss(STATE,&[PageId::Confirmation,PageId::NetworkDialog]),
     ClinicOpen=>NAV, ClinicSelectPatient=>STATE_RETRY, BattleCardChoice=>STATE_RETRY,
-    ExplorationResultContinue=>NAV, CollapseTreat=>NAV, CollapseContinue=>NAV,
-    BattleStart=>STATE_RETRY, EnemyInfoClose=>STATE_RETRY, ResetRound=>STATE_RETRY,
+    CopyPreviewClose=>ActionPolicy::stateful(3000,3),
+    WorkshopProcess=>NAV, WorkshopChange=>NAV, MemoryRefresh=>NAV, MaskRefresh=>NAV, PromiseConfirm=>NAV,
+    ExplorationResultContinue=>ActionPolicy {retry:RetryPolicy::Limited(2),..NAV}, CollapseTreat=>NAV, CollapseContinue=>NAV,
+    BattleStart=>STATE_RETRY, EnemyInfoClose=>STATE_RETRY,
+    BattleAuto=>STATE, BattleSpeed=>STATE, BattlePlay=>STATE, BattleEndTurn=>STATE,
+    SortieOpen=>STATE, SortieDifficulty=>STATE, SortieStart=>STATE, SortieContinue=>STATE,
     EventCopyReceipt=>TRACKED, MaskConfirm=>TRACKED, MaskEngravingConfirm=>TRACKED,
     GearEngravingConfirm=>TRACKED, RewardReceipt=>TRACKED, CodexFreeClaim=>TRACKED,
     TreasuryPickup=>ActionPolicy {retry:RetryPolicy::Navigation {fast_retries:2,backoff_ms:6000}, ..TRACKED},
-    SelectCard=>STATE, Scroll=>STATE, HoldSwipe=>STATE, ReleaseTouch=>STATE,
+    SelectCard=>STATE, Scroll=>STATE, HoldSwipe=>STATE,
+}
+
+impl ActionTag {
+    pub fn is_battle_input(self) -> bool {
+        matches!(
+            self,
+            Self::BattleStart
+                | Self::EnemyInfoClose
+                | Self::BattleCardChoice
+                | Self::BattleAuto
+                | Self::BattleSpeed
+                | Self::BattlePlay
+                | Self::BattleEndTurn
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

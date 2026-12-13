@@ -1,7 +1,7 @@
 //! Entry and recovery decisions over confirmed snapshots, without device effects.
 use crate::{
     ActionSpec, ActionTag, Completion, InputCommand, LogicalPoint, PageId, PageVisit, PauseReason,
-    RuleContext, RuleDecision,
+    RuleContext, RuleDecision, rules_common::StorageResult,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -43,8 +43,30 @@ pub struct EntryConfig {
     pub requires_storage: bool,
     pub track_full_flow: bool,
     pub complete_rounds: u16,
+    /// Session quota for verified wins kept as qualified saves. Zero disables it.
+    pub qualified_saves: u16,
     pub debug_rounds: u16,
     pub continue_after_goal: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LimitProblem {
+    NeedsFullFlow,
+    NeedsRequiredGoal,
+}
+
+impl EntryConfig {
+    /// An existing codex can remove both a season's targets and its full-run override.
+    pub fn limit_problem(&self, goals: &crate::GoalLedger) -> Option<LimitProblem> {
+        if self.complete_rounds == 0 && self.qualified_saves == 0 {
+            return None;
+        }
+        if !self.track_full_flow || !goals.full_flow() {
+            return Some(LimitProblem::NeedsFullFlow);
+        }
+        (self.complete_rounds == 0 && !goals.has_required_goals())
+            .then_some(LimitProblem::NeedsRequiredGoal)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,9 +90,12 @@ pub struct RunEvidence {
     pub failed: bool,
     pub aborted: bool,
     pub storage_offered: bool,
+    pub storage_completed: bool,
     pub storage_confirmed: bool,
+    pub storage_result: Option<StorageResult>,
     pub season_returned: bool,
     pub debug_storage_handled: bool,
+    pub has_required_goals: bool,
     pub qualified: bool,
     pub ready_to_stop: bool,
 }
@@ -78,8 +103,38 @@ pub struct RunEvidence {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntryStop {
     Consecutive(u16),
+    QualifiedSaves(u16),
     DebugLimit(u16),
     GoalsCollected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoundOutcome {
+    Completed,
+    Failed,
+    Abandoned,
+    Unverified,
+}
+
+/// Captured at settlement, before a pause, new codex or new round can change the counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "status", content = "rounds", rename_all = "camelCase")]
+pub enum StreakCredit {
+    Counted(u16),
+    Interrupted,
+    NotRetained,
+    UntrackedSave,
+    StorageUnverified,
+    ResultUnverified,
+    NotCleared,
+    NotFullFlow,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RoundSettlement {
+    pub outcome: RoundOutcome,
+    pub storage: Option<StorageResult>,
+    pub streak: StreakCredit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,15 +185,30 @@ pub struct EntryState {
     difficulty: DifficultyScan,
     entry_sequence: Option<u64>,
     codex_reward: bool,
-    counted: bool,
+    settlement: Option<RoundSettlement>,
     interrupted: bool,
+    closed_by_restart: bool,
+    completed: u64,
     consecutive: u16,
+    pub qualified_saves: u16,
     debug_count: u16,
     rejoin: Option<Rejoin>,
     pub stop: Option<EntryStop>,
 }
 
 impl EntryState {
+    pub fn completed_rounds(&self) -> u64 {
+        self.completed
+    }
+
+    pub fn round_outcome(&self) -> Option<RoundOutcome> {
+        self.settlement.map(|record| record.outcome)
+    }
+
+    pub fn settlement(&self) -> Option<RoundSettlement> {
+        self.settlement
+    }
+
     pub fn consecutive_rounds(&self) -> u16 {
         self.consecutive
     }
@@ -146,7 +216,11 @@ impl EntryState {
         self.debug_count
     }
     pub(crate) fn active_run(&self) -> bool {
-        self.entry_sequence.is_some() && !self.counted
+        self.entry_sequence.is_some() && self.settlement.is_none()
+    }
+
+    pub(crate) fn owns_storage(&self) -> bool {
+        self.active_run() && !self.closed_by_restart && !self.home_required
     }
 
     pub(crate) fn requires_home(&self) -> bool {
@@ -175,13 +249,14 @@ impl EntryState {
     }
 
     pub fn begin_new_run(&mut self, sequence: u64) {
-        if self.entry_sequence.is_some() && !self.counted {
+        if self.active_run() {
             self.consecutive = 0;
         }
         self.entry_sequence = Some(sequence);
         self.codex_reward = false;
-        self.counted = false;
+        self.settlement = None;
         self.interrupted = false;
+        self.closed_by_restart = false;
         self.rejoin = None;
         self.stop = None;
     }
@@ -201,6 +276,9 @@ impl EntryState {
 
     /// The host chooses the already verified recovery cause; only app reopening may resume a round.
     pub fn prepare_recovery(&mut self, kind: ReconnectKind, run: RunEvidence, protected: bool) {
+        // The runner closes the statistics record as Restarted on host recovery.
+        // A late Formation frame may still carry this round's warehouse result.
+        self.closed_by_restart |= kind == ReconnectKind::Restart;
         let keep = kind == ReconnectKind::ReopenOnRoute
             && self.business == Some(PageId::Route)
             && !self.interrupted
@@ -276,47 +354,12 @@ impl EntryState {
             if self.entry_sequence.is_none() && !self.home_required {
                 self.navigation_verified = true;
             }
-            if !self.counted && self.entry_sequence.is_some() {
-                let reward = match cfg.chapter {
-                    Chapter::Season => run.storage_confirmed && run.season_returned,
-                    Chapter::Zero => self.codex_reward,
-                };
-                let settled =
-                    run.boss && run.cleared && run.result && reward && !run.failed && !run.aborted;
-                let finished = settled
-                    && !self.interrupted
-                    && (!cfg.requires_storage || run.storage_confirmed);
-                if cfg.debug_rounds > 0
-                    && (finished || settled && (run.debug_storage_handled || self.interrupted))
-                {
-                    self.debug_count = self.debug_count.saturating_add(1);
-                }
-                if cfg.track_full_flow {
-                    if finished && (!cfg.requires_storage || run.qualified) {
-                        self.consecutive = self.consecutive.saturating_add(1);
-                    } else {
-                        self.consecutive = 0;
-                    }
-                }
-                self.counted = true;
-                if cfg.debug_rounds > 0 && self.debug_count >= cfg.debug_rounds {
-                    self.stop = Some(EntryStop::DebugLimit(self.debug_count));
-                } else if cfg.complete_rounds > 0 && self.consecutive >= cfg.complete_rounds {
-                    self.stop = Some(EntryStop::Consecutive(self.consecutive));
-                } else if cfg.track_full_flow
-                    && cfg.complete_rounds == 0
-                    && cfg.debug_rounds == 0
-                    && !cfg.continue_after_goal
-                    && finished
-                    && run.qualified
-                    && (!run.storage_offered || run.storage_confirmed)
-                {
-                    self.stop = Some(EntryStop::GoalsCollected);
-                }
-            }
+            self.settle_round(cfg, run);
             if !cfg.track_full_flow
                 && cfg.debug_rounds == 0
+                && cfg.qualified_saves == 0
                 && !cfg.continue_after_goal
+                && run.has_required_goals
                 && run.ready_to_stop
             {
                 self.stop = Some(EntryStop::GoalsCollected);
@@ -328,6 +371,99 @@ impl EntryState {
                 returned,
                 ..DifficultyScan::default()
             };
+        }
+    }
+
+    pub(crate) fn settle_round(&mut self, cfg: &EntryConfig, run: RunEvidence) {
+        if !self.active_run() {
+            return;
+        }
+        let reward = match cfg.chapter {
+            Chapter::Season => !run.storage_offered || run.season_returned,
+            Chapter::Zero => self.codex_reward,
+        };
+        let settled =
+            run.boss && run.cleared && run.result && reward && !run.failed && !run.aborted;
+        let storage_completed = if run.storage_offered {
+            run.storage_completed
+        } else {
+            !cfg.requires_storage
+        };
+        let outcome = if settled && storage_completed {
+            RoundOutcome::Completed
+        } else if run.failed {
+            RoundOutcome::Failed
+        } else if run.aborted {
+            RoundOutcome::Abandoned
+        } else {
+            RoundOutcome::Unverified
+        };
+        let exclusion = match outcome {
+            RoundOutcome::Failed | RoundOutcome::Abandoned => Some(StreakCredit::NotCleared),
+            RoundOutcome::Unverified if !storage_completed => Some(StreakCredit::StorageUnverified),
+            RoundOutcome::Unverified => Some(StreakCredit::ResultUnverified),
+            RoundOutcome::Completed if self.interrupted => Some(StreakCredit::Interrupted),
+            RoundOutcome::Completed
+                if cfg.requires_storage && run.has_required_goals && !run.storage_confirmed =>
+            {
+                Some(if run.storage_result == Some(StorageResult::Discarded) {
+                    StreakCredit::NotRetained
+                } else {
+                    StreakCredit::UntrackedSave
+                })
+            }
+            RoundOutcome::Completed => None,
+        };
+        let finished = exclusion.is_none();
+        // The runner already closed a restarted run. Count every other verified
+        // clear, including a paused win or a deliberate warehouse discard.
+        if !self.closed_by_restart && outcome == RoundOutcome::Completed {
+            self.completed = self.completed.saturating_add(1);
+            if run.storage_result == Some(StorageResult::Qualified) {
+                self.qualified_saves = self.qualified_saves.saturating_add(1);
+            }
+        }
+        if cfg.debug_rounds > 0
+            && (finished || settled && (run.debug_storage_handled || self.interrupted))
+        {
+            self.debug_count = self.debug_count.saturating_add(1);
+        }
+        let streak = match (cfg.track_full_flow, exclusion) {
+            (false, _) => StreakCredit::NotFullFlow,
+            (true, Some(reason)) => {
+                self.consecutive = 0;
+                reason
+            }
+            (true, None) => {
+                self.consecutive = self.consecutive.saturating_add(1);
+                StreakCredit::Counted(self.consecutive)
+            }
+        };
+        self.settlement = Some(RoundSettlement {
+            outcome,
+            storage: run.storage_result,
+            streak,
+        });
+        if cfg.debug_rounds > 0 && self.debug_count >= cfg.debug_rounds {
+            self.stop = Some(EntryStop::DebugLimit(self.debug_count));
+        } else if cfg.complete_rounds > 0 && self.consecutive >= cfg.complete_rounds {
+            self.stop = Some(EntryStop::Consecutive(self.consecutive));
+        } else if cfg.complete_rounds == 0
+            && cfg.qualified_saves > 0
+            && self.qualified_saves >= cfg.qualified_saves
+        {
+            self.stop = Some(EntryStop::QualifiedSaves(self.qualified_saves));
+        } else if cfg.track_full_flow
+            && cfg.complete_rounds == 0
+            && cfg.qualified_saves == 0
+            && cfg.debug_rounds == 0
+            && !cfg.continue_after_goal
+            && run.has_required_goals
+            && finished
+            && run.qualified
+            && (!run.storage_offered || run.storage_confirmed)
+        {
+            self.stop = Some(EntryStop::GoalsCollected);
         }
     }
 
@@ -379,10 +515,11 @@ impl EntryState {
                 if self.login_uses > 0 {
                     match cfg.reconnect {
                         ReconnectPolicy::Disabled => return Some(hold()),
-                        ReconnectPolicy::Delayed
-                            if ctx.now_ms.saturating_sub(self.entered_ms) < 600_000 =>
-                        {
-                            return Some(RuleDecision::Idle);
+                        ReconnectPolicy::Delayed => {
+                            let until = self.entered_ms.saturating_add(600_000);
+                            if ctx.now_ms < until {
+                                return Some(RuleDecision::DeferLoginUntil(until));
+                            }
                         }
                         _ => {}
                     }
@@ -438,8 +575,7 @@ impl EntryState {
                     }
                 }
                 let current = cfg.chapter == Chapter::Season && view.mode_unavailable;
-                if current && (!view.team_ready || ctx.now_ms.saturating_sub(self.entered_ms) < 500)
-                {
+                if current && !view.team_ready {
                     return Some(RuleDecision::Idle);
                 }
                 if !current {
@@ -455,7 +591,11 @@ impl EntryState {
                         return Some(tap(TeamModeSwitch, point, Completion::Advanced));
                     }
                 }
-                tap(TeamEnter, [1160, 659], Completion::DepartedOr(&[Story]))
+                if ctx.now_ms.saturating_sub(self.entered_ms) < 650 {
+                    RuleDecision::Idle
+                } else {
+                    tap(TeamEnter, [1160, 659], Completion::DepartedOr(&[Story]))
+                }
             }
             NightmarePrompt => {
                 if view.nightmare_checked == Some(false) && self.nightmare_hidden != Some(ctx.visit)

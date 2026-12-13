@@ -13,6 +13,7 @@ fn shot(sequence: u64, page: PageId) -> IncidentFrame {
             ocr_available: false,
             evidence: None,
             last_decision: None,
+            transition: None,
             timing: None,
         }),
     }
@@ -28,6 +29,389 @@ fn click(sequence: u64, tag: ActionTag, x: u16, y: u16) -> EngineStep {
     })
 }
 
+fn inspect(
+    trace: &mut IncidentTrace,
+    shot: &IncidentFrame,
+    rules: &RoundObservation,
+    step: EngineStep,
+    fallback_ordinal: Option<usize>,
+) -> Option<DiagnosticIncident> {
+    trace.observe(IncidentObservation {
+        now_ms: shot.diagnosis.frame.sequence * 500,
+        season: Season::S3,
+        visit: PageVisit(1),
+        confirmed: shot.diagnosis.frame.is_complete(),
+        postcondition: false,
+        step: &step,
+        image: &shot.image,
+        diagnosis: &shot.diagnosis,
+        rules,
+        fallback_ordinal,
+    })
+}
+
+fn ocr_shot(sequence: u64, page: PageId) -> IncidentFrame {
+    let mut image = shot(sequence, page);
+    Arc::make_mut(&mut image.diagnosis).ocr_available = true;
+    image
+}
+
+#[test]
+fn missing_title_is_compensated_only_after_a_sent_choice_and_observed_progress() {
+    use sugar_core::route_events::EventTextReview;
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.title = EventTitle::OcrAttempted;
+    event.identity = EventIdentity::Verified;
+    event.name = Some("计划的启示".into());
+    event.text_review = Some(EventTextReview {
+        title: None,
+        options: vec![Some("铭刻记忆".into())],
+        issue: None,
+    });
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    for sent in [
+        DeliveryReport::Sent,
+        DeliveryReport::NotSent,
+        DeliveryReport::DeliveryUnknown,
+    ] {
+        let mut trace = IncidentTrace::default();
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(1, PageId::Event),
+                &rules,
+                idle.clone(),
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(2, PageId::Event),
+                &rules,
+                click(2, ActionTag::EventChoice, 640, 575),
+                None
+            )
+            .is_none()
+        );
+        assert!(trace.delivery(AttemptId(2), sent, None).is_none());
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(3, PageId::Loading),
+                &rules,
+                idle.clone(),
+                None
+            )
+            .is_none()
+        );
+        let record = inspect(
+            &mut trace,
+            &ocr_shot(4, PageId::Route),
+            &rules,
+            idle.clone(),
+            None,
+        );
+        assert_eq!(record.is_some(), sent == DeliveryReport::Sent);
+        if let Some(record) = record {
+            assert_eq!(record.details["outcome"], "advanced");
+            assert_eq!(record.details["unreadFields"], json!(["事件标题"]));
+            assert_eq!(record.frames.len(), 2);
+            assert_eq!(record.frames[0].diagnosis.frame.sequence, 2);
+        }
+    }
+}
+
+#[test]
+fn waiting_sample_cannot_hide_a_later_confirmed_stall() {
+    let mut trace = IncidentTrace::default();
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.title = EventTitle::OcrAttempted;
+    event.text_review = Some(sugar_core::route_events::EventTextReview {
+        title: None,
+        options: vec![None],
+        issue: Some(EventReviewIssue::IncompleteOptions),
+    });
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    assert!(
+        inspect(
+            &mut trace,
+            &ocr_shot(1, PageId::Event),
+            &rules,
+            idle.clone(),
+            None
+        )
+        .is_none()
+    );
+    let sample = inspect(&mut trace, &ocr_shot(15, PageId::Event), &rules, idle, None).unwrap();
+    let recovery = EngineStep::Recover(RecoveryIntent {
+        reason: Recovery::Watchdog,
+        ticket: Some(AttemptId(42)),
+    });
+    let blocked = inspect(
+        &mut trace,
+        &ocr_shot(361, PageId::Event),
+        &rules,
+        recovery,
+        None,
+    )
+    .expect("an earlier sample must not suppress recovery evidence");
+    assert_ne!(blocked.key, sample.key);
+    assert_eq!(sample.details["outcome"], "waiting");
+    assert_eq!(blocked.details["outcome"], "blocked");
+}
+
+#[test]
+fn fallback_keeps_first_sent_image_until_confirmed_departure_and_shares_the_event_capture() {
+    use sugar_core::route_events::EventTextReview;
+    let mut trace = IncidentTrace::default();
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.identity = EventIdentity::Unknown;
+    event.text_review = Some(EventTextReview {
+        title: Some("计划的启示".into()),
+        options: vec![None],
+        issue: Some(EventReviewIssue::IncompleteOptions),
+    });
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    for seq in 1..=2 {
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(seq, PageId::Event),
+                &rules,
+                idle.clone(),
+                None
+            )
+            .is_none()
+        );
+    }
+    for seq in [3, 4] {
+        assert!(
+            inspect(
+                &mut trace,
+                &ocr_shot(seq, PageId::Event),
+                &rules,
+                click(seq, ActionTag::EventChoice, 640, 575),
+                Some(1)
+            )
+            .is_none()
+        );
+        assert!(
+            trace
+                .delivery(AttemptId(seq), DeliveryReport::Sent, None)
+                .is_none()
+        );
+    }
+    rules.route.event.title_folded = true;
+    rules.route.event.selected = SelectionProof::Selected;
+    assert!(
+        inspect(
+            &mut trace,
+            &ocr_shot(5, PageId::Event),
+            &rules,
+            click(5, ActionTag::EventFallbackConfirm, 640, 683),
+            Some(1)
+        )
+        .is_none()
+    );
+    assert!(
+        trace
+            .delivery(AttemptId(5), DeliveryReport::Sent, None)
+            .is_none()
+    );
+    for (seq, page) in [
+        (6, PageId::Event),
+        (7, PageId::Unknown),
+        (8, PageId::Confirmation),
+    ] {
+        assert!(inspect(&mut trace, &ocr_shot(seq, page), &rules, idle.clone(), None).is_none());
+    }
+    let incident = inspect(
+        &mut trace,
+        &ocr_shot(9, PageId::Route),
+        &rules,
+        idle.clone(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(incident.details["kind"], "ocrFallback");
+    assert_eq!(incident.details["action"], "EventFallbackConfirm");
+    assert_eq!(incident.details["unreadFields"], json!(["选项1"]));
+    assert_eq!(
+        incident
+            .frames
+            .iter()
+            .map(|shot| shot.diagnosis.frame.sequence)
+            .collect::<Vec<_>>(),
+        [3, 9]
+    );
+    assert!(inspect(&mut trace, &ocr_shot(10, PageId::Route), &rules, idle, None).is_none());
+}
+
+#[test]
+fn receipt_fallback_requires_ocr_timeout_sent_and_new_page() {
+    let rules = RoundObservation::default();
+    let mut trace = IncidentTrace::default();
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    for (seq, available, decision, delivery, expected) in [
+        (
+            1,
+            true,
+            NoticeDecision::CloseAfterReceiptRead,
+            DeliveryReport::Sent,
+            false,
+        ),
+        (
+            3,
+            true,
+            NoticeDecision::ClosePrompt(LogicalPoint::new(640, 640)),
+            DeliveryReport::Sent,
+            false,
+        ),
+        (
+            5,
+            false,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::Sent,
+            false,
+        ),
+        (
+            7,
+            true,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::NotSent,
+            false,
+        ),
+        (
+            9,
+            true,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::DeliveryUnknown,
+            false,
+        ),
+        (
+            11,
+            true,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::Sent,
+            true,
+        ),
+        (
+            13,
+            true,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::Sent,
+            false,
+        ),
+        (
+            81,
+            true,
+            NoticeDecision::CloseAfterReceiptTimeout,
+            DeliveryReport::Sent,
+            true,
+        ),
+    ] {
+        let mut frame = shot(seq, PageId::Notice);
+        let diagnosis = Arc::make_mut(&mut frame.diagnosis);
+        diagnosis.ocr_available = available;
+        diagnosis.record_notice_decision(decision.reason());
+        assert!(
+            inspect(
+                &mut trace,
+                &frame,
+                &rules,
+                click(seq, ActionTag::CloseNotice, 640, 640),
+                None
+            )
+            .is_none()
+        );
+        assert!(trace.delivery(AttemptId(seq), delivery, None).is_none());
+        assert!(inspect(&mut trace, &frame, &rules, idle.clone(), None).is_none());
+        let reported = inspect(
+            &mut trace,
+            &shot(seq + 1, PageId::Route),
+            &rules,
+            idle.clone(),
+            None,
+        );
+        assert_eq!(reported.is_some(), expected, "seq={seq}");
+        if let Some(incident) = reported {
+            assert_eq!(incident.details["deliveryReport"], "Sent");
+            assert_eq!(incident.details["beforeSequence"], seq);
+        }
+    }
+}
+
+#[test]
+fn takeover_and_failed_recovery_report_blocked_but_user_pause_does_not() {
+    let mut trace = IncidentTrace::default();
+    let frame = shot(1, PageId::Battle);
+    let mut hold = |reason| {
+        inspect(
+            &mut trace,
+            &frame,
+            &RoundObservation::default(),
+            EngineStep::HoldForUser(reason),
+            None,
+        )
+    };
+    for reason in [
+        PauseReason::User,
+        PauseReason::RunComplete,
+        PauseReason::QualifiedPlanUnavailable,
+        PauseReason::OctopusTargetFound,
+        PauseReason::S5QualifiedFinalShop,
+        PauseReason::BattleComplete,
+        PauseReason::SortieComplete,
+    ] {
+        assert!(hold(reason).is_none());
+    }
+    let takeover = hold(PauseReason::BattleTakeover).unwrap();
+    let failed = IncidentTrace::recovery_failed(Season::S5, Recovery::Watchdog, true, Some(frame));
+    assert_eq!(takeover.details["outcome"], "blocked");
+    assert_eq!(failed.details["outcome"], "blocked");
+    assert_eq!(failed.details["retryScheduled"], true);
+}
+
+#[test]
+fn recovery_keeps_unknown_or_stalled_page_only_for_actual_restart_requests() {
+    let mut trace = IncidentTrace::default();
+    for (seq, page, reason, ticket, expect) in [
+        (1, PageId::Unknown, Recovery::StaticUnknown, None, false),
+        (2, PageId::Unknown, Recovery::ClearRecognition, None, false),
+        (3, PageId::Unknown, Recovery::StaticUnknown, Some(3), true),
+        (4, PageId::Unknown, Recovery::StaticUnknown, Some(4), false),
+        (5, PageId::Battle, Recovery::Watchdog, Some(5), true),
+        (6, PageId::Loading, Recovery::Watchdog, Some(6), true),
+        (7, PageId::Login, Recovery::Watchdog, Some(7), false),
+        (8, PageId::Shop, Recovery::Watchdog, Some(8), true),
+    ] {
+        let mut frame = shot(seq, page);
+        if page == PageId::Unknown {
+            Arc::make_mut(&mut frame.diagnosis).frame = FrameSnapshot::unknown(seq, None);
+        }
+        let incident = inspect(
+            &mut trace,
+            &frame,
+            &RoundObservation::default(),
+            EngineStep::Recover(RecoveryIntent {
+                reason,
+                ticket: ticket.map(AttemptId),
+            }),
+            None,
+        );
+        assert_eq!(incident.is_some(), expect, "{seq}");
+        if let Some(incident) = incident {
+            assert_eq!(incident.details["kind"], "recoveryRequested");
+            assert_eq!(incident.frames[0].diagnosis.frame.sequence, seq);
+        }
+    }
+}
+
 fn dispatch(
     trace: &mut IncidentTrace,
     page: PageId,
@@ -39,6 +423,7 @@ fn dispatch(
     assert!(
         trace
             .observe(IncidentObservation {
+                fallback_ordinal: None,
                 now_ms: sequence * 1_000,
                 season: Season::S4,
                 visit: PageVisit(1),
@@ -64,7 +449,7 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
     modal.common.modal.safe_cancel = Some(LogicalPoint::new(395, 505));
     let mut records = Vec::new();
     for n in 1..=10 {
-        let refresh = click(n * 2, ActionTag::Navigate, 150, 674);
+        let refresh = click(n * 2, ActionTag::ShopRefresh, 150, 674);
         records.extend(dispatch(&mut trace, PageId::Shop, n * 2, &shop, refresh));
         let cancel = click(n * 2 + 1, ActionTag::DismissModal, 395, 505);
         assert!(dispatch(&mut trace, PageId::Confirmation, n * 2 + 1, &modal, cancel).is_none());
@@ -88,7 +473,7 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
                 PageId::Shop,
                 seq,
                 &shop,
-                click(seq, ActionTag::Navigate, 150, 674)
+                click(seq, ActionTag::ShopRefresh, 150, 674)
             )
             .is_none()
         );
@@ -114,6 +499,7 @@ fn waiting_for_battle_loading_or_normal_event_never_archives() {
             assert!(
                 trace
                     .observe(IncidentObservation {
+                        fallback_ordinal: None,
                         now_ms: tick * 1_000,
                         season: Season::S4,
                         visit: PageVisit(1),
@@ -145,6 +531,7 @@ fn blocked_event_has_bounded_recheck_windows_and_resets_on_recognition() {
     });
     let inspect = |trace: &mut IncidentTrace, event: &RoundObservation, now_ms: u64| {
         trace.observe(IncidentObservation {
+            fallback_ordinal: None,
             now_ms,
             season: Season::S4,
             visit: PageVisit(1),
@@ -208,6 +595,7 @@ fn event_training_samples_classify_and_deduplicate_confirmed_boards() {
         let mut observe = |sequence, visit, now_ms, confirmed| {
             let frame = shot(sequence, PageId::Event);
             trace.observe(IncidentObservation {
+                fallback_ordinal: None,
                 now_ms,
                 season: Season::S4,
                 visit: PageVisit(visit),
@@ -257,6 +645,7 @@ fn normal_event_confirmation_and_folding_do_not_archive() {
             issue: Some(EventReviewIssue::IncompleteOptions),
         });
         trace.observe(IncidentObservation {
+            fallback_ordinal: None,
             now_ms: sequence * 500,
             season: Season::S4,
             visit: PageVisit(1),
@@ -295,6 +684,7 @@ fn same_unadvanced_delivered_action_and_actual_driver_failure_have_distinct_keys
         let shot = shot(seq, PageId::Formation);
         let step = click(seq, ActionTag::TeamEnter, 100, 200);
         trace.observe(IncidentObservation {
+            fallback_ordinal: None,
             now_ms: seq * 1000,
             season: Season::S4,
             visit: PageVisit(1),
@@ -314,12 +704,12 @@ fn same_unadvanced_delivered_action_and_actual_driver_failure_have_distinct_keys
 }
 
 #[tokio::test]
-async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
+async fn player_diagnostics_does_not_report_a_cancel_loop_for_confirmed_refreshes() {
     use crate::{Control, ObservedFrame, Observer, RunEvent, Runner};
     use std::time::Duration;
     use sugar_core::{
-        EngineConfig, EventQuotas, GoalActor, GoalConfig, GoalLedger, GoalSection, Performance,
-        Rotation,
+        EngineConfig, EventQuotas, GoalActor, GoalConfig, GoalKind, GoalLedger, GoalSection,
+        GoalTarget, Performance, Rotation,
         round::{Round, RoundConfig},
         route_shop::{RefreshPrice, ShelfCategory, ShopItem},
     };
@@ -337,10 +727,14 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
 
         fn tap<'a>(&'a mut self, point: Point, delivery: &'a Delivery) -> Operation<'a, ()> {
             Box::pin(async move {
+                if point == [1150, 674] && !self.in_modal {
+                    assert!(delivery.try_mark_sent());
+                    return Ok(());
+                }
                 assert_eq!(
                     point,
                     if self.in_modal {
-                        [435, 454]
+                        [843, 454]
                     } else {
                         SHOP_REFRESH.0
                     }
@@ -360,7 +754,7 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
         }
 
         fn foreground_package(&mut self) -> Operation<'_, Option<String>> {
-            Box::pin(async { Ok(None) })
+            Box::pin(async { Ok(Some(crate::CN_GAME_PACKAGE.into())) })
         }
     }
 
@@ -404,6 +798,7 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
                     ocr_available: false,
                     evidence: None,
                     last_decision: None,
+                    transition: None,
                     timing: None,
                 },
                 rules,
@@ -420,7 +815,13 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
         opening_chapter: false,
         linked_s3: false,
         quotas: EventQuotas::default(),
-        targets: vec![],
+        targets: vec![GoalTarget::collection(
+            GoalKind::Card,
+            "商店卡牌目标",
+            vec!["拦截".into()],
+            1,
+            true,
+        )],
     });
     let round = Round::new(
         EngineConfig {
@@ -443,27 +844,25 @@ async fn player_diagnostics_replays_a_cancelled_refresh_without_real_input() {
     );
     let actor = tokio::spawn(runner.with_player_diagnostics().run());
     channels.control.send(Control::Start).await.unwrap();
-    let incident = tokio::time::timeout(Duration::from_secs(15), async {
+    let confirmation_count = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut confirmations = 0;
         loop {
-            if let RunEvent::DiagnosticIncident(incident) = channels.events.recv().await.unwrap() {
-                break incident;
+            match channels.events.recv().await.unwrap() {
+                RunEvent::DiagnosticIncident(incident) => {
+                    assert!(!incident.key.ends_with(":cancelLoop"));
+                }
+                RunEvent::Decision(EngineStep::Act(action), ..) => match action.action {
+                    ActionTag::DismissModal => confirmations += 1,
+                    ActionTag::LeaveShop => break confirmations,
+                    _ => {}
+                },
+                _ => {}
             }
         }
     })
     .await
-    .expect("the retry after a cancelled free refresh should capture automatic evidence");
-    assert!(incident.key.ends_with(":cancelLoop"));
-    assert_eq!(
-        incident
-            .frames
-            .iter()
-            .map(|shot| shot.image.bytes()[0])
-            .collect::<Vec<_>>(),
-        [0, 1, 0]
-    );
-    assert!(incident.frames.iter().all(|shot| {
-        shot.diagnosis.last_decision.as_ref().unwrap().sequence == shot.diagnosis.frame.sequence
-    }));
+    .expect("an unchanged shelf should lead to leaving after bounded free refreshes");
+    assert_eq!(confirmation_count, 2);
     channels.control.send(Control::Stop).await.unwrap();
     actor.await.unwrap();
 }

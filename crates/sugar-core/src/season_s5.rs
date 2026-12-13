@@ -33,6 +33,7 @@ pub enum BossPreference {
 pub struct S5Config {
     pub boss: BossPreference,
     pub child_reflash_first: bool,
+    pub pause_qualified_final_shop: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,17 +73,35 @@ impl S5Evidence {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct BossChoicePress {
+    slot: usize,
+    sequence: u64,
+    candidate: BossId,
+    sent: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct S5 {
     boss_visit: Option<PageVisit>,
+    boss_press: Option<BossChoicePress>,
     name_unread: Option<u64>,
     highlight_unread: Option<u64>,
-    fallback: bool,
     child_badge_spent: bool,
     child_selected: Option<(u16, u64, u64)>,
 }
 
 impl S5 {
+    pub(crate) fn boss_choice_sent(&mut self, previous: &Self) {
+        if let Some(press) = &mut self.boss_press
+            && previous
+                .boss_press
+                .is_none_or(|old| old.sequence != press.sequence)
+        {
+            press.sent = true;
+        }
+    }
+
     pub fn observe(&mut self, ctx: &RuleContext, ev: &SeasonEvidence) {
         if ctx.frame.page == PageId::BossChoice {
             if self.boss_visit.is_none() {
@@ -90,9 +109,9 @@ impl S5 {
             }
         } else {
             self.boss_visit = None;
+            self.boss_press = None;
             self.name_unread = None;
             self.highlight_unread = None;
-            self.fallback = false;
         }
         if ctx.frame.page != PageId::Event || !ev.s5.child_title {
             self.child_selected = None;
@@ -107,6 +126,9 @@ impl S5 {
 
     fn boss(&mut self, ctx: &RuleContext, cfg: &SeasonConfig, ev: &SeasonEvidence) -> RewardPlan {
         let boss = &ev.s5;
+        if cfg.s5.boss == BossPreference::Auto && boss.boss_ready == Some(true) {
+            return confirm_boss(ActionTag::BossSelect);
+        }
         let target = match cfg.s5.boss {
             BossPreference::Auto => None,
             BossPreference::Named(wanted) => {
@@ -124,8 +146,23 @@ impl S5 {
             }
         };
         let missing = matches!(cfg.s5.boss, BossPreference::Named(_)) && target.is_none();
-        if expired(&mut self.name_unread, missing, ctx.now_ms, cfg.debug) {
-            self.fallback = true;
+        // A fallback selection is provisional. Use the current names until confirmation.
+        let fallback = expired(&mut self.name_unread, missing, ctx.now_ms, cfg.debug);
+        let tag = ActionTag::BossSelect;
+        if let Some(press) = self.boss_press {
+            if boss.boss_selected.is_some_and(|slot| slot != press.slot)
+                || target.is_some_and(|slot| slot != press.slot)
+                || boss.bosses[press.slot].is_some_and(|candidate| candidate != press.candidate)
+            {
+                self.boss_press = None;
+            } else if press.sent
+                && boss.boss_ready == Some(true)
+                && ctx.frame.sequence > press.sequence
+            {
+                // The button changed from disabled to enabled after selecting this slot.
+                // Round restores the previous season state on a NotSent report.
+                return confirm_boss(tag);
+            }
         }
         let highlight_unread = boss.boss_ready.is_none()
             || boss.boss_ready == Some(true) && boss.boss_selected.is_none();
@@ -135,23 +172,15 @@ impl S5 {
             ctx.now_ms,
             cfg.debug,
         );
-        if !self.fallback
-            && highlight_unread
-            && (!reselect || missing || target.is_none() && boss.bosses.iter().all(Option::is_none))
-        {
+        if !fallback && highlight_unread && (!reselect || missing) {
             return idle();
         }
-        let slot = if self.fallback {
+        let slot = if fallback {
             0
         } else {
             match cfg.s5.boss {
                 BossPreference::Auto => {
-                    if boss.boss_ready == Some(true) {
-                        boss.boss_selected
-                            .unwrap_or_else(|| usize::from(reselect && boss.bosses[0].is_none()))
-                    } else {
-                        usize::from(reselect && boss.bosses[0].is_none())
-                    }
+                    usize::from(reselect && boss.bosses[0].is_none() && boss.bosses[1].is_some())
                 }
                 BossPreference::Named(_) => {
                     let Some(target) = target else {
@@ -164,18 +193,23 @@ impl S5 {
         if slot >= 2 {
             return idle();
         }
-        let tag = if self.fallback {
-            ActionTag::Navigate
-        } else {
-            ActionTag::BossSelect
-        };
         if boss.boss_ready == Some(true) && boss.boss_selected == Some(slot) {
-            tap(
-                tag,
-                [1163, 671],
-                Completion::OneOf(&[PageId::Route, PageId::Battle, PageId::Settlement]),
-            )
+            confirm_boss(tag)
         } else {
+            if boss.boss_ready == Some(false)
+                && target == Some(slot)
+                && let BossPreference::Named(candidate) = cfg.s5.boss
+            {
+                self.boss_press = Some(BossChoicePress {
+                    slot,
+                    sequence: ctx.frame.sequence,
+                    candidate,
+                    sent: false,
+                });
+            } else {
+                // A new tap supersedes the old slot's disabled-to-enabled evidence.
+                self.boss_press = None;
+            }
             tap(
                 tag,
                 [463 + 360 * slot as u16, 324],
@@ -229,7 +263,7 @@ impl S5 {
                 return Some(idle());
             }
             self.child_selected = None;
-            return Some(tap(ActionTag::EventChoice, point, Completion::Advanced));
+            return Some(tap(ActionTag::EventConfirm, point, Completion::Advanced));
         }
         self.child_selected = Some((layout, ctx.now_ms, ctx.frame.sequence));
         Some(tap(ActionTag::EventChoice, point, Completion::SamePage))
@@ -293,6 +327,14 @@ impl SeasonPlugin for S5 {
             _ => None,
         }
     }
+}
+
+fn confirm_boss(tag: ActionTag) -> RewardPlan {
+    tap(
+        tag,
+        [1163, 671],
+        Completion::OneOf(&[PageId::Route, PageId::Battle, PageId::Settlement]),
+    )
 }
 
 fn expired(timer: &mut Option<u64>, missing: bool, at: u64, debug: bool) -> bool {

@@ -73,6 +73,7 @@ mod tests {
                 ocr_available: false,
                 evidence: None,
                 last_decision: None,
+                transition: None,
                 timing: None,
             }),
             decision: RouteDecision {

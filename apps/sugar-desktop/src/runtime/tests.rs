@@ -9,6 +9,48 @@ use sugar_driver::{Delivery, InputFailure, Operation, Point, Swipe};
 use super::*;
 
 #[test]
+fn scene_and_log_show_battle_transitions_while_diagnostics_keep_unknown() {
+    use sugar_core::FrameSnapshot;
+    use sugar_runner::{RunEvent, SceneTransition};
+
+    let mut diagnosis = Diagnosis {
+        frame: FrameSnapshot::unknown(19, None),
+        transition: Some(SceneTransition::Battle),
+        source_size: [1280, 720],
+        proof: None,
+        missing: vec![],
+        input_rotation: None,
+        ocr_available: false,
+        evidence: None,
+        last_decision: None,
+        timing: None,
+    };
+    let mut snapshot = RuntimeSnapshot::default();
+    for (phase, name, detail) in [
+        (
+            Some(SceneTransition::Battle),
+            "战斗画面切换中",
+            "战斗画面切换中",
+        ),
+        (None, "未知画面", "识别到 未知画面"),
+    ] {
+        diagnosis.transition = phase;
+        snapshot.use_diagnosis(&diagnosis, Some(5.0));
+        let event = RuntimeEvent::from_runner(RunEvent::PageObserved {
+            diagnosis: Arc::new(diagnosis.clone()),
+            frame_ms: 5.0,
+        })
+        .unwrap();
+        assert_eq!(snapshot.page_name, Some(name));
+        assert_eq!(event.detail, detail);
+        assert_eq!(event.data["sceneTransition"], json!(phase));
+        assert_eq!(event.data["pageId"], 5);
+        assert_eq!(event.data["quality"], "Unknown");
+        assert_eq!(diagnostics::frame_description(&diagnosis)["pageId"], 5);
+    }
+}
+
+#[test]
 fn action_and_delivery_are_localized_in_the_console_and_log() {
     use super::model::RuntimeDecision;
     use sugar_core::{
@@ -27,7 +69,7 @@ fn action_and_delivery_are_localized_in_the_console_and_log() {
         RuntimeDecision::from_step(&step, None, None).text,
         "进入零式探索"
     );
-    let event = RuntimeEvent::from_runner(RunEvent::Decision(step, None, None)).unwrap();
+    let event = RuntimeEvent::from_runner(RunEvent::Decision(step, None, None, None)).unwrap();
     assert_eq!(event.detail, "进入零式探索");
     assert_eq!(event.data["actionName"], event.detail);
     let delivery = RuntimeEvent::from_runner(RunEvent::Delivery {
@@ -37,6 +79,136 @@ fn action_and_delivery_are_localized_in_the_console_and_log() {
     .unwrap();
     assert_eq!(delivery.detail, "已送达");
     assert_eq!(ControlAction::Start.label(), "开始运行");
+}
+
+#[test]
+fn mask_action_log_identifies_which_refresh_and_why() {
+    use sugar_core::{
+        ActionIntent, AttemptId, EngineStep, FrameSnapshot, InputCommand, LogicalPoint, PageId,
+        PageVisit,
+    };
+    use sugar_runner::{Diagnosis, RunEvent};
+    for (page, label, n) in [
+        (PageId::MaskOffer, "刷新面具本体", 1),
+        (PageId::MaskEngraving, "刷新面具刻印", 3),
+    ] {
+        let step = EngineStep::Act(ActionIntent {
+            attempt: AttemptId(2),
+            action: ActionTag::MaskRefresh,
+            input: InputCommand::Tap(LogicalPoint::new(100, 100)),
+            visit: PageVisit(1),
+            transaction: None,
+        });
+        let diagnosis = Arc::new(Diagnosis {
+            frame: FrameSnapshot::known(120, page),
+            transition: None,
+            source_size: [1280, 720],
+            proof: None,
+            missing: Vec::new(),
+            input_rotation: None,
+            ocr_available: true,
+            evidence: Some(Arc::new(
+                json!({"kind":"mask","targetActor":"Middle","refreshRemaining":n,"maskReason":"未命中目标"}),
+            )),
+            last_decision: None,
+            timing: None,
+        });
+        let event =
+            RuntimeEvent::from_runner(RunEvent::Decision(step, None, None, Some(diagnosis)))
+                .unwrap();
+        assert_eq!(
+            event.detail,
+            format!("{label} · 中位 · 未命中目标 · 操作前剩{n}次")
+        );
+        assert_eq!(event.data["actionName"], label);
+        assert_eq!(event.data["maskDetail"], event.detail);
+        assert_eq!(event.data["frame"]["evidence"]["refreshRemaining"], n);
+    }
+}
+
+#[test]
+fn cancelled_paid_refresh_log_includes_the_frame_and_ownership_blocker() {
+    use sugar_core::{
+        ActionIntent, AttemptId, EngineStep, FrameSnapshot, InputCommand, LogicalPoint, PageId,
+        PageVisit,
+    };
+    use sugar_runner::{Diagnosis, RunEvent};
+
+    let step = EngineStep::Act(ActionIntent {
+        attempt: AttemptId(18),
+        action: ActionTag::DismissModal,
+        input: InputCommand::Tap(LogicalPoint::new(445, 456)),
+        visit: PageVisit(4),
+        transaction: None,
+    });
+    let evidence = Arc::new(json!({
+        "kind": "dialog",
+        "ocrLines": ["确定要消耗信用点更新商品吗？"],
+        "safeCancelPoint": [445, 456],
+        "shopPaidRefreshText": true,
+        "modalDecision": {"shopOwnership": {"blockers": ["删卡流程仍占用"]}},
+    }));
+    let diagnosis = Arc::new(Diagnosis {
+        frame: FrameSnapshot::known(120, PageId::Confirmation),
+        transition: None,
+        source_size: [1280, 720],
+        proof: Some("rule-source:504".into()),
+        missing: Vec::new(),
+        input_rotation: None,
+        ocr_available: true,
+        evidence: Some(evidence),
+        last_decision: Some(Arc::new(sugar_runner::FrameDecision {
+            sequence: 120,
+            domain: sugar_core::round::DecisionDomain::Modal,
+            step: step.clone(),
+            modal_evidence: None,
+        })),
+        timing: None,
+    });
+    let event =
+        RuntimeEvent::from_runner(RunEvent::Decision(step, None, None, Some(diagnosis))).unwrap();
+    assert_eq!(event.detail, "取消付费刷新 · 删卡流程仍占用");
+    assert_eq!(event.data["frame"]["sequence"], 120);
+    assert_eq!(event.data["frame"]["decisionDomain"], "弹窗网关");
+    assert_eq!(
+        event.data["frame"]["evidence"]["ocrLines"][0],
+        "确定要消耗信用点更新商品吗？"
+    );
+    assert_eq!(
+        event.data["frame"]["evidence"]["modalDecision"]["shopOwnership"]["blockers"][0],
+        "删卡流程仍占用"
+    );
+    assert_eq!(event.data["pageVisit"], 4);
+
+    let mut fresh = event.data["frame"]["evidence"].clone();
+    fresh["modalDecision"] = Value::Null;
+    let fresh = Diagnosis {
+        frame: FrameSnapshot::known(121, PageId::Confirmation),
+        transition: None,
+        source_size: [1280, 720],
+        proof: None,
+        missing: Vec::new(),
+        input_rotation: None,
+        ocr_available: true,
+        evidence: Some(Arc::new(fresh)),
+        last_decision: Some(Arc::new(sugar_runner::FrameDecision {
+            sequence: 120,
+            domain: sugar_core::round::DecisionDomain::Modal,
+            step: EngineStep::Wait(sugar_core::WaitReason::Idle),
+            modal_evidence: Some(Arc::new(event.data["frame"]["evidence"].clone())),
+        })),
+        timing: None,
+    };
+    let saved = diagnostics::frame_description(&fresh);
+    assert_eq!(saved["sequence"], 121);
+    assert_eq!(saved["lastDecision"]["sourceSequence"], 120);
+    assert_eq!(saved["lastDecision"]["domain"], "弹窗网关");
+    assert_eq!(saved["lastDecision"]["forSavedFrame"], false);
+    assert_eq!(
+        saved["lastDecision"]["previousFrameEvidence"]["modalDecision"]["shopOwnership"]["blockers"]
+            [0],
+        "删卡流程仍占用"
+    );
 }
 
 fn fake_instance(id: u32, running: bool) -> InstanceInfo {
@@ -51,7 +223,7 @@ fn fake_instance(id: u32, running: bool) -> InstanceInfo {
     }
 }
 
-fn fixture_round() -> Round {
+pub(super) fn fixture_round() -> Round {
     Round::new(
         EngineConfig::default(),
         RoundConfig::default(),
@@ -71,13 +243,26 @@ fn empty_goals() -> GoalLedger {
     })
 }
 
-fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> RunStatus {
+pub(super) fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> RunStatus {
     RunStatus {
+        battle: None,
         route_navigation: true,
         state,
         mode: RunMode::Debug,
         page: None,
         status: GoalStatus::Running,
+        completed_rounds: 0,
+        consecutive_rounds: 0,
+        consecutive_limit: 0,
+        qualified_saves: 0,
+        qualified_limit: 0,
+        plan: Arc::new(sugar_core::strategy::BuildPlan::from_round(&Round::new(
+            EngineConfig::default(),
+            RoundConfig::default(),
+            empty_goals(),
+            0,
+        ))),
+        statistics: sugar_runner::StatisticsSnapshot::default(),
         checkpoint: 0.0,
         quotas: EventQuotas::default(),
         ledger: Arc::new(empty_goals()),
@@ -88,6 +273,208 @@ fn runner_status(state: RunState, pending: Vec<ReceiptEvidence>) -> RunStatus {
         frame_ms: None,
         route_chart: None,
     }
+}
+
+#[test]
+fn statistics_reports_verified_rounds_while_stopped() {
+    let view = RunStatus {
+        completed_rounds: 5,
+        consecutive_rounds: 2,
+        ..runner_status(RunState::Stopped, Vec::new())
+    };
+    let mut snapshot = RuntimeSnapshot::default();
+    snapshot.use_runner(&view);
+    let snapshot = serde_json::to_value(snapshot).unwrap();
+    assert_eq!(snapshot["completedRounds"], 5);
+    assert_eq!(snapshot["consecutiveRounds"], 2);
+}
+
+#[tokio::test]
+async fn statistics_monitor_persists_progress_for_a_disconnected_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("statistics.json");
+    let store = Arc::new(StatisticsStore::open(path.clone()));
+    let (send, status) = watch::channel(runner_status(RunState::Running, Vec::new()));
+    let (events, messages) = broadcast::channel(4);
+    let display = Arc::new(StdMutex::new(Display {
+        snapshot: RuntimeSnapshot::default(),
+        image: None,
+        history: diagnostics::History::default(),
+    }));
+    let worker = tokio::spawn(monitor_runner(
+        status,
+        messages,
+        display,
+        EventSink::new(tmp.path().join("logs")),
+        Some(store),
+        None,
+    ));
+    let archive = json!({
+        "version": 1,
+        "rounds": [{
+            "number": 1, "mode": "S5", "map": null, "startedAtMs": 1_790_000_000_000u64,
+            "elapsedMs": 83_000, "result": "stopped", "reason": null, "storage": null,
+            "groups": [{"label": "王国", "total": 2, "remaining": 1}],
+            "targets": [{"category": "记忆", "name": "王国", "received": 1}],
+            "removed": 1, "copied": 0
+        }],
+        "unfinished": null
+    });
+    let statistics =
+        sugar_runner::StatisticsSnapshot::from_archive(&serde_json::to_vec(&archive).unwrap())
+            .unwrap();
+    send.send_replace(RunStatus {
+        statistics,
+        ..runner_status(RunState::Stopped, Vec::new())
+    });
+    drop(send);
+    drop(events);
+    worker.await.unwrap();
+
+    let mut reopened = RuntimeManager::for_mode(tmp.path().join("logs"), false);
+    reopened.statistics = Some(Arc::new(StatisticsStore::open(path.clone())));
+    let page = reopened.statistics_page(0, false, 0).await;
+    assert_eq!(page["rounds"][0]["groups"][0]["remaining"], 1);
+    assert_eq!(page["rounds"][0]["targets"][0]["received"], 1);
+    assert_eq!(page["storageRate"]["verifiedRounds"], 0);
+    assert_eq!(page["activeRound"], Value::Null);
+
+    std::fs::write(&path, b"invalid archive").unwrap();
+    let damaged = StatisticsStore::open(path.clone());
+    damaged.stage(damaged.snapshot());
+    assert!(damaged.flush().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"invalid archive");
+}
+
+#[test]
+fn statistics_a_detached_old_writer_cannot_replace_a_new_sessions_archive() {
+    // Occupy the first monitor's blocking pool. Dropping the monitor detaches
+    // the queued disk operation; a reconnected monitor gets to save first.
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("statistics.json");
+    let store = Arc::new(StatisticsStore::open(path.clone()));
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    };
+    let old = runtime();
+    let (release, wait) = std::sync::mpsc::channel();
+    let blocker = old.spawn_blocking(move || {
+        let _ = wait.recv();
+    });
+    old.block_on(async {
+        let test = StatisticsReplay::new(tmp.path(), store.clone());
+        test.publish(1).await;
+        test.worker.abort();
+        let _ = test.worker.await;
+    });
+    runtime().block_on(async {
+        let test = StatisticsReplay::new(tmp.path(), store.clone());
+        test.publish(2).await;
+        drop(test.send);
+        test.worker.await.unwrap();
+    });
+    assert_eq!(stored_round(&store), 2);
+    release.send(()).unwrap();
+    old.block_on(blocker).unwrap();
+    old.block_on(old.spawn_blocking(|| {})).unwrap();
+    assert_eq!(stored_round(&StatisticsStore::open(path)), 2);
+    assert_eq!(stored_round(&store), 2);
+}
+
+struct StatisticsReplay {
+    send: watch::Sender<RunStatus>,
+    display: Arc<StdMutex<Display>>,
+    worker: JoinHandle<()>,
+}
+
+impl StatisticsReplay {
+    fn new(tmp: &std::path::Path, store: Arc<StatisticsStore>) -> Self {
+        let (send, status) = watch::channel(runner_status(RunState::Running, vec![]));
+        let (_, messages) = broadcast::channel(4);
+        let display = Arc::new(StdMutex::new(Display {
+            snapshot: RuntimeSnapshot::default(),
+            image: None,
+            history: diagnostics::History::default(),
+        }));
+        let worker = tokio::spawn(monitor_runner(
+            status,
+            messages,
+            display.clone(),
+            EventSink::new(tmp.join("logs")),
+            Some(store),
+            None,
+        ));
+        Self {
+            send,
+            display,
+            worker,
+        }
+    }
+
+    async fn publish(&self, number: u64) {
+        let archive = json!({
+            "version": 1, "unfinished": null, "rounds": [{
+                "number": number, "mode": "S3", "map": null, "startedAtMs": 0,
+                "elapsedMs": 100, "result": "stopped", "groups": [], "targets": [],
+                "removed": 0, "copied": 0
+            }]
+        });
+        self.send.send_replace(RunStatus {
+            completed_rounds: number,
+            statistics: sugar_runner::StatisticsSnapshot::from_archive(
+                &serde_json::to_vec(&archive).unwrap(),
+            )
+            .unwrap(),
+            ..runner_status(RunState::Paused, Vec::new())
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while lock(&self.display).snapshot.completed_rounds != number {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+fn stored_round(store: &StatisticsStore) -> u64 {
+    serde_json::to_value(store.snapshot().page(0)).unwrap()["rounds"][0]["number"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn statistics_recovers_from_one_disk_error_even_while_paused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("statistics.json");
+    let store = Arc::new(StatisticsStore::open(path.clone()));
+    std::fs::create_dir(&path).unwrap();
+    let test = StatisticsReplay::new(tmp.path(), store.clone());
+    test.publish(3).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.error().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stored_round(&store), 3);
+    std::fs::remove_dir(&path).unwrap();
+    // No further status update will arrive while the operator is paused.
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while store.error().is_some() || !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("temporary disk errors must not permanently skip the last save");
+    assert_eq!(stored_round(&StatisticsStore::open(path)), 3);
+    drop(test.send);
+    test.worker.await.unwrap();
 }
 
 #[test]
@@ -161,13 +548,15 @@ fn reconnect_reads_saved_targets_affixes_and_runtime_options() {
         settings::SettingsProfile,
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join("artifacts/m6/runtime-data.zip");
+    let path = std::env::var_os("SUGAR_REPLAY_RUNTIME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("artifacts/m6/runtime-data.zip"));
     let assets = sugar_assets::Assets::load_runtime(&path).unwrap();
     let catalog = SettingsCatalog::new(&assets).unwrap();
-    let fixtures: Vec<Value> = serde_json::from_slice(
-        &std::fs::read(root.join("artifacts/replay-fixtures/m6_neutral_settings.json")).unwrap(),
-    )
-    .unwrap();
+    let codes = std::env::var_os("SUGAR_REPLAY_NEUTRAL_SETTINGS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("artifacts/replay-fixtures/m6_neutral_settings.json"));
+    let fixtures: Vec<Value> = serde_json::from_slice(&std::fs::read(codes).unwrap()).unwrap();
     let case = fixtures
         .iter()
         .find(|row| row["expected"]["openingEvent"] == "neutral-card")
@@ -179,7 +568,13 @@ fn reconnect_reads_saved_targets_affixes_and_runtime_options() {
     let folder = tempfile::tempdir().unwrap();
     let settings = crate::settings::LocalSettings::new(folder.path().to_path_buf());
     settings.action(&assets, "save", active.clone()).unwrap();
-    let first = prepare(path.clone(), settings.active(&assets).unwrap(), None, 0).unwrap();
+    let first = prepare(
+        path.clone(),
+        settings.active(&assets).unwrap(),
+        None,
+        RunLimit::default(),
+    )
+    .unwrap();
 
     let mut edited = active;
     for (option, value) in [
@@ -192,11 +587,21 @@ fn reconnect_reads_saved_targets_affixes_and_runtime_options() {
         edited["runOptions"][option] = value;
     }
     settings.action(&assets, "save", edited).unwrap();
-    let next = prepare(path, settings.active(&assets).unwrap(), None, 2).unwrap();
+    let next = prepare(
+        path,
+        settings.active(&assets).unwrap(),
+        None,
+        RunLimit {
+            count: 2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(!first.rules.common.save_cleared_runs);
     assert_eq!(first.rules.entry.complete_rounds, 0);
     assert!(next.rules.common.save_cleared_runs);
-    assert_eq!(next.rules.entry.complete_rounds, 2);
+    assert_eq!(next.rules.entry.complete_rounds, 0);
+    assert_eq!(next.requested_limit.count, 2);
     assert_eq!(
         next.rules.routes.event.opening_policy,
         OpeningPolicy::NeutralCard
@@ -257,6 +662,7 @@ fn pending_receipts_are_diagnostic_even_when_the_dice_guard_pauses() {
     };
     let request = ControlRequest {
         action: ControlAction::Resume,
+        battle: Default::default(),
     };
     assert!(matches!(plan_control(&view, &request), Ok(Control::Resume)));
     let mut snapshot = RuntimeSnapshot::default();
@@ -295,6 +701,8 @@ async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
         incoming,
         display.clone(),
         manager.events.clone(),
+        None,
+        None,
     ));
     // Each command must reach the runner with no separate receipt action.
     let runner = tokio::spawn(async move {
@@ -329,6 +737,7 @@ async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
         },
     });
     let mut status = status;
+    manager.clear_logs().await.unwrap();
     for (action, expected) in [
         (ControlAction::Pause, RunState::Paused),
         (ControlAction::Resume, RunState::Running),
@@ -336,7 +745,13 @@ async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
         (ControlAction::Start, RunState::Running),
     ] {
         manager
-            .control(ControlRequest { action }, None)
+            .control(
+                ControlRequest {
+                    action,
+                    battle: Default::default(),
+                },
+                None,
+            )
             .await
             .unwrap();
         await_status(&mut status, |view| view.state == expected)
@@ -345,6 +760,75 @@ async fn pending_receipts_allow_pause_resume_stop_start_and_disconnect() {
     }
     manager.disconnect().await.unwrap();
     assert!(manager.snapshot().await.pending.is_empty());
+    assert!(manager.clear_logs().await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn disconnect_times_out_even_if_the_control_queue_is_full_and_aborts_both_tasks() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = RuntimeManager::for_mode(temp.path().to_path_buf(), false);
+    let (control, commands) = mpsc::channel(1);
+    control.try_send(Control::Pause).unwrap();
+    let (statuses, status) = watch::channel(runner_status(RunState::Running, Vec::new()));
+    let (runner_alive, runner_closed) = oneshot::channel::<()>();
+    let (monitor_alive, monitor_closed) = oneshot::channel::<()>();
+    let runner = tokio::spawn(async move {
+        let _alive = (commands, statuses, runner_alive);
+        std::future::pending::<Round>().await
+    });
+    let monitor = tokio::spawn(async move {
+        let _alive = monitor_alive;
+        std::future::pending::<()>().await;
+    });
+    *manager.session.lock().await = Some(Session {
+        mode: ConnectionMode::InputEnabled,
+        display: Arc::new(StdMutex::new(Display {
+            snapshot: RuntimeSnapshot::default(),
+            image: None,
+            history: diagnostics::History::default(),
+        })),
+        preview: Arc::new(Mutex::new(None)),
+        start_settings: None,
+        events: manager.events.clone(),
+        worker: Worker::Runner {
+            control,
+            status,
+            runner,
+            monitor,
+        },
+    });
+    let result = tokio::time::timeout(
+        CONTROL_TIMEOUT + Duration::from_secs(2),
+        manager.disconnect(),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("超时"));
+    assert!(manager.session.lock().await.is_none());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(runner_closed.await.is_err());
+        assert!(monitor_closed.await.is_err());
+    })
+    .await
+    .unwrap();
+    assert!(manager.disconnect().await.is_ok());
+}
+
+#[test]
+fn round_restart_enables_host_fallback_only_with_a_selected_serial() {
+    for serial in [None, Some("127.0.0.1:16384".to_owned())] {
+        let available = serial.is_some();
+        let recovery = restart_for(
+            ConnectionMode::InputEnabled,
+            WatchdogPolicy::RestartRound,
+            PathBuf::from("adb"),
+            serial,
+        )
+        .unwrap();
+        assert!(
+            matches!(recovery, SessionRecovery::RestartRound(handler) if handler.is_some() == available)
+        );
+    }
 }
 
 struct CaptureOnly {
@@ -367,7 +851,7 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
         temp.path().join("settings"),
     ));
     let mut edit: Value = serde_json::from_slice(&settings.encode_active().unwrap()).unwrap();
-    let prepared = prepare(assets_path, settings, None, 0).unwrap();
+    let prepared = prepare(assets_path, settings, None, RunLimit::default()).unwrap();
     let manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
     let frame = RgbaFrame::from_capture(vec![0; 1280 * 720 * 4], 1280, 720).unwrap();
     let driver = sugar_driver::ReplayDriver::new(vec![frame; 24], None).with_simulated_delivery([]);
@@ -386,7 +870,10 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     };
     let mut status = status.clone();
     *manager.session.lock().await = Some(session);
-    let request = |action| ControlRequest { action };
+    let request = |action| ControlRequest {
+        action,
+        battle: Default::default(),
+    };
     edit["values"]["c22"] = json!(1);
     edit["values"]["c23"] = json!(0);
     edit["values"]["c40"] = json!(8);
@@ -394,7 +881,10 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     edit["runOptions"]["eventCopyGoal"] = json!(1);
     local.action(&assets, "save_script", edit.clone()).unwrap();
     manager
-        .control(request(ControlAction::Start), Some(Arc::clone(&local)))
+        .control(
+            request(ControlAction::Start),
+            Some((Arc::clone(&local), RunLimit::default())),
+        )
         .await
         .unwrap();
     await_status(&mut status, |view| view.state == RunState::Running)
@@ -416,7 +906,10 @@ async fn start_uses_saved_script_and_stop_keeps_the_same_device_session() {
     edit["runOptions"]["eventCopyGoal"] = json!(2);
     local.action(&assets, "save_script", edit).unwrap();
     manager
-        .control(request(ControlAction::Start), Some(local))
+        .control(
+            request(ControlAction::Start),
+            Some((local, RunLimit::default())),
+        )
         .await
         .unwrap();
     await_status(&mut status, |view| view.state == RunState::Running)
@@ -494,7 +987,14 @@ async fn current_decision_updates_from_waits_without_logging_every_frame() {
         image: None,
         history: diagnostics::History::default(),
     }));
-    let monitor = tokio::spawn(monitor_runner(statuses, messages, display.clone(), events));
+    let monitor = tokio::spawn(monitor_runner(
+        statuses,
+        messages,
+        display.clone(),
+        events,
+        None,
+        None,
+    ));
     message_tx
         .send(sugar_runner::RunEvent::Decision(
             EngineStep::Wait(WaitReason::Confirming),
@@ -508,6 +1008,7 @@ async fn current_decision_updates_from_waits_without_logging_every_frame() {
                 safe_exits: None,
                 recovery_reason: None,
             })),
+            None,
             None,
         ))
         .unwrap();
@@ -546,7 +1047,14 @@ async fn current_decision_shows_the_planned_route_and_clears_it_on_the_next_scen
         image: None,
         history: diagnostics::History::default(),
     }));
-    let monitor = tokio::spawn(monitor_runner(statuses, messages, display.clone(), events));
+    let monitor = tokio::spawn(monitor_runner(
+        statuses,
+        messages,
+        display.clone(),
+        events,
+        None,
+        None,
+    ));
     let step = EngineStep::Wait(WaitReason::Confirming);
     message_tx
         .send(sugar_runner::RunEvent::Decision(
@@ -575,6 +1083,7 @@ async fn current_decision_shows_the_planned_route_and_clears_it_on_the_next_scen
                 ],
                 season: sugar_core::seasons::Season::S3,
             })),
+            None,
         ))
         .unwrap();
     let view = tokio::time::timeout(Duration::from_secs(2), async {
@@ -599,7 +1108,7 @@ async fn current_decision_shows_the_planned_route_and_clears_it_on_the_next_scen
         "按当前优先级，这条路可先经过未知区。"
     );
     message_tx
-        .send(sugar_runner::RunEvent::Decision(step, None, None))
+        .send(sugar_runner::RunEvent::Decision(step, None, None, None))
         .unwrap();
     drop(status_tx);
     drop(message_tx);
@@ -624,7 +1133,7 @@ async fn diagnostics_fetch_the_current_frame_while_connected_and_idle() {
         format!("{:x}", Sha256::digest(std::fs::read(&resources).unwrap()))
     };
     let settings = SugarSettings::defaults(&SettingsCatalog::new(&assets).unwrap()).unwrap();
-    let prepared = prepare(resources, settings, None, 0).unwrap();
+    let prepared = prepare(resources, settings, None, RunLimit::default()).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let manager = RuntimeManager::for_mode(temp.path().join("logs"), false);
     let mut logged = manager.subscribe();
@@ -734,8 +1243,18 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
     let assets = sugar_assets::Assets::load_runtime(&resources).unwrap();
     let catalog = SettingsCatalog::new(&assets).unwrap();
     let settings = SugarSettings::defaults(&catalog).unwrap();
-    let prepared = prepare(resources, settings, None, 7).unwrap();
-    assert_eq!(prepared.rules.entry.complete_rounds, 7);
+    let prepared = prepare(
+        resources,
+        settings,
+        None,
+        RunLimit {
+            count: 7,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(prepared.rules.entry.complete_rounds, 0);
+    assert_eq!(prepared.requested_limit.count, 7);
     let temp = tempfile::tempdir().unwrap();
     let manager = RuntimeManager::for_mode(temp.path().join("logs"), true);
     let fetches = Arc::new(AtomicUsize::new(0));
@@ -758,6 +1277,7 @@ async fn preview_connection_never_constructs_a_runner_and_saves_original_pixels(
             .control(
                 ControlRequest {
                     action: ControlAction::Start,
+                    battle: Default::default(),
                 },
                 None,
             )

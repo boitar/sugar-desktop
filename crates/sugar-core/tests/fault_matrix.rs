@@ -326,6 +326,33 @@ fn only_linked_settlement_interrupt_retires_the_continuation_on_page_23() {
 }
 
 #[test]
+fn resume_rechecks_new_screen_or_new_content_without_old_wait() {
+    for page in [PageId::Event, PageId::Shop] {
+        let mut state = Replay::new(RunMode::Formal);
+        let old = state.issue(
+            PageId::Event,
+            ActionSpec::input(ActionTag::EventChoice, POINT, Completion::BoardChanged).unwrap(),
+        );
+        state.event(EngineEvent::Delivery(old.attempt, DeliveryReport::Sent));
+        state.event(EngineEvent::Pause);
+        state.time += 50_000;
+        state.event(EngineEvent::Resume);
+        state.time += 300;
+        let tag = if page == PageId::Shop {
+            ActionTag::ShopOpen
+        } else {
+            ActionTag::EventChoice
+        };
+        let next = ActionSpec::input(tag, [321, 360], Completion::BoardChanged).unwrap();
+        let result = state.pair(page, 2, None, RuleDecision::Offer(next));
+        assert!(
+            matches!(result,EngineStep::Act(ref intent) if intent.visit!=old.visit && intent.input==InputCommand::Tap(LogicalPoint::new(321,360))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
 fn locked_same_page_retires_only_after_two_new_board_frames() {
     let mut state = Replay::new(RunMode::Formal);
     let first = ActionSpec::input(ActionTag::EventChoice, POINT, Completion::BoardChanged).unwrap();

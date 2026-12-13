@@ -3,6 +3,7 @@ use sugar_core::{
     EventQuotas, FrameSnapshot, GoalActor, GoalConfig, GoalKind, GoalLedger, GoalSection,
     GoalTarget, InputCommand, LogicalPoint, PageId, PauseReason, WaitReason,
     dice::DiceStage,
+    modal::ModalMeaning,
     reward_handlers::RecipientShop,
     round::{Round, RoundConfig, RoundObservation},
     route_shop::{RefreshPrice, ShelfCategory, ShelfMargin, ShopItem},
@@ -41,6 +42,965 @@ fn sent(round: &mut Round, now: u64, intent: &ActionIntent) {
         now,
         EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
     );
+}
+
+#[test]
+fn delayed_login_outlasts_the_general_watchdog_but_only_on_login() {
+    use sugar_core::entry::ReconnectPolicy;
+    let mut cfg = RoundConfig::default();
+    cfg.entry.enabled = true;
+    cfg.entry.reconnect = ReconnectPolicy::Delayed;
+    for leave_early in [false, true] {
+        let mut round = run(cfg.clone(), vec![]);
+        let view = RoundObservation::default();
+        let mut seq = 0;
+        let mut step = |round: &mut Round, t, page| {
+            seq += 1;
+            round.on_frame(t, frame(seq, page, None), &view).engine
+        };
+        step(&mut round, 0, PageId::Login);
+        let first = tap(step(&mut round, 250, PageId::Login), ActionTag::LoginEnter);
+        sent(&mut round, 251, &first);
+        for (t, p) in [
+            (500, PageId::Home),
+            (750, PageId::Home),
+            (1000, PageId::Login),
+            (1250, PageId::Login),
+        ] {
+            let actual = step(&mut round, t, p);
+            if t == 750 {
+                sent(&mut round, t + 1, &tap(actual, ActionTag::HomeOpen));
+                continue;
+            }
+            assert!(matches!(actual, EngineStep::Wait(_)), "{t} {actual:?}");
+        }
+        for t in [60000, 180000, 181500, 360000, 540000, 601249] {
+            let result = step(&mut round, t, PageId::Login);
+            assert_eq!(
+                result,
+                EngineStep::Wait(sugar_core::WaitReason::BackoffUntil(601250)),
+                "{t}"
+            );
+            if leave_early && t == 181500 {
+                step(&mut round, 181750, PageId::Home);
+                tap(step(&mut round, 182000, PageId::Home), ActionTag::HomeOpen);
+                break;
+            }
+        }
+        if !leave_early {
+            tap(
+                step(&mut round, 601250, PageId::Login),
+                ActionTag::LoginEnter,
+            );
+        }
+    }
+}
+
+#[test]
+fn flash_scroll_uses_current_preset_only_after_motion_settles() {
+    use sugar_core::reward_cards::{DeckCard, DeckCardId, DeckEvidence};
+    for jitter in [0, 1] {
+        let mut cfg = RoundConfig::default();
+        cfg.cards.enabled = true;
+        let mut round = run(cfg, vec![]);
+        let mut view = RoundObservation::default();
+        view.cards.confirm_ready = Some(false);
+        view.cards.deck = Some(DeckEvidence {
+            scrollbar: true,
+            loaded: Some(true),
+            ..Default::default()
+        });
+        let mut seq = 0;
+        let mut step = |round: &mut Round, t, view: &RoundObservation| {
+            seq += 1;
+            round
+                .on_frame(t, frame(seq, PageId::FlashList, Some(0)), view)
+                .engine
+        };
+        for t in [0, 250, 1250] {
+            assert!(matches!(step(&mut round, t, &view), EngineStep::Wait(_)));
+        }
+        let scroll = tap(step(&mut round, 1750, &view), ActionTag::Scroll);
+        sent(&mut round, 2750, &scroll);
+        for (t, y) in [
+            (3000, 300),
+            (3250, 240),
+            (3500, 220),
+            (3750, 220 + jitter),
+            (4000, 220),
+        ] {
+            let deck = view.cards.deck.as_mut().unwrap();
+            deck.offset = 520 - i32::from(y);
+            deck.presets = vec![DeckCard {
+                id: DeckCardId {
+                    row: 2,
+                    column: 0,
+                    preset: true,
+                },
+                pin: LogicalPoint::new(250, y),
+                selected: Some(false),
+                title: None,
+            }];
+            let result = step(&mut round, t, &view);
+            if t < 4000 {
+                assert!(matches!(result, EngineStep::Wait(_)), "{t}: {result:?}");
+            } else {
+                assert!(matches!(result, EngineStep::Act(_)), "{jitter} {result:?}");
+                assert_eq!(
+                    tap(result, ActionTag::PresetListSelect).input,
+                    InputCommand::Tap(LogicalPoint::new(200, 270))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn temporary_gear_rechecks_only_until_the_existing_refine_deadline() {
+    use sugar_core::{
+        GearQuality, GearSlot,
+        reward_equipment::{GearEvidence, GearIdentity},
+    };
+    for (selected, ready, recovered, refine) in [
+        (None, Some(true), false, true),
+        (Some(true), None, false, true),
+        (None, None, false, true),
+        (None, None, true, true),
+        (None, None, false, false),
+    ] {
+        let mut config = RoundConfig::default();
+        config.equipment.enabled = true;
+        config.equipment.supplemental = true;
+        config.recipient.enabled = true;
+        let mut round = run(config, vec![]);
+        let mut view = RoundObservation::default();
+        view.equipment.recipient = GearEvidence {
+            identity: GearIdentity::Known,
+            slot: Some(GearSlot::Armor),
+            name: Some("强缚锁链".into()),
+            quality: Some(GearQuality::Legendary),
+            ..Default::default()
+        };
+        view.equipment.empty_actors = Some([true, false, false]);
+        view.equipment.refine_ready = refine;
+        view.recipient.free_leave_ready = refine;
+        let f = |seq| frame(seq, PageId::EquipmentRecipient, Some(0));
+        round.on_frame(0, f(1), &view);
+        let select = tap(
+            round.on_frame(250, f(2), &view).engine,
+            ActionTag::SelectCard,
+        );
+        sent(&mut round, 251, &select);
+        view.recipient.selected[0] = selected;
+        view.recipient.free_ready = ready;
+        assert!(matches!(
+            round.on_frame(750, f(3), &view).engine,
+            EngineStep::Wait(_)
+        ));
+        if recovered {
+            view.recipient.selected[0] = Some(true);
+            view.recipient.free_ready = Some(true);
+            tap(
+                round.on_frame(950, f(4), &view).engine,
+                ActionTag::FreeRewardConfirm,
+            );
+        } else {
+            assert!(matches!(
+                round.on_frame(2249, f(4), &view).engine,
+                EngineStep::Wait(_)
+            ));
+            let exit = tap(
+                round.on_frame(2250, f(5), &view).engine,
+                if refine {
+                    ActionTag::RefineFreeEquipment
+                } else {
+                    ActionTag::RecoveryBack
+                },
+            );
+            if !refine {
+                assert_eq!(exit.input, InputCommand::Back);
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_card() {
+    use sugar_core::MemoryIdentity;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Case {
+        Normal,
+        DifferentOffer,
+        DifferentRecipientTitle,
+        AmbiguousActor,
+        Cancelled,
+        Banner(&'static str),
+        Delivery(DeliveryReport),
+    }
+    use Case::*;
+    for (preset, title, case, wanted) in [
+        (true, None, Normal, true),
+        (true, Some("王国"), Normal, true),
+        (true, Some("压抑"), Normal, false),
+        (true, None, DifferentRecipientTitle, false),
+        (false, None, Normal, false),
+        (true, None, DifferentOffer, false),
+        (true, None, AmbiguousActor, false),
+        (true, None, Cancelled, false),
+        (true, None, Banner("记忆：王国"), true),
+        (true, None, Banner("记忆:王国"), true),
+        (true, None, Banner("记忆：压抑"), false),
+        (true, None, Banner("王国"), false),
+        (true, None, Delivery(DeliveryReport::NotSent), false),
+        (true, None, Delivery(DeliveryReport::DeliveryUnknown), false),
+        (true, None, Delivery(DeliveryReport::TimedOut), false),
+    ] {
+        let mut config = RoundConfig::default();
+        config.season.season = sugar_core::seasons::Season::S5;
+        config.power.memory_enabled = true;
+        config.power.actor = Some(GoalActor::Top);
+        config.recipient.enabled = true;
+        config.recipient.actor = GoalActor::Top;
+        let mut round = run(
+            config,
+            vec![GoalTarget::memory(
+                "单独费用",
+                true,
+                MemoryIdentity::AnyOf(vec!["王国".into()]),
+            )],
+        );
+        let mut view = RoundObservation::default();
+        view.power.cards_ready = Some(true);
+        view.power.candidates[0].title = Some("王国".into());
+        view.power.candidates[0].recommended = Some(preset);
+        let mut seq = 0;
+        let mut now = 0;
+        let mut drive = |round: &mut Round, view: &RoundObservation, page, kind| {
+            if kind == ActionTag::FreeRewardConfirm && case == DifferentRecipientTitle {
+                let mut before_ready = view.clone();
+                before_ready.recipient.free_ready = Some(false);
+                before_ready.recipient.card_title = Some("记忆：压抑".into());
+                seq += 1;
+                now += 900;
+                assert!(matches!(
+                    round
+                        .on_frame(now, frame(seq, page, None), &before_ready)
+                        .engine,
+                    EngineStep::Wait(_)
+                ));
+            }
+            for _ in 0..12 {
+                seq += 1;
+                now += 600;
+                let step = round.on_frame(now, frame(seq, page, None), view).engine;
+                if matches!(step, EngineStep::Act(_)) {
+                    let intent = tap(step, kind);
+                    if let (ActionTag::FreeRewardConfirm, Delivery(report)) = (kind, case) {
+                        round.control(now, EngineEvent::Delivery(intent.attempt, report));
+                    } else {
+                        sent(round, now, &intent);
+                        if kind == ActionTag::FreeRewardConfirm && case == Cancelled {
+                            round.control(
+                                now,
+                                EngineEvent::VerifiedCancel(intent.transaction.unwrap()),
+                            );
+                        }
+                    }
+                    return intent;
+                }
+            }
+            panic!("missing {kind:?} for preset={preset}, title={title:?}");
+        };
+        drive(
+            &mut round,
+            &view,
+            PageId::MemoryOffer,
+            ActionTag::SelectCard,
+        );
+        view.power.confirmation_ready = Some(true);
+        view.power.selected_center = Some(324);
+        if case == DifferentOffer {
+            view.power.candidates[0].title = Some("压抑".into());
+        }
+        drive(
+            &mut round,
+            &view,
+            PageId::MemoryOffer,
+            ActionTag::MemoryConfirm,
+        );
+        let mut recipient = RoundObservation::default();
+        let selected = drive(
+            &mut round,
+            &recipient,
+            PageId::CardRecipient,
+            ActionTag::SelectCard,
+        );
+        assert_eq!(
+            selected.input,
+            InputCommand::Tap(LogicalPoint::new(832, 215))
+        );
+        recipient.recipient.free_ready = Some(true);
+        recipient.recipient.selected[0] = Some(true);
+        if case == AmbiguousActor {
+            recipient.recipient.selected[1] = Some(true);
+        }
+        recipient.recipient.memory_title = title.map(Into::into);
+        drive(
+            &mut round,
+            &recipient,
+            PageId::CardRecipient,
+            ActionTag::FreeRewardConfirm,
+        );
+        assert_eq!(round.goals.item(GoalKind::Memory).unwrap().remaining(), 1);
+        if case != Normal {
+            let title = if let Banner(name) = case {
+                name
+            } else {
+                "记忆：王国"
+            };
+            for visible in [false, false, true, true] {
+                let mut notice = RoundObservation::default();
+                notice.recipient.readback.notice_name = visible.then(|| title.into());
+                now += 150;
+                seq += 1;
+                round.on_frame(now, frame(seq, PageId::Notice, None), &notice);
+            }
+            assert_eq!(
+                round
+                    .goals
+                    .target_receipt_count(GoalKind::Memory, &"单独费用".into()),
+                u32::from(wanted),
+                "{case:?}"
+            );
+        }
+        for _ in 0..3 {
+            seq += 1;
+            now += 200;
+            round.on_frame(
+                now,
+                frame(seq, PageId::Route, None),
+                &RoundObservation::default(),
+            );
+        }
+        assert_eq!(
+            round.goals.item(GoalKind::Memory).unwrap().remaining(),
+            u32::from(!wanted),
+            "preset={preset}, title={title:?} {case:?}"
+        );
+        assert_eq!(
+            round.goals.progress_known(GoalKind::Memory),
+            (wanted || !matches!(case, Banner(_)))
+                && !matches!(
+                    case,
+                    Delivery(DeliveryReport::DeliveryUnknown | DeliveryReport::TimedOut)
+                ),
+            "{case:?}"
+        );
+    }
+}
+
+#[test]
+fn workshop_timeout_does_not_mean_memory_processing_finished() {
+    let mut cfg = RoundConfig::default();
+    cfg.power.memory_enabled = true;
+    cfg.power.actor = Some(GoalActor::Top);
+    cfg.season.season = sugar_core::seasons::Season::S5;
+    let mut round = run(
+        cfg,
+        vec![GoalTarget::memory(
+            "约定",
+            true,
+            sugar_core::MemoryIdentity::Target,
+        )],
+    );
+    let view = RoundObservation::default();
+    for (seq, at) in [(1, 0), (2, 200), (3, 2900)] {
+        let step = round.on_frame(at, frame(seq, PageId::Workshop, None), &view);
+        if seq == 3 {
+            sent(&mut round, at, &tap(step.engine, ActionTag::WorkshopLeave));
+        }
+    }
+    assert!(round.goals.memory_upgrade_pending());
+}
+
+#[test]
+fn s5_upgrade_preview_does_not_credit_or_replace_the_assigned_memory() {
+    use sugar_core::{GoalFact, GoalReceipt, MemoryIdentity, seasons::Season};
+    for owned in [true, false] {
+        let mut cfg = RoundConfig::default();
+        cfg.power.memory_enabled = true;
+        cfg.power.actor = Some(GoalActor::Top);
+        cfg.season.season = Season::S5;
+        let mut round = run(
+            cfg,
+            vec![GoalTarget::memory("王国", true, MemoryIdentity::Target)],
+        );
+        let seen = if owned { "王国" } else { "压抑" };
+        let valid = round
+            .goals
+            .receive(GoalReceipt {
+                id: "assignment".into(),
+                actor: Some(GoalActor::Top),
+                confirmed: true,
+                fact: GoalFact::Memory {
+                    name: "王国".into(),
+                    card_name: Some(seen.into()),
+                },
+            })
+            .unwrap();
+        assert_eq!(valid, owned);
+        let mut view = RoundObservation::default();
+        view.power.upgrade_titles = [Some("王国".into()), Some("压抑".into())];
+        round.on_frame(0, frame(1, PageId::MemoryUpgrade, None), &view);
+        let ok = round.on_frame(300, frame(2, PageId::MemoryUpgrade, None), &view);
+        sent(&mut round, 300, &tap(ok.engine, ActionTag::BottomConfirm));
+        assert_eq!(round.goals.required_complete(), owned);
+        assert!(round.goals.memory_upgrade_pending());
+    }
+}
+
+#[test]
+fn s5_workshop_recommendation_keeps_the_fixed_memory_and_final_shop_progress() {
+    use sugar_core::{
+        GoalFact, GoalReceipt, MemoryIdentity, route_map::FloorProgress, seasons::Season,
+    };
+    for (returned, delivered, required) in [
+        (Some("王国"), true, true),
+        (None, true, true),
+        (Some("王国"), false, false),
+    ] {
+        let mut cfg = RoundConfig::default();
+        cfg.season.season = Season::S5;
+        cfg.season.s5.pause_qualified_final_shop = true;
+        cfg.power.memory_enabled = true;
+        cfg.power.actor = Some(GoalActor::Top);
+        let mut round = run(
+            cfg,
+            vec![GoalTarget::memory(
+                "单独费用",
+                required,
+                MemoryIdentity::AnyOf(vec!["王国".into()]),
+            )],
+        );
+        let name = "单独费用".into();
+        assert!(
+            round
+                .goals
+                .receive(GoalReceipt {
+                    id: "prior".into(),
+                    actor: Some(GoalActor::Top),
+                    confirmed: true,
+                    fact: GoalFact::Memory {
+                        name,
+                        card_name: Some("王国".into())
+                    }
+                })
+                .unwrap()
+        );
+        let mut seq = 0;
+        let mut step = |at, page, view: &RoundObservation, expected: Option<ActionTag>| {
+            seq += 1;
+            let decision = round.on_frame(at, frame(seq, page, None), view).engine;
+            if let Some(tag) = expected {
+                let intent = tap(decision, tag);
+                if tag == ActionTag::MemoryConfirm && !delivered {
+                    round.control(
+                        at,
+                        EngineEvent::Delivery(intent.attempt, DeliveryReport::NotSent),
+                    );
+                } else {
+                    sent(&mut round, at, &intent);
+                }
+            } else {
+                assert!(
+                    !matches!(decision, EngineStep::Act(_)),
+                    "{at}: {decision:?}"
+                );
+            }
+        };
+        let mut shop = RoundObservation::default();
+        shop.power.workshop_title = Some("王国".into());
+        shop.power.workshop_process = Some(false);
+        shop.power.workshop_change = Some(true);
+        step(0, PageId::Workshop, &shop, None);
+        step(200, PageId::Workshop, &shop, None);
+        step(
+            800,
+            PageId::Workshop,
+            &shop,
+            Some(ActionTag::WorkshopChange),
+        );
+        let mut choice = RoundObservation::default();
+        choice.power.cards_ready = Some(true);
+        // The recommendation changes the effect. The memory identity is fixed.
+        choice.power.candidates[1].title = Some("王国".into());
+        choice.power.candidates[1].recommended = Some(true);
+        step(1000, PageId::MemoryReplacement, &choice, None);
+        step(1200, PageId::MemoryReplacement, &choice, None);
+        step(
+            2400,
+            PageId::MemoryReplacement,
+            &choice,
+            Some(ActionTag::SelectCard),
+        );
+        choice.power.selected_center = Some(646);
+        choice.power.confirmation_ready = Some(true);
+        step(
+            3100,
+            PageId::MemoryReplacement,
+            &choice,
+            Some(ActionTag::MemoryConfirm),
+        );
+        shop.power.workshop_title = None;
+        step(3300, PageId::Workshop, &shop, None);
+        step(3500, PageId::Workshop, &shop, None);
+        shop.power.workshop_title = returned.map(Into::into);
+        step(3600, PageId::Workshop, &shop, None);
+        assert_eq!(round.goals.progress_rows()[0].remaining, Some(0));
+        assert!(!round.goals.wants(GoalKind::Memory, None));
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Memory, &"单独费用".into()),
+            1
+        );
+        let mut final_shop = RoundObservation::default();
+        final_shop.route.floor = Some(FloorProgress::BeforeFinalBoss);
+        round.on_frame(4100, frame(seq + 1, PageId::Shop, None), &final_shop);
+        let step = round.on_frame(4300, frame(seq + 2, PageId::Shop, None), &final_shop);
+        assert_eq!(
+            step.engine,
+            EngineStep::HoldForUser(PauseReason::S5QualifiedFinalShop),
+            "{:?}",
+            step.engine
+        );
+    }
+}
+
+#[test]
+fn octopus_takeover_uses_verified_target_and_resumes_once() {
+    use sugar_core::{GearSlot, reward_equipment::GearIdentity};
+
+    let mut config = RoundConfig::default();
+    config.octopus.pause_on_target = true;
+    let target = || {
+        vec![GoalTarget::collection(
+            GoalKind::Gear(GearSlot::Weapon),
+            "乱世之触",
+            vec!["乱世之触".into()],
+            1,
+            true,
+        )]
+    };
+    let mut unrelated = run(config.clone(), target());
+    let mut view = RoundObservation::default();
+    view.equipment.offer[0].identity = GearIdentity::Known;
+    view.equipment.offer[0].slot = Some(GearSlot::Weapon);
+    view.equipment.offer[0].name = Some("混沌之识".into());
+    for seq in 1..=2 {
+        assert!(!matches!(
+            unrelated
+                .on_frame(seq * 200, frame(seq, PageId::EquipmentOffer, None), &view)
+                .engine,
+            EngineStep::HoldForUser(PauseReason::OctopusTargetFound)
+        ));
+    }
+    let mut round = run(config, target());
+    view.equipment.offer[0].name = Some("乱世之触".into());
+    round.on_frame(200, frame(1, PageId::EquipmentOffer, None), &view);
+    assert_eq!(
+        round
+            .on_frame(400, frame(2, PageId::EquipmentOffer, None), &view)
+            .engine,
+        EngineStep::HoldForUser(PauseReason::OctopusTargetFound)
+    );
+    round.control(500, EngineEvent::Resume);
+    assert!(!matches!(
+        round
+            .on_frame(1000, frame(3, PageId::EquipmentOffer, None), &view)
+            .engine,
+        EngineStep::HoldForUser(PauseReason::OctopusTargetFound)
+    ));
+}
+
+#[test]
+fn s5_takeover_requires_qualified_goals_and_a_verified_final_shop() {
+    use FloorProgress::{First, Second};
+    use Season::{S4, S5};
+    use sugar_core::{
+        GoalFact, GoalReceipt, PageVisit,
+        route_map::{FloorProgress, RouteNode, SafetyArrival},
+        seasons::Season,
+    };
+    for (season, floor, before_boss, first_boss, qualified, enabled, expected) in [
+        (S5, Second, true, false, true, true, true),
+        (S5, Second, true, false, true, false, false),
+        (S5, First, true, true, true, true, false),
+        (S5, Second, false, false, true, true, false),
+        (S5, Second, true, false, false, true, false),
+        (S4, Second, true, false, true, true, false),
+    ] {
+        let mut config = RoundConfig::default();
+        config.season.season = season;
+        config.season.s5.pause_qualified_final_shop = enabled;
+        let mut round = run(config, vec![shop_card_goal()]);
+        if qualified {
+            round
+                .goals
+                .receive(GoalReceipt {
+                    id: "target-card".into(),
+                    confirmed: true,
+                    actor: Some(GoalActor::Top),
+                    fact: GoalFact::Card("拦截".into()),
+                })
+                .unwrap();
+        }
+        round.routes.map.progress = Some(floor);
+        round.routes.map.next_safety = Some(SafetyArrival {
+            kind: RouteNode::Shop,
+            source_visit: PageVisit(1),
+            source_sequence: 0,
+            arrival: None,
+            before_boss,
+            first_boss,
+            first_floor_end: false,
+        });
+        let view = RoundObservation::default();
+        round.on_frame(200, frame(1, PageId::Shop, None), &view);
+        let step = round
+            .on_frame(400, frame(2, PageId::Shop, None), &view)
+            .engine;
+        assert_eq!(
+            step == EngineStep::HoldForUser(PauseReason::S5QualifiedFinalShop),
+            expected,
+            "{season:?}, {floor:?}, {before_boss}, {qualified}: {step:?}"
+        );
+        if expected {
+            round.control(500, EngineEvent::Resume);
+            assert!(!matches!(
+                round
+                    .on_frame(1000, frame(3, PageId::Shop, None), &view)
+                    .engine,
+                EngineStep::HoldForUser(PauseReason::S5QualifiedFinalShop)
+            ));
+        } else if !qualified {
+            round
+                .goals
+                .receive(GoalReceipt {
+                    id: "target-bought-in-shop".into(),
+                    confirmed: true,
+                    actor: Some(GoalActor::Top),
+                    fact: GoalFact::Card("拦截".into()),
+                })
+                .unwrap();
+            assert_eq!(
+                round
+                    .on_frame(1000, frame(3, PageId::Shop, None), &view)
+                    .engine,
+                EngineStep::HoldForUser(PauseReason::S5QualifiedFinalShop)
+            );
+        }
+    }
+}
+
+fn shop_card_goal() -> GoalTarget {
+    GoalTarget::collection(GoalKind::Card, "商店卡牌目标", vec!["拦截".into()], 1, true)
+}
+
+fn first_shelf_action(round: &mut Round, view: &RoundObservation, first_seq: u64) -> ActionIntent {
+    (first_seq..first_seq + 8)
+        .find_map(|seq| {
+            match round
+                .on_frame(seq * 900, frame(seq, PageId::Shop, None), view)
+                .engine
+            {
+                EngineStep::Act(intent) => Some(intent),
+                EngineStep::Wait(_) => None,
+                other => panic!("unexpected shop step: {other:?}"),
+            }
+        })
+        .expect("shop should browse, refresh, or leave")
+}
+
+fn free_refresh_shelf() -> RoundObservation {
+    let mut view = RoundObservation::default();
+    view.route.shop.items = [ShopItem {
+        category: Some(ShelfCategory::Other),
+        margin: Some(ShelfMargin::Available),
+        ..Default::default()
+    }; 5];
+    view.route.shop.refresh_available = Some(true);
+    view.route.shop.refresh_price = Some(RefreshPrice::Free);
+    view
+}
+
+#[test]
+fn shop_checks_for_a_gear_upgrade_until_the_highest_priority_is_worn() {
+    use sugar_core::{GearChoice, GearSlot, GoalFact, GoalReceipt};
+
+    let slot = GearSlot::Weapon;
+    let names = ["幻影匕首", "符文图样之锤", "混沌之识"];
+    for (rank, ranked, shelf_offer, expect) in [
+        (2, true, Some(names[0]), ActionTag::ShopOpen),
+        (1, true, None, ActionTag::ShopRefresh),
+        (0, true, None, ActionTag::LeaveShop),
+        (0, false, None, ActionTag::LeaveShop),
+    ] {
+        let mut config = RoundConfig::default();
+        config.routes.shop.enabled = true;
+        let target = if ranked {
+            GoalTarget::gear_priorities(
+                slot,
+                true,
+                names
+                    .iter()
+                    .map(|name| GearChoice {
+                        name: (*name).into(),
+                        display_name: (*name).into(),
+                        quality: None,
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        } else {
+            GoalTarget::collection(
+                GoalKind::Gear(slot),
+                names[0],
+                vec![names[0].into()],
+                1,
+                true,
+            )
+        };
+        let mut round = run(config, vec![target]);
+        assert!(
+            round
+                .goals
+                .receive(GoalReceipt {
+                    id: "worn-weapon".into(),
+                    actor: Some(GoalActor::Top),
+                    confirmed: true,
+                    fact: GoalFact::Gear {
+                        slot,
+                        name: names[rank].into(),
+                        quality: None,
+                        unknown: false,
+                    },
+                })
+                .unwrap()
+        );
+        assert_eq!(round.goals.gear_targets(slot).len(), rank);
+
+        let mut view = free_refresh_shelf();
+        if let Some(name) = shelf_offer {
+            view.route.shop.items[0].category = Some(ShelfCategory::Gear);
+            view.shop_item_names[0] = Some(name.into());
+        }
+        let action = first_shelf_action(&mut round, &view, 1);
+        assert_eq!(action.action, expect, "owned rank {}", rank + 1);
+        if rank == 0 {
+            assert_eq!(
+                action.input,
+                InputCommand::Tap(LogicalPoint::new(1150, 674))
+            );
+        }
+    }
+}
+
+#[test]
+fn f041_s4_shop_opens_a_same_kind_donor_only_after_receiving_the_named_card() {
+    use sugar_core::{
+        season_s4::{DesireCard, DesireKind, DesireTarget},
+        seasons::{Season, SeasonEvidence},
+    };
+    for (level, product, buy) in [
+        (0, "感官过载", false),
+        (1, "感官过载", true),
+        (2, "盲目砍杀", false),
+        (3, "感官过载", false),
+    ] {
+        let mut cfg = RoundConfig::default();
+        let name = "战后分析";
+        cfg.season.season = Season::S4;
+        cfg.season.farming = true;
+        cfg.season.s4.target = DesireTarget::Named {
+            name: name.into(),
+            kind: DesireKind::Explore,
+        };
+        cfg.recipient.enabled = true;
+        cfg.recipient.desire_target = Some(name.into());
+        cfg.routes.shop.enabled = true;
+        cfg.routes.shop.desire_target = true;
+        let mut round = run(
+            cfg,
+            vec![GoalTarget::collection(
+                GoalKind::Desire,
+                name,
+                vec![name.into()],
+                1,
+                false,
+            )],
+        );
+        for seq in 1..=2 {
+            round.on_frame(
+                seq * 900,
+                frame(seq, PageId::Battle, None),
+                &RoundObservation::default(),
+            );
+        }
+        if level > 0 {
+            let mut ev = SeasonEvidence::default();
+            ev.s4.receipt = Some(DesireCard {
+                name: Some(name.into()),
+                kind: Some(DesireKind::Explore),
+                level: Some(level),
+                ..Default::default()
+            });
+            round
+                .season
+                .accept_paid_desire(&ev.s4, &round.config.season);
+        }
+        let mut view = free_refresh_shelf();
+        view.route.shop.items[0].category = Some(ShelfCategory::Card);
+        view.shop_item_names[0] = Some(product.into());
+        let opened = first_shelf_action(&mut round, &view, 3);
+        assert_eq!(
+            opened.action == ActionTag::ShopOpen,
+            buy,
+            "level {level} {product}"
+        );
+        if !buy {
+            continue;
+        }
+        sent(&mut round, 9100, &opened);
+        let mut detail = RoundObservation::default();
+        detail.recipient.desire_title = Some(product.into());
+        detail.recipient.paid_ready = Some(true);
+        detail.recipient.prior_page = Some(PageId::Shop);
+        let card = |seq| frame(seq, PageId::CardRecipient, Some(2));
+        let select = (11..=18)
+            .find_map(|seq| {
+                let step = round.on_frame(9700 + (seq - 11) * 150, card(seq), &detail);
+                if let EngineStep::Act(a) = step.engine {
+                    Some(a)
+                } else {
+                    None
+                }
+            })
+            .expect("recipient");
+        assert_eq!(select.action, ActionTag::SelectCard);
+        sent(&mut round, 10800, &select);
+        detail.recipient.selected = [Some(true), Some(false), Some(false)];
+        let pay = tap(
+            round.on_frame(11400, card(19), &detail).engine,
+            ActionTag::PaidRewardConfirm,
+        );
+        sent(&mut round, 11410, &pay);
+        let mut inherit = RoundObservation::default();
+        inherit.season.s4.foreground_verified = true;
+        inherit.season.s4.stage = Some(sugar_core::season_s4::DesireStage::Inherit);
+        for (i, title) in [product, name].into_iter().enumerate() {
+            inherit.season.s4.cards[i] = Some(DesireCard {
+                name: Some(title.into()),
+                kind: Some(DesireKind::Explore),
+                level: Some(2),
+                ..Default::default()
+            });
+        }
+        let mut chosen = None;
+        for seq in 20..=26 {
+            if let EngineStep::Act(a) = round
+                .on_frame(
+                    11600 + (seq - 20) * 250,
+                    frame(seq, PageId::DesireReward, None),
+                    &inherit,
+                )
+                .engine
+            {
+                assert_eq!(a.action, ActionTag::DesireActor);
+                chosen = Some(a.input);
+                break;
+            }
+        }
+        assert_eq!(chosen, Some(InputCommand::Tap(LogicalPoint::new(883, 369))));
+    }
+}
+
+#[test]
+fn s4_shop_only_browses_for_a_desire_base_still_needed_for_inheritance() {
+    use sugar_core::{
+        season_s4::{DesireCard, DesireKind, DesireTarget},
+        seasons::{Season, SeasonEvidence},
+    };
+
+    for (base_worn, show_name, expect) in [
+        (false, true, ActionTag::ShopOpen),
+        (true, true, ActionTag::LeaveShop),
+        (true, false, ActionTag::LeaveShop),
+    ] {
+        let mut config = RoundConfig::default();
+        config.routes.shop.enabled = true;
+        config.routes.shop.desire_target = true;
+        config.recipient.desire_target = Some("黄金之巢".into());
+        config.season.farming = true;
+        config.season.season = Season::S4;
+        config.season.s4.target = DesireTarget::Composition {
+            name: "黄金之巢".into(),
+            attributes: vec![DesireKind::Possession, DesireKind::Explore],
+            base_first: true,
+        };
+        let target = GoalTarget::collection(
+            GoalKind::Desire,
+            "黄金之巢",
+            vec!["黄金之巢".into()],
+            1,
+            true,
+        );
+        let mut round = run(config, vec![target]);
+        for seq in 1..=2 {
+            round.on_frame(
+                seq * 900,
+                frame(seq, PageId::Battle, None),
+                &RoundObservation::default(),
+            );
+        }
+        if base_worn {
+            let mut evidence = SeasonEvidence::default();
+            evidence.s4.receipt = Some(DesireCard {
+                name: Some("黄金之巢".into()),
+                kind: Some(DesireKind::Possession),
+                level: Some(1),
+                attributes: vec![DesireKind::Possession],
+                ..Default::default()
+            });
+            round
+                .season
+                .accept_paid_desire(&evidence.s4, &round.config.season);
+        }
+        assert_eq!(
+            round
+                .season
+                .desire_shop_target(&round.config.season)
+                .is_some(),
+            !base_worn
+        );
+        assert!(round.goals.wants(GoalKind::Desire, None));
+
+        let mut view = free_refresh_shelf();
+        view.route.shop.items[0].category = Some(ShelfCategory::Card);
+        view.shop_item_names[0] = show_name.then(|| "黄金之巢".into());
+        let action = first_shelf_action(&mut round, &view, 3);
+        assert_eq!(
+            action.action, expect,
+            "base worn={base_worn}, name read={show_name}"
+        );
+        if base_worn {
+            assert_eq!(
+                action.input,
+                InputCommand::Tap(LogicalPoint::new(1150, 674))
+            );
+        }
+    }
 }
 
 #[test]
@@ -110,6 +1070,7 @@ fn storage_retries_next_when_the_first_tap_does_not_change_the_page() {
 #[test]
 fn storage_checks_unwanted_slots_before_continuing() {
     let mut round = run(RoundConfig::default(), Vec::new());
+    round.entry.begin_new_run(0);
     let mut view = RoundObservation::default();
     view.common.storage.qualified = true;
     view.common.storage.cultivation_slot = 1;
@@ -122,47 +1083,51 @@ fn storage_checks_unwanted_slots_before_continuing() {
     view.common.storage.delete_points = points.map(Some);
     let storage = |sequence| frame(sequence, PageId::StorageList, None);
     round.on_frame(100, storage(1), &view);
-    let first = tap(
+    assert!(matches!(
         round.on_frame(200, storage(2), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    let first = tap(
+        round.on_frame(650, storage(3), &view).engine,
         ActionTag::StorageDelete,
     );
     assert_eq!(first.input, InputCommand::Tap(points[0]));
     round.control(
-        210,
+        660,
         EngineEvent::Delivery(first.attempt, DeliveryReport::NotSent),
     );
     let retry = tap(
-        round.on_frame(1100, storage(3), &view).engine,
+        round.on_frame(1400, storage(4), &view).engine,
         ActionTag::StorageDelete,
     );
     assert_eq!(retry.input, InputCommand::Tap(points[0]));
     round.control(
-        1110,
+        1410,
         EngineEvent::Delivery(retry.attempt, DeliveryReport::DeliveryUnknown),
     );
     assert!(matches!(
-        round.on_frame(1800, storage(4), &view).engine,
+        round.on_frame(2100, storage(5), &view).engine,
         EngineStep::Wait(_)
     ));
 
     view.common.storage.removable[0] = Some(false);
     assert!(matches!(
-        round.on_frame(2200, storage(5), &view).engine,
+        round.on_frame(2300, storage(6), &view).engine,
         EngineStep::Wait(_)
     ));
     let last = tap(
-        round.on_frame(2300, storage(6), &view).engine,
+        round.on_frame(2400, storage(7), &view).engine,
         ActionTag::StorageDelete,
     );
     assert_eq!(last.input, InputCommand::Tap(points[2]));
-    sent(&mut round, 2310, &last);
+    sent(&mut round, 2410, &last);
     view.common.storage.removable[2] = Some(false);
     assert!(matches!(
-        round.on_frame(3100, storage(7), &view).engine,
+        round.on_frame(3200, storage(8), &view).engine,
         EngineStep::Wait(_)
     ));
     tap(
-        round.on_frame(3200, storage(8), &view).engine,
+        round.on_frame(3300, storage(9), &view).engine,
         ActionTag::StorageContinue,
     );
 }
@@ -170,25 +1135,27 @@ fn storage_checks_unwanted_slots_before_continuing() {
 #[test]
 fn storage_continue_requires_consecutive_fresh_absence() {
     let mut round = run(RoundConfig::default(), Vec::new());
+    round.entry.begin_new_run(0);
     let mut view = storage_with_unwanted_slot();
     let storage = |sequence| frame(sequence, PageId::StorageList, None);
     round.on_frame(100, storage(1), &view);
+    round.on_frame(200, storage(2), &view);
     let deletion = tap(
-        round.on_frame(200, storage(2), &view).engine,
+        round.on_frame(650, storage(3), &view).engine,
         ActionTag::StorageDelete,
     );
     round.control(
-        210,
+        660,
         EngineEvent::Delivery(deletion.attempt, DeliveryReport::DeliveryUnknown),
     );
 
     for (time, sequence, removable) in [
-        (1100, 3, Some(false)),
-        (1150, 3, Some(false)), // A repeated frame is not a second reading.
-        (1220, 4, Some(true)),
-        (1300, 5, Some(false)),
-        (1400, 6, None),
-        (1500, 7, Some(false)),
+        (1450, 4, Some(false)),
+        (1500, 4, Some(false)), // A repeated frame is not a second reading.
+        (1570, 5, Some(true)),
+        (1650, 6, Some(false)),
+        (1750, 7, None),
+        (1850, 8, Some(false)),
     ] {
         view.common.storage.removable[0] = removable;
         assert!(matches!(
@@ -198,16 +1165,16 @@ fn storage_continue_requires_consecutive_fresh_absence() {
     }
     assert!(matches!(
         round
-            .on_frame(1600, FrameSnapshot::unknown(8, None), &view)
+            .on_frame(1950, FrameSnapshot::unknown(9, None), &view)
             .engine,
         EngineStep::Wait(_)
     ));
     assert!(matches!(
-        round.on_frame(1700, storage(9), &view).engine,
+        round.on_frame(2050, storage(10), &view).engine,
         EngineStep::Wait(_)
     ));
     tap(
-        round.on_frame(1800, storage(10), &view).engine,
+        round.on_frame(2150, storage(11), &view).engine,
         ActionTag::StorageContinue,
     );
 }
@@ -227,6 +1194,7 @@ fn storage_delete_has_a_bounded_fallback_for_an_unread_slot() {
 
     for mode in [RunMode::Formal, RunMode::Debug] {
         let mut round = run(RoundConfig::default(), Vec::new());
+        round.entry.begin_new_run(0);
         round.config.common.debug = mode == RunMode::Debug;
         round.engine = Engine::new(
             EngineConfig {
@@ -238,30 +1206,31 @@ fn storage_delete_has_a_bounded_fallback_for_an_unread_slot() {
         let mut view = storage_with_unwanted_slot();
         let storage = |sequence| frame(sequence, PageId::StorageList, None);
         round.on_frame(100, storage(1), &view);
+        round.on_frame(200, storage(2), &view);
         let first = tap(
-            round.on_frame(200, storage(2), &view).engine,
+            round.on_frame(650, storage(3), &view).engine,
             ActionTag::StorageDelete,
         );
         round.control(
-            210,
+            660,
             EngineEvent::Delivery(first.attempt, DeliveryReport::DeliveryUnknown),
         );
         let second = tap(
-            round.on_frame(3300, storage(3), &view).engine,
+            round.on_frame(3750, storage(4), &view).engine,
             ActionTag::StorageDelete,
         );
         assert_eq!(first.input, second.input);
         round.control(
-            3310,
+            3760,
             EngineEvent::Delivery(second.attempt, DeliveryReport::TimedOut),
         );
 
         view.common.storage.removable[0] = None;
         assert!(matches!(
-            round.on_frame(3900, storage(4), &view).engine,
+            round.on_frame(4350, storage(5), &view).engine,
             EngineStep::Wait(_)
         ));
-        let fallback = round.on_frame(6400, storage(5), &view).engine;
+        let fallback = round.on_frame(6850, storage(6), &view).engine;
         if mode == RunMode::Formal {
             tap(fallback, ActionTag::StorageContinue);
         } else {
@@ -400,7 +1369,7 @@ fn scoped_shop_refresh_returns_its_original_receipt() {
     let mut cfg = RoundConfig::default();
     cfg.routes.shop.enabled = true;
     cfg.routes.shop.neutral_target = true;
-    let mut round = run(cfg, Vec::new());
+    let mut round = run(cfg, vec![shop_card_goal()]);
     let mut shop = RoundObservation::default();
     shop.route.shop.items = [ShopItem {
         category: Some(ShelfCategory::Other),
@@ -416,19 +1385,26 @@ fn scoped_shop_refresh_returns_its_original_receipt() {
         round
             .on_frame(1000, frame(3, PageId::Shop, None), &shop)
             .engine,
-        ActionTag::Navigate,
+        ActionTag::ShopRefresh,
     );
     sent(&mut round, 1020, &open);
 
     let mut modal = RoundObservation::default();
     let confirmation = |seq| frame(seq, PageId::Confirmation, Some(0));
-    modal.common.modal.ocr_meaning = Some(sugar_core::rules_common::ModalMeaning::PaidShopRefresh);
+    modal.common.modal.ocr_meaning = Some(ModalMeaning::PaidShopRefresh);
     modal.common.modal.ocr_confirm = Some(LogicalPoint::new(852, 455));
     round.on_frame(1770, confirmation(4), &modal);
-    let confirmed = tap(
-        round.on_frame(1780, confirmation(5), &modal).engine,
-        ActionTag::ShopRefreshConfirm,
-    );
+    let decision = round.on_frame(1780, confirmation(5), &modal);
+    let trace = decision.modal_decision.unwrap();
+    assert_eq!(trace.source_page, Some(PageId::Shop));
+    assert_eq!(trace.meaning, Some(ModalMeaning::PaidShopRefresh));
+    let trigger = trace.trigger.unwrap();
+    assert_eq!(trigger.attempt, open.attempt);
+    assert!(trigger.sent && trigger.valid && trigger.shop_refresh);
+    let checks = trace.shop.unwrap();
+    assert!(checks.paid_refresh_pending && checks.refresh_trigger);
+    assert_eq!(checks.credits_before, Some(1000));
+    let confirmed = tap(decision.engine, ActionTag::ShopRefreshConfirm);
     sent(&mut round, 1790, &confirmed);
     round.on_frame(1900, frame(8, PageId::Shop, None), &shop);
     assert!(matches!(
@@ -540,12 +1516,12 @@ fn restarting_with_settings_cannot_clear_a_present_charge_dialog() {
 
 #[test]
 fn only_an_owned_free_card_skip_can_confirm_on_the_second_page() {
-    for (source, report, expected_x) in [
-        (None, DeliveryReport::Sent, 445),
-        (Some(0), DeliveryReport::Sent, 852),
-        (Some(1), DeliveryReport::DeliveryUnknown, 852),
-        (Some(0), DeliveryReport::NotSent, 445),
-        (Some(2), DeliveryReport::Sent, 445),
+    for (source, report, expected) in [
+        (None, DeliveryReport::Sent, [445, 455]),
+        (Some(0), DeliveryReport::Sent, [843, 454]),
+        (Some(1), DeliveryReport::DeliveryUnknown, [843, 454]),
+        (Some(0), DeliveryReport::NotSent, [445, 455]),
+        (Some(2), DeliveryReport::Sent, [445, 455]),
     ] {
         let mut round = run(RoundConfig::default(), Vec::new());
         let mut view = RoundObservation::default();
@@ -560,14 +1536,10 @@ fn only_an_owned_free_card_skip_can_confirm_on_the_second_page() {
             round.control(210, EngineEvent::Delivery(skip.attempt, report));
         }
         view.common.modal.safe_cancel = Some(LogicalPoint::new(445, 455));
-        view.common.modal.free_card_skip_confirm = Some(LogicalPoint::new(852, 455));
         round.on_frame(600, frame(3, PageId::Confirmation, None), &view);
         let decision = round.on_frame(750, frame(4, PageId::Confirmation, None), &view);
         let confirm = tap(decision.engine, ActionTag::DismissModal);
-        assert_eq!(
-            confirm.input,
-            InputCommand::Tap(LogicalPoint::new(expected_x, 455))
-        );
+        assert_eq!(confirm.input, InputCommand::Tap(LogicalPoint(expected)));
         assert!(confirm.transaction.is_none());
         assert!(decision.grants.is_empty());
     }
@@ -581,9 +1553,11 @@ fn crystal_evidence_preempts_even_a_matching_shop_confirmation_owner() {
         ..RoundObservation::default()
     };
     view.common.modal.hide_checked = Some(true);
-    view.common.modal.ocr_non_crystal_verified = true;
+    view.common.modal.ocr_meaning = Some(ModalMeaning::Ordinary);
     view.common.modal.ocr_confirm = Some(LogicalPoint::new(852, 455));
-    view.route.shop.refresh_confirmation = Some(sugar_core::TransactionId(9));
+    view.route.shop.refresh_modal = Some(sugar_core::route_shop::ShopRefreshModal::Paid(
+        sugar_core::TransactionId(9),
+    ));
     assert!(!matches!(
         round
             .on_frame(100, frame(1, PageId::Confirmation, None), &view)
@@ -833,6 +1807,135 @@ fn verified_paid_cancel_rejects_the_same_offer_and_never_credits_it() {
 }
 
 #[test]
+fn e05_free_card_assignment_needs_the_right_card_and_a_reliable_result() {
+    use sugar_core::{
+        GoalFact,
+        reward_handlers::{RecipientTarget, RecipientTitle},
+    };
+    for (event, title, report, named, earned) in [
+        (false, "拦截", DeliveryReport::Sent, false, true),
+        (false, "沉思", DeliveryReport::Sent, false, false),
+        (false, "拦截", DeliveryReport::DeliveryUnknown, false, false),
+        (true, "拦截", DeliveryReport::DeliveryUnknown, false, false),
+        (true, "拦截", DeliveryReport::DeliveryUnknown, true, true),
+        (true, "拦截", DeliveryReport::Sent, false, true),
+    ] {
+        let mut cfg = RoundConfig::default();
+        cfg.recipient.enabled = true;
+        let mut round = run(cfg, vec![shop_card_goal()]);
+        let mut view = RoundObservation::default();
+        let target = RecipientTarget::card(GoalActor::Top, vec![GoalFact::Card("拦截".into())]);
+        if event {
+            view.recipient.event_card =
+                Some(target.with_title(RecipientTitle::EventCard("拦截".into())));
+        } else {
+            view.recipient.held_card = Some(target);
+        }
+        view.recipient.card_title = Some("拦截".into());
+        view.recipient.free_ready = Some(true);
+        let card = |seq| frame(seq, PageId::CardRecipient, Some(1));
+        round.on_frame(100, card(1), &view);
+        let actor = tap(
+            round.on_frame(200, card(2), &view).engine,
+            ActionTag::SelectCard,
+        );
+        sent(&mut round, 210, &actor);
+        view.recipient.selected = [Some(true), Some(false), Some(false)];
+        view.recipient.card_title = Some(title.into());
+        let confirm = tap(
+            round.on_frame(1100, card(3), &view).engine,
+            ActionTag::FreeRewardConfirm,
+        );
+        round.control(1110, EngineEvent::Delivery(confirm.attempt, report));
+        let mut result = RoundObservation::default();
+        let page = if named {
+            result.recipient.readback.notice_name = Some("拦截".into());
+            PageId::Notice
+        } else {
+            PageId::Story
+        };
+        for i in 4..7 {
+            round.on_frame(i * 400, frame(i, page, None), &result);
+        }
+        assert_eq!(
+            round.goals.required_complete(),
+            earned,
+            "event={event} {title} {report:?} named={named}"
+        );
+        assert_eq!(
+            round.goals.progress_known(GoalKind::Card),
+            earned || title != "拦截"
+        );
+    }
+}
+
+#[test]
+fn e05_another_card_cannot_resolve_an_unverified_assignment() {
+    for second in ["沉思", "拦截"] {
+        use sugar_core::{GoalFact, GoalStatus, reward_handlers::RecipientTarget};
+        let mut cfg = RoundConfig::default();
+        cfg.recipient.enabled = true;
+        let goals =
+            GoalTarget::cards(&[("拦截".into(), 1, true), (second.into(), 1, true)]).unwrap();
+        let mut round = run(cfg, vec![goals]);
+        for (start, name, delivery) in [
+            (0, "拦截", DeliveryReport::DeliveryUnknown),
+            (10, second, DeliveryReport::Sent),
+        ] {
+            let mut view = RoundObservation::default();
+            view.recipient.held_card = Some(RecipientTarget::card(
+                GoalActor::Top,
+                vec![GoalFact::Card(name.into())],
+            ));
+            view.recipient.free_ready = Some(true);
+            view.recipient.card_title = Some(name.into());
+            for seq in start + 1..=start + 3 {
+                let now = seq * 700;
+                let step = round.on_frame(now, frame(seq, PageId::CardRecipient, Some(1)), &view);
+                if let EngineStep::Act(a) = step.engine {
+                    let report = match a.action {
+                        ActionTag::SelectCard => {
+                            view.recipient.selected[0] = Some(true);
+                            DeliveryReport::Sent
+                        }
+                        ActionTag::FreeRewardConfirm => delivery,
+                        _ => panic!("{:?}", a.action),
+                    };
+                    round.control(now + 1, EngineEvent::Delivery(a.attempt, report));
+                }
+            }
+            for seq in start + 4..=start + 6 {
+                round.on_frame(
+                    seq * 700,
+                    frame(seq, PageId::Story, None),
+                    &RoundObservation::default(),
+                );
+            }
+            assert_eq!(
+                round
+                    .goals
+                    .target_receipt_count(GoalKind::Card, &name.into()),
+                u32::from(delivery == DeliveryReport::Sent)
+            );
+            if second == "沉思" {
+                let rows = round.goals.progress_rows();
+                assert_eq!(rows[0].remaining, None);
+                assert_eq!(rows[1].remaining, Some(u32::from(start == 0)));
+            }
+            assert_eq!(
+                round.goals.status(),
+                if start == 0 {
+                    GoalStatus::Running
+                } else {
+                    GoalStatus::Unverified
+                },
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sent_free_reward_can_retry_and_then_leave_without_a_receipt() {
     let mut cfg = RoundConfig::default();
     cfg.recipient.enabled = true;
@@ -869,7 +1972,7 @@ fn sent_free_reward_can_retry_and_then_leave_without_a_receipt() {
 }
 
 #[test]
-fn stale_shop_removal_request_does_not_block_a_usable_ordinary_modal() {
+fn stale_shop_removal_request_does_not_own_an_unread_startup_modal() {
     use sugar_core::{PageVisit, RuleContext, RuleDecision};
     let mut cfg = RoundConfig::default();
     cfg.routes.shop.enabled = true;
@@ -877,6 +1980,7 @@ fn stale_shop_removal_request_does_not_block_a_usable_ordinary_modal() {
     let mut round = run(cfg, Vec::new());
     let mut observed = RoundObservation::default();
     observed.common.modal.hide_checked = Some(true);
+    observed.common.modal.safe_cancel = Some(LogicalPoint::new(435, 454));
     let shop = RuleContext {
         frame: frame(1, PageId::Shop, None),
         visit: PageVisit(1),
@@ -892,16 +1996,13 @@ fn stale_shop_removal_request_does_not_block_a_usable_ordinary_modal() {
     ));
     assert!(round.routes.shop.removal_requested());
     round.on_frame(200, frame(2, PageId::Confirmation, Some(0)), &observed);
-    let confirm = tap(
+    let cancel = tap(
         round
             .on_frame(300, frame(3, PageId::Confirmation, Some(0)), &observed)
             .engine,
         ActionTag::DismissModal,
     );
-    assert_eq!(
-        confirm.input,
-        InputCommand::Tap(LogicalPoint::new(843, 454))
-    );
+    assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(435, 454)));
 }
 
 #[test]
@@ -912,7 +2013,7 @@ fn a_recognized_removal_modal_still_requires_an_owner() {
     let mut view = RoundObservation::default();
     view.common.modal.hide_checked = Some(true);
     view.common.modal.safe_cancel = Some(LogicalPoint::new(435, 454));
-    view.common.modal.ocr_meaning = Some(sugar_core::rules_common::ModalMeaning::Removal);
+    view.common.modal.ocr_meaning = Some(ModalMeaning::Removal);
     view.cards.readback.removal_modal = Some(RemovalModal::Partial);
     round.on_frame(100, frame(1, PageId::Confirmation, Some(0)), &view);
     let cancel = tap(
@@ -930,7 +2031,7 @@ fn missed_shop_removal_entry_does_not_block_free_refresh() {
     cfg.routes.shop.enabled = true;
     cfg.routes.shop.neutral_target = true;
     cfg.routes.shop.removal_allowed = true;
-    let mut round = run(cfg, Vec::new());
+    let mut round = run(cfg, vec![shop_card_goal()]);
     let mut view = RoundObservation::default();
     view.route.shop.items = [ShopItem {
         category: Some(ShelfCategory::Other),
@@ -959,15 +2060,13 @@ fn missed_shop_removal_entry_does_not_block_free_refresh() {
         round
             .on_frame(11_000, frame(5, PageId::Shop, None), &view)
             .engine,
-        ActionTag::Navigate,
+        ActionTag::ShopRefresh,
     );
     assert_eq!(
         refresh.input,
         InputCommand::Tap(LogicalPoint::new(150, 674))
     );
     sent(&mut round, 11_020, &refresh);
-    view.common.modal.ocr_non_crystal_verified = true;
-    view.common.modal.ocr_confirm = Some(LogicalPoint::new(852, 455));
     round.on_frame(11_750, frame(6, PageId::Confirmation, None), &view);
     let confirm = tap(
         round
@@ -977,9 +2076,461 @@ fn missed_shop_removal_entry_does_not_block_free_refresh() {
     );
     assert_eq!(
         confirm.input,
-        InputCommand::Tap(LogicalPoint::new(852, 455))
+        InputCommand::Tap(LogicalPoint::new(843, 454))
     );
     assert!(confirm.transaction.is_none());
+}
+
+#[test]
+fn reaching_the_shop_removal_list_closes_the_entry_retry() {
+    shop_after_empty_removal(false, false);
+}
+
+#[test]
+fn remembered_empty_presets_skip_later_shops_before_opening_the_service() {
+    shop_after_empty_removal(true, true);
+}
+
+fn shop_after_empty_removal(remember_empty: bool, next_shop: bool) {
+    use sugar_core::reward_cards::DeckEvidence;
+
+    let mut cfg = RoundConfig::default();
+    cfg.routes.shop.enabled = true;
+    cfg.routes.shop.neutral_target = true;
+    cfg.routes.shop.removal_allowed = true;
+    cfg.routes.shop.skip_removal_without_preset = remember_empty;
+    cfg.cards.skip_after_no_removal_preset = remember_empty;
+    let mut round = run(cfg, vec![shop_card_goal()]);
+    let mut shop = RoundObservation::default();
+    shop.route.shop.items = [ShopItem {
+        category: Some(ShelfCategory::Other),
+        ..Default::default()
+    }; 5];
+    shop.route.shop.refresh_price = Some(RefreshPrice::Free);
+    shop.route.shop.refresh_available = Some(true);
+    round.on_frame(100, frame(1, PageId::Shop, None), &shop);
+    round.on_frame(200, frame(2, PageId::Shop, None), &shop);
+    let open = tap(
+        round
+            .on_frame(1000, frame(3, PageId::Shop, None), &shop)
+            .engine,
+        ActionTag::Navigate,
+    );
+    sent(&mut round, 1020, &open);
+
+    let mut empty = RoundObservation::default();
+    empty.cards.deck = Some(DeckEvidence {
+        bottom: true,
+        loaded: Some(true),
+        removal_required: Some(1),
+        removal_selected: Some(0),
+        ..Default::default()
+    });
+    empty.cards.skip_ready = Some(true);
+    for (seq, now) in [(4, 1650), (5, 1800), (6, 2900)] {
+        assert!(matches!(
+            round
+                .on_frame(now, frame(seq, PageId::Removal, None), &empty)
+                .engine,
+            EngineStep::Wait(_)
+        ));
+    }
+    let skip = tap(
+        round
+            .on_frame(3500, frame(7, PageId::Removal, None), &empty)
+            .engine,
+        ActionTag::RemovalSafeSkip,
+    );
+    sent(&mut round, 3520, &skip);
+
+    if next_shop {
+        for (seq, now) in [(8, 4000), (9, 4150)] {
+            round.on_frame(
+                now,
+                frame(seq, PageId::Route, None),
+                &RoundObservation::default(),
+            );
+        }
+    }
+    round.on_frame(4800, frame(10, PageId::Shop, None), &shop);
+    round.on_frame(5000, frame(11, PageId::Shop, None), &shop);
+    let refresh = tap(
+        round
+            .on_frame(6000, frame(12, PageId::Shop, None), &shop)
+            .engine,
+        ActionTag::ShopRefresh,
+    );
+    assert_eq!(
+        refresh.input,
+        InputCommand::Tap(LogicalPoint::new(150, 674))
+    );
+}
+
+fn selected_desire(name: &str, actor: GoalActor) -> (Round, RoundObservation) {
+    use sugar_core::{
+        season_s4::{DesireKind, DesireTarget},
+        seasons::Season,
+    };
+    let mut cfg = RoundConfig::default();
+    cfg.recipient.enabled = true;
+    cfg.season.season = Season::S4;
+    cfg.season.farming = true;
+    cfg.season.s4.actor = Some(actor);
+    cfg.season.s4.target = DesireTarget::Named {
+        name: name.into(),
+        kind: DesireKind::Explore,
+    };
+    let mut round = run(
+        cfg,
+        vec![GoalTarget::collection(
+            GoalKind::Desire,
+            name,
+            vec![name.into()],
+            1,
+            false,
+        )],
+    );
+    let mut view = RoundObservation::default();
+    view.recipient.prior_page = Some(PageId::Shop);
+    view.recipient.shop = Some(RecipientShop::Desire {
+        planned: name.into(),
+    });
+    view.recipient.desire_title = Some(name.into());
+    view.recipient.paid_ready = Some(true);
+    let card = |seq| frame(seq, PageId::CardRecipient, Some(2));
+    round.on_frame(100, card(1), &view);
+    let select = tap(
+        round.on_frame(200, card(2), &view).engine,
+        ActionTag::SelectCard,
+    );
+    sent(&mut round, 210, &select);
+    view.recipient.selected = [Some(true), Some(false), Some(false)];
+    (round, view)
+}
+
+#[test]
+fn s4_desire_checkout_rechecks_the_desire_title_before_paying() {
+    let name = "战后分析";
+    let card = |seq| frame(seq, PageId::CardRecipient, Some(2));
+    for (titles, expected) in [
+        (&[Some("禁忌假说")][..], ActionTag::SkipReward),
+        (&[None, Some(name)], ActionTag::PaidRewardConfirm),
+        (&[Some("■"), Some("禁忌假说")], ActionTag::SkipReward),
+        (&[None, None, None], ActionTag::SkipReward),
+    ] {
+        let (mut round, mut view) = selected_desire(name, GoalActor::Top);
+        // Reading the general card crop cannot stand in for the desire title.
+        view.recipient.card_title = Some(name.into());
+        // The character was selected at 200 ms. Recheck either side of the deadline.
+        for (i, title) in titles.iter().enumerate() {
+            let now = [1100, 2199, 2200][i];
+            view.recipient.desire_title = title.map(Into::into);
+            let step = round.on_frame(now, card(3 + i as u64), &view);
+            assert!(step.grants.is_empty());
+            if i + 1 < titles.len() {
+                assert!(matches!(step.engine, EngineStep::Wait(_)));
+                continue;
+            }
+            let action = tap(step.engine, expected);
+            assert_eq!(
+                action.transaction.is_some(),
+                expected == ActionTag::PaidRewardConfirm
+            );
+            sent(&mut round, now + 1, &action);
+        }
+        if expected == ActionTag::SkipReward {
+            // A stale checkout echo must not re-arm the cancelled visit.
+            view.recipient.desire_title = Some(name.into());
+            for seq in 6..=8 {
+                let echo = round.on_frame(400 * seq, card(seq), &view);
+                assert!(
+                    !matches!(echo.engine, EngineStep::Act(intent) if intent.action == ActionTag::PaidRewardConfirm)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn s4_receipt_has_its_own_recheck_window_after_slow_inheritance() {
+    use sugar_core::season_s4::{DesireCard, DesireKind, DesireStage};
+    let name = "战后分析";
+    for arrives in [true, false] {
+        let (mut round, view) = selected_desire(name, GoalActor::Top);
+        let pay = tap(
+            round
+                .on_frame(1100, frame(3, PageId::CardRecipient, Some(2)), &view)
+                .engine,
+            ActionTag::PaidRewardConfirm,
+        );
+        sent(&mut round, 1110, &pay);
+        let page = |seq| frame(seq, PageId::DesireReward, None);
+        let card = DesireCard {
+            name: Some(name.into()),
+            kind: Some(DesireKind::Explore),
+            ..Default::default()
+        };
+        let mut inherit = RoundObservation::default();
+        inherit.season.s4.foreground_verified = true;
+        inherit.season.s4.stage = Some(DesireStage::Inherit);
+        inherit.season.s4.cards[0] = Some(card.clone());
+        round.on_frame(1200, page(4), &inherit);
+        assert!(matches!(
+            round.on_frame(1350, page(5), &inherit).engine,
+            EngineStep::Collected(_)
+        ));
+        let select = tap(
+            round.on_frame(1500, page(6), &inherit).engine,
+            ActionTag::DesireActor,
+        );
+        sent(&mut round, 1510, &select);
+        inherit.season.s4.highlighted = [Some(true), Some(false), None];
+        inherit.season.s4.confirm_ready = Some(true);
+        let confirm = tap(
+            round.on_frame(2400, page(7), &inherit).engine,
+            ActionTag::DesireConfirm,
+        );
+        sent(&mut round, 2410, &confirm);
+        let mut receipt = RoundObservation::default();
+        receipt.season.s4.foreground_verified = true;
+        receipt.season.s4.stage = Some(DesireStage::Receipt);
+        receipt.season.s4.close_ready = true;
+        receipt.season.s4.receipt = Some(card);
+        for (seq, now) in [(8, 4000), (9, 4200), (10, 4400)] {
+            let step = round.on_frame(now, page(seq), &receipt);
+            assert!(
+                !matches!(step.engine, EngineStep::Act(_)),
+                "{now}: {:?}",
+                step.engine
+            );
+            assert!(step.grants.is_empty());
+        }
+        if arrives {
+            receipt.season.s4.receipt.as_mut().unwrap().level = Some(3);
+        } else {
+            assert!(matches!(
+                round.on_frame(6199, page(11), &receipt).engine,
+                EngineStep::Wait(_)
+            ));
+        }
+        let now = if arrives { 4650 } else { 6200 };
+        let close = tap(
+            round.on_frame(now, page(12), &receipt).engine,
+            ActionTag::DesireReceiptClose,
+        );
+        sent(&mut round, now + 10, &close);
+        for seq in 13..=15 {
+            round.on_frame(
+                now + 200 * (seq - 12),
+                frame(seq, PageId::Shop, None),
+                &RoundObservation::default(),
+            );
+        }
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Desire, &name.into()),
+            u32::from(arrives)
+        );
+        assert_eq!(
+            round
+                .season
+                .desire_shop_target(&round.config.season)
+                .is_none(),
+            arrives
+        );
+    }
+}
+
+#[test]
+fn named_s4_shop_uses_confirmed_level_and_withdraws_route_weight_only_on_return() {
+    use sugar_core::{
+        PageVisit, RuleContext,
+        route_handlers::RouteObservation,
+        season_s4::{DesireCard, DesireKind, DesireStage},
+    };
+    let name = "战后分析";
+    use GoalActor::{Middle, Top};
+    for (level, seen, actor, cancel, complete) in [
+        (Some(3), name, Top, false, true),
+        (Some(2), name, Top, false, false),
+        (Some(3), "禁忌假说", Top, false, false),
+        (Some(3), name, Middle, false, false),
+        (Some(3), name, Top, true, false),
+        (None, name, Top, false, false),
+    ] {
+        let (mut round, view) = selected_desire(name, actor);
+        let card = |seq| frame(seq, PageId::CardRecipient, Some(2));
+        let pay = tap(
+            round.on_frame(1100, card(3), &view).engine,
+            ActionTag::PaidRewardConfirm,
+        );
+        sent(&mut round, 1110, &pay);
+        let mut receipt = RoundObservation::default();
+        receipt.season.s4.foreground_verified = true;
+        receipt.season.s4.stage = Some(DesireStage::Receipt);
+        receipt.season.s4.close_ready = true;
+        receipt.season.s4.receipt = Some(DesireCard {
+            name: Some(seen.into()),
+            kind: Some(DesireKind::Explore),
+            level,
+            ..Default::default()
+        });
+        if !cancel {
+            let mut closed = false;
+            for seq in 4..=15 {
+                // The level glyph may trail the name by a frame.
+                receipt.season.s4.receipt.as_mut().unwrap().level =
+                    if seq < 7 { None } else { level };
+                let now = 1200 + 250 * (seq - 4);
+                let step = round.on_frame(now, frame(seq, PageId::Notice, None), &receipt);
+                assert!(step.grants.is_empty());
+                if let EngineStep::Act(action) = step.engine {
+                    assert_eq!(action.action, ActionTag::DesireReceiptClose);
+                    sent(&mut round, now + 1, &action);
+                    let echo =
+                        round.on_frame(now + 120, frame(seq + 1, PageId::Notice, None), &receipt);
+                    assert!(echo.grants.is_empty());
+                    closed = true;
+                    break;
+                }
+            }
+            assert!(closed);
+        }
+        assert!(
+            round
+                .season
+                .desire_shop_target(&round.config.season)
+                .is_some()
+        );
+        for seq in 16..=18 {
+            round.on_frame(
+                seq * 300,
+                frame(seq + 1, PageId::Shop, None),
+                &RoundObservation::default(),
+            );
+        }
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Desire, &name.into()),
+            u32::from(complete)
+        );
+        assert_eq!(
+            round
+                .season
+                .desire_shop_target(&round.config.season)
+                .is_none(),
+            complete
+        );
+        let mut route = RouteObservation::default();
+        round.season.configure_route(
+            &RuleContext {
+                frame: frame(19, PageId::Route, None),
+                visit: PageVisit(4),
+                now_ms: 6000,
+                has_suspended: false,
+            },
+            &round.config.season,
+            &Default::default(),
+            &round.goals,
+            &mut round.config.routes,
+            &mut route,
+        );
+        assert_eq!(
+            route
+                .map_signals
+                .reward_weights
+                .is_some_and(|w| w.desire > 0.),
+            !complete
+        );
+    }
+}
+
+#[test]
+fn e05_free_desire_keeps_unread_levels_separate_from_a_verified_miss() {
+    use sugar_core::season_s4::{DesireCard, DesireKind, DesireStage, DesireTarget};
+    use sugar_core::seasons::Season;
+    for level in [Some(2), Some(3), None] {
+        let name = "战后分析";
+        let mut cfg = RoundConfig::default();
+        cfg.season.season = Season::S4;
+        cfg.season.farming = true;
+        cfg.season.s4.actor = Some(GoalActor::Top);
+        cfg.season.s4.target = DesireTarget::Named {
+            name: name.into(),
+            kind: DesireKind::Explore,
+        };
+        let mut round = run(
+            cfg,
+            vec![GoalTarget::collection(
+                GoalKind::Desire,
+                name,
+                vec![name.into()],
+                1,
+                true,
+            )],
+        );
+        let mut view = RoundObservation::default();
+        let card = DesireCard {
+            name: Some(name.into()),
+            kind: Some(DesireKind::Explore),
+            level,
+            ..Default::default()
+        };
+        view.season.s4.stage = Some(DesireStage::Offer);
+        view.season.s4.actor_available = [Some(true); 3];
+        view.season.s4.actor_selected = [Some(true), Some(false), Some(false)];
+        view.season.s4.cards[0] = Some(card.clone());
+        view.season.s4.confirm_ready = Some(true);
+        let page = |seq| frame(seq, PageId::DesireReward, None);
+        round.on_frame(100, page(1), &view);
+        let confirm = tap(
+            round.on_frame(200, page(2), &view).engine,
+            ActionTag::DesireConfirm,
+        );
+        sent(&mut round, 210, &confirm);
+        view.season.s4.stage = Some(DesireStage::Receipt);
+        view.season.s4.receipt = Some(card);
+        view.season.s4.close_ready = true;
+        let mut taps = 0;
+        // A confirmed level-three receipt may survive two ineffective taps.
+        let expected = if level == Some(3) { 3 } else { 1 };
+        let mut seq = 2;
+        let mut last_tap = 0;
+        while seq < 100 && taps < expected {
+            seq += 1;
+            let now = seq * 100;
+            if let EngineStep::Act(action) = round.on_frame(now, page(seq), &view).engine {
+                assert_eq!(action.action, ActionTag::DesireReceiptClose);
+                assert!(last_tap == 0 || now - last_tap >= 1500);
+                last_tap = now;
+                sent(&mut round, now + 1, &action);
+                taps += 1;
+            }
+        }
+        assert_eq!(taps, expected);
+        let mut receipts = 0;
+        for i in seq + 1..=seq + 4 {
+            let step = round.on_frame(
+                i * 100,
+                frame(i, PageId::Route, None),
+                &RoundObservation::default(),
+            );
+            receipts += usize::from(matches!(step.engine, EngineStep::Collected(_)));
+        }
+        assert_eq!(receipts, 1);
+        assert_eq!(
+            round.goals.required_complete(),
+            level == Some(3),
+            "{level:?}"
+        );
+        assert_eq!(
+            round.goals.progress_known(GoalKind::Desire),
+            level.is_some(),
+            "{level:?}"
+        );
+    }
 }
 
 #[test]
@@ -988,7 +2539,13 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
     use sugar_core::seasons::Season;
 
     let name = "自恋";
-    for matching in [false, true] {
+    use DesireKind::{Explore, Survival};
+    for (attributes, late, matching) in [
+        (vec![], true, false),
+        (vec![Survival, Survival], false, false),
+        (vec![Survival, Explore], false, true),
+        (vec![Survival, Explore], true, true),
+    ] {
         let mut cfg = RoundConfig::default();
         cfg.recipient.enabled = true;
         cfg.season.season = Season::S4;
@@ -1029,14 +2586,7 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
             name: Some(name.into()),
             kind: Some(DesireKind::Survival),
             level: Some(2),
-            attributes: vec![
-                DesireKind::Survival,
-                if matching {
-                    DesireKind::Explore
-                } else {
-                    DesireKind::Survival
-                },
-            ],
+            attributes: if late { vec![] } else { attributes.clone() },
             ..DesireCard::default()
         });
         // The M1 reader can classify a receipt as a generic notice.
@@ -1046,19 +2596,42 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
         assert!(matches!(intermediate.engine, EngineStep::Collected(token)
                    if Some(token.transaction) == buy.transaction));
         assert!(intermediate.grants.is_empty());
+        let mut now = 1450;
+        let mut seq = 6;
+        if late {
+            assert!(matches!(
+                round.on_frame(now, raw_receipt(seq), &receipt).engine,
+                EngineStep::Wait(_)
+            ));
+            now += if matching { 250 } else { 2100 };
+            seq += 1;
+            receipt.season.s4.receipt.as_mut().unwrap().attributes = attributes;
+        }
         let close = tap(
-            round.on_frame(1450, raw_receipt(6), &receipt).engine,
+            round.on_frame(now, raw_receipt(seq), &receipt).engine,
             ActionTag::DesireReceiptClose,
         );
-        sent(&mut round, 1470, &close);
+        sent(&mut round, now + 20, &close);
         let shop = RoundObservation::default();
-        let first = round.on_frame(1500, frame(7, PageId::Shop, None), &shop);
+        let first = round.on_frame(now + 50, frame(seq + 1, PageId::Shop, None), &shop);
         assert!(first.grants.is_empty());
-        let collected = round.on_frame(1600, frame(8, PageId::Shop, None), &shop);
+        let collected = round.on_frame(now + 150, frame(seq + 2, PageId::Shop, None), &shop);
         assert_eq!(collected.grants.len(), usize::from(matching));
+        assert_eq!(
+            round.goals.progress_known(GoalKind::Desire),
+            matching || !late
+        );
         assert_eq!(
             round.goals.item(GoalKind::Desire).unwrap().remaining(),
             u32::from(!matching)
+        );
+        assert_eq!(
+            round
+                .season
+                .s4
+                .targets(&round.config.season.s4.target)
+                .is_empty(),
+            matching
         );
     }
 }

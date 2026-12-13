@@ -6,8 +6,8 @@ use crate::{
     ActionIntent, ActionSpec, ActionTag, AttemptId, Completion, InputCommand, LogicalPoint, PageId,
     PageVisit, RuleContext, RuleDecision,
     route_map::{
-        MapEvidence, MapSignals, MapTile, NodePosition, RouteNode, RoutePick, RouteWeights,
-        route_tile_score,
+        CompactBadge, MapEvidence, MapSignals, MapTile, NodePosition, RouteNode, RoutePick,
+        RouteWeights, route_tile_score,
     },
     route_survey::{MapView, SurveyPoint},
     seasons::Season,
@@ -120,6 +120,8 @@ struct Guide {
     candidates: Option<BTreeSet<SurveyPoint>>,
     crossing: Option<Crossing>,
     planned: Arc<[SurveyPoint]>,
+    badge_note: String,
+    badge_from: Option<SurveyPoint>,
 }
 
 impl Guide {
@@ -131,6 +133,8 @@ impl Guide {
             candidates: None,
             crossing: None,
             planned: Arc::default(),
+            badge_note: String::new(),
+            badge_from: None,
         })
     }
 
@@ -151,6 +155,8 @@ impl Guide {
     }
 
     fn depart(&mut self) {
+        self.badge_note.clear();
+        self.badge_from = None;
         let origins = self
             .candidates
             .take()
@@ -387,6 +393,9 @@ impl SurveyRuntime {
             return Some(map_tap([505, 472], PageId::ExpandedMap));
         }
         let guide = self.guide.as_mut()?;
+        // observe() has advanced the chart; depart() clears the plan during relocalization.
+        // Keep its next point for the explanation only, never for picking the button.
+        let previous_step = guide.planned.first().copied();
         let expected = guide
             .crossing
             .take_if(|crossing| crossing.left_route && crossing.visit != ctx.visit)
@@ -427,7 +436,8 @@ impl SurveyRuntime {
             );
             return None;
         }
-        // The compact map verifies season rewards that are not readable in the wider view.
+        // Only reconcile the verified outgoing edges. No read is not evidence of absence.
+        let mut corrections = String::new();
         for row in 1..=5 {
             let target = (guide.current.0 + 1, row);
             if !guide.board.links[&guide.current].contains(&target) {
@@ -437,13 +447,43 @@ impl SurveyRuntime {
             if let Some(mut tile) = evidence.graph.tile(next) {
                 let recorded = guide.board.tile(target);
                 if let Some(recorded) = recorded {
-                    tile.reward.mask_body |= recorded.reward.mask_body;
-                    tile.reward.desire |= recorded.reward.desire;
+                    if let Some(badge) = evidence.badge(next) {
+                        let (previous, present, label) = match badge {
+                            CompactBadge::Mask(value) => {
+                                tile.reward.mask_body = value;
+                                (recorded.reward.mask_body, value, "面具")
+                            }
+                            CompactBadge::Desire(value) => {
+                                tile.reward.desire = value;
+                                (recorded.reward.desire, value, "欲望")
+                            }
+                        };
+                        if previous != present {
+                            let change = if present { "有" } else { "无" };
+                            corrections.push_str(&format!("第{row}行{change}{label}徽标。"));
+                        }
+                    } else {
+                        tile.reward.mask_body |= recorded.reward.mask_body;
+                        tile.reward.desire |= recorded.reward.desire;
+                        if recorded.kind.is_special()
+                            && (recorded.reward.mask_body || recorded.reward.desire)
+                        {
+                            tile.kind = recorded.kind;
+                        }
+                    }
                 }
                 if recorded != Some(tile) {
                     Arc::make_mut(&mut guide.board).columns[target.0][usize::from(row - 1)] =
                         Some(tile);
                 }
+            }
+        }
+        // The board now contains the correction. A missing button or an incomplete
+        // plan may defer the first usable decision until a later frame.
+        if !corrections.is_empty() {
+            guide.badge_note = format!("小地图核实，{corrections}");
+            if !rerouted && previous_step.is_some() {
+                guide.badge_from = previous_step;
             }
         }
         let target_rewards_first = signals
@@ -459,7 +499,7 @@ impl SurveyRuntime {
             guide.current,
             weights,
             signals.reward_weights,
-            prefer_event && signals.node_order.is_none(),
+            prefer_event && signals.node_order.is_none() && signals.custom_weight_source.is_none(),
             node_order,
         ) else {
             guide.planned = Arc::default();
@@ -480,6 +520,19 @@ impl SurveyRuntime {
         };
         signals.planned_row = Some(first.point.1);
         self.proposed = Some((first.point, pick));
+        if let Some((column, old)) = guide.badge_from.take() {
+            if column == first.point.0 && old != first.point.1 {
+                guide
+                    .badge_note
+                    .push_str(&format!("从第{old}行改走第{}行。", first.point.1));
+            }
+        } else if guide
+            .planned
+            .first()
+            .is_some_and(|point| *point != first.point)
+        {
+            guide.badge_note.clear();
+        }
         if !guide
             .planned
             .iter()
@@ -491,7 +544,7 @@ impl SurveyRuntime {
         let mut ranked = [0.0_f64; 9];
         let mut counts = [0_usize; 9];
         for step in &plan.steps {
-            let kind = step.tile.kind as usize;
+            let kind = step.tile.scoring_kind() as usize;
             ranked[kind] += route_tile_score(step.tile, weights, signals.reward_weights);
             counts[kind] += 1;
         }
@@ -510,7 +563,33 @@ impl SurveyRuntime {
                 },
             );
         let mut reason = reason;
-        if let Some(&first) = node_order.first() {
+        if let Some(source) = signals.custom_weight_source {
+            let mut parts = (1..=8)
+                .filter(|&kind| counts[kind] > 0)
+                .filter_map(|kind| {
+                    RouteNode::from_value(kind as u8).map(|node| {
+                        format!(
+                            "{} × {} × {:.0}",
+                            node_name(node),
+                            counts[kind],
+                            weights.score(node)
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            let base = (1..=8)
+                .map(|kind| counts[kind] as f64 * weights.0[kind - 1])
+                .sum::<f64>();
+            let bonus = plan.score - base;
+            if bonus > 0.0 {
+                parts.push(format!("目标奖励 +{bonus:.0}"));
+            }
+            reason = format!(
+                "{source}自定义权重 · 总分 {:.0}（{}）",
+                plan.score,
+                parts.join("，")
+            );
+        } else if let Some(&first) = node_order.first() {
             let count = counts[first as usize];
             reason = format!(
                 "先比较{}数量，本路线经过 {count} 处{}。",
@@ -553,6 +632,12 @@ impl SurveyRuntime {
                         format!("按欲望目标加权，本路线经过 {count} 个欲望卡奖励节点。{reason}");
                 }
             }
+        }
+        if let Some(note) = signals.fulfilled_reward_note {
+            reason.insert_str(0, note);
+        }
+        if !guide.badge_note.is_empty() {
+            reason.insert_str(0, &guide.badge_note);
         }
         if guide.partial {
             reason = format!("仅在已核实通往首领的分支中规划。{reason}");
@@ -1026,6 +1111,8 @@ mod tests {
                 candidates: None,
                 crossing: None,
                 planned: Arc::default(),
+                badge_note: String::new(),
+                badge_from: None,
             }),
             ..Default::default()
         }
@@ -1181,6 +1268,99 @@ mod tests {
     }
 
     #[test]
+    fn custom_weights_choose_the_same_branch_in_local_map_and_survey() {
+        use crate::{
+            GoalConfig, GoalLedger,
+            route_handlers::{RouteConfig, RouteObservation},
+            route_map::{RouteWeightSource, best_route},
+            season_s3::{S3RouteStyle, S3Stage},
+            seasons::{Season, SeasonConfig, SeasonEvidence, SeasonState},
+        };
+        use RouteNode::*;
+        let (ctx, mut compact) = compact_at(1, 2, &[(1, Battle), (5, Battle)]);
+        for (row, to, kind) in [(1, 2, Event), (5, 4, Safety)] {
+            let from = NodePosition::new(row, 2).unwrap();
+            let target = NodePosition::new(to, 3).unwrap();
+            for adjacent in 1..=5 {
+                compact.graph.set_link(
+                    from,
+                    NodePosition::new(adjacent, 3).unwrap(),
+                    Some(adjacent == to),
+                );
+            }
+            compact.graph.set_tile(
+                target,
+                Some(MapTile {
+                    kind,
+                    reward: Default::default(),
+                }),
+            );
+        }
+        let general = [0, 0, 65, 10, 20, 0, 0, 0];
+        let season = [0, 0, 15, 80, 20, 0, 0, 0];
+        let stage = [0, 0, 95, 5, 20, 0, 0, 0];
+        for (element, staged, row, expected) in [
+            (None, false, 1, RouteWeightSource::General),
+            (Some(3), false, 5, RouteWeightSource::Season(3)),
+            (Some(3), true, 1, RouteWeightSource::Stage(S3Stage::Finish)),
+            (Some(4), false, 1, RouteWeightSource::General),
+        ] {
+            let mut runtime = guide_at_start();
+            let mut routes = RouteConfig::default();
+            routes.map.general_weights = Some(general);
+            routes.map.season_weights[2] = Some(season);
+            routes.map.route_element = element;
+            let mut observed = RouteObservation::default();
+            if staged {
+                let mut cfg = SeasonConfig {
+                    season: Season::S3,
+                    farming: true,
+                    ..Default::default()
+                };
+                cfg.s3.route_style = S3RouteStyle::Stages;
+                cfg.s3.stage_weights.insert(S3Stage::Finish, stage);
+                SeasonState::default().configure_route(
+                    &ctx,
+                    &cfg,
+                    &SeasonEvidence::default(),
+                    &GoalLedger::new(GoalConfig {
+                        actor: crate::GoalActor::Middle,
+                        section: crate::GoalSection::FullFlow,
+                        opening_chapter: false,
+                        linked_s3: true,
+                        targets: Vec::new(),
+                        quotas: Default::default(),
+                    }),
+                    &mut routes,
+                    &mut observed,
+                );
+            }
+            let mut signals = observed.map_signals;
+            signals.apply_custom_weights(&routes.map);
+            assert_eq!(signals.custom_weight_source, Some(expected));
+            assert!(signals.node_order.is_none());
+            let weights = signals.override_weights.unwrap();
+            let choice = best_route(
+                &compact.graph,
+                compact.origin().unwrap(),
+                3,
+                weights,
+                signals.reward_weights,
+                false,
+            )
+            .unwrap();
+            assert_eq!(choice.next.unwrap().row(), row);
+            runtime.compact(&ctx, &compact, None, weights, &mut signals, true);
+            assert_eq!(signals.planned_row, Some(row));
+            let reason = &runtime.decision(PageId::Route).unwrap().reason;
+            assert!(
+                reason.contains(&expected.to_string()) && reason.contains("自定义权重"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
     fn s3_node_order_prefers_more_shops_over_a_longer_sum_and_event_evidence() {
         use crate::{
             GoalActor, GoalConfig, GoalLedger, GoalSection,
@@ -1312,23 +1492,29 @@ mod tests {
 
     #[test]
     fn distant_s3_badge_changes_the_plan_until_the_mask_receipt_arrives() {
+        replan_after_mask_proof(PageId::Notice);
+    }
+
+    #[test]
+    fn distant_s3_badge_stops_steering_the_route_after_the_equipped_mask_is_read() {
+        replan_after_mask_proof(PageId::MaskEngraving);
+    }
+
+    fn replan_after_mask_proof(proof_page: PageId) {
         use crate::{
-            GoalActor, GoalConfig, GoalFact, GoalKind, GoalLedger, GoalReceipt, GoalSection,
-            GoalTarget,
-            route_handlers::{RouteConfig, RouteObservation},
-            seasons::{Season, SeasonConfig, SeasonEvidence, SeasonState},
+            DeliveryReport, EngineConfig, EngineEvent, EngineStep, GoalActor, GoalConfig, GoalKind,
+            GoalLedger, GoalSection, GoalTarget,
+            round::{Round, RoundConfig, RoundObservation},
         };
-        let mut runtime = guide_at_start();
-        let guide = runtime.guide.as_mut().unwrap();
+        let mut guide = guide_at_start().guide.unwrap();
         let distant = Arc::make_mut(&mut guide.board).columns[2][3]
             .as_mut()
             .unwrap();
         distant.kind = RouteNode::Battle;
         distant.reward.mask_body = true;
 
-        let (ctx, compact_map) =
-            compact_at(1, 2, &[(1, RouteNode::Battle), (5, RouteNode::Battle)]);
-        let mut goals = GoalLedger::new(GoalConfig {
+        let (_, compact_map) = compact_at(1, 2, &[(1, RouteNode::Battle), (5, RouteNode::Battle)]);
+        let goals = GoalLedger::new(GoalConfig {
             actor: GoalActor::Middle,
             section: GoalSection::FullFlow,
             opening_chapter: false,
@@ -1342,65 +1528,281 @@ mod tests {
             )],
             quotas: Default::default(),
         });
-        let mut cfg = SeasonConfig {
-            season: Season::S3,
-            farming: true,
-            ..Default::default()
+        let mut cfg = RoundConfig::default();
+        cfg.season.season = Season::S3;
+        cfg.season.farming = true;
+        cfg.season.s3.route_style = crate::season_s3::S3RouteStyle::Fixed;
+        cfg.season.s3.route_order = vec![RouteNode::Event, RouteNode::Battle, RouteNode::Shop];
+        cfg.season.s3.target_reward_priority = true;
+        cfg.routes.map.farming = true;
+        cfg.power.actor = Some(GoalActor::Middle);
+        cfg.power.mask_enabled = true;
+        let mut round = Round::new(EngineConfig::default(), cfg, goals, 0);
+        let mut map = RoundObservation::default();
+        map.route.map = Some(compact_map);
+        map.route.survey_enabled = true;
+        map.route.survey_view = Some((*guide.board).clone());
+        map.season.s1.preview_control = Some(true);
+        map.season.s1.expanded_controls_verified = true;
+        let frame = |round: &mut Round, now, page, view: &RoundObservation| {
+            round.on_frame(now, FrameSnapshot::known(now, page), view)
         };
-        cfg.s3.route_style = crate::season_s3::S3RouteStyle::Fixed;
-        cfg.s3.route_order = vec![RouteNode::Event, RouteNode::Battle, RouteNode::Shop];
-        cfg.s3.target_reward_priority = true;
-        let mut season = SeasonState::default();
-        for (complete, expected_row) in [(false, 5), (true, 1)] {
-            if complete {
-                assert!(
-                    goals
-                        .receive(GoalReceipt {
-                            id: "mask-confirmed".into(),
-                            confirmed: true,
-                            actor: Some(GoalActor::Middle),
-                            fact: GoalFact::Mask("目标面具".into()),
-                        })
-                        .unwrap()
+        let act = |round: &mut Round, now, page, view: &RoundObservation, tag| {
+            let step = frame(round, now, page, view);
+            let EngineStep::Act(intent) = step.engine else {
+                panic!("expected {tag:?} at {now}, got {step:?}");
+            };
+            assert_eq!(intent.action, tag);
+            round.control(
+                now + 55,
+                EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+            );
+        };
+        frame(&mut round, 100, PageId::Route, &map);
+        act(&mut round, 200, PageId::Route, &map, ActionTag::Navigate);
+        for at in [800, 1100] {
+            frame(&mut round, at, PageId::ExpandedMap, &map);
+        }
+        act(
+            &mut round,
+            1400,
+            PageId::ExpandedMap,
+            &map,
+            ActionTag::Navigate,
+        );
+        let check_path = |round: &mut Round, now, row, expected: RoutePick, missing: bool| {
+            frame(round, now, PageId::Route, &map);
+            frame(round, now + 200, PageId::Route, &map);
+            let step = frame(round, now + 1450, PageId::Route, &map);
+            let chart = round.route_chart().unwrap();
+            assert_eq!(chart.planned.first(), Some(&(1, row)), "{step:?}");
+            assert!(chart.board.tile((2, 4)).unwrap().reward.mask_body);
+            let EngineStep::Act(intent) = step.engine else {
+                panic!("expected route input for row {row}, got {step:?}");
+            };
+            let reason = step.route_decision.unwrap().reason;
+            assert_eq!(reason.contains("仍缺面具"), missing);
+            assert_eq!(reason.contains("目标面具已获取"), !missing, "{reason}");
+            assert_eq!(intent.action, ActionTag::RouteSelect);
+            assert_eq!(intent.input, InputCommand::Tap(expected.point()));
+            // Keep the starting point unchanged for the second score.
+            round.control(
+                now + 1505,
+                EngineEvent::Delivery(intent.attempt, DeliveryReport::NotSent),
+            );
+        };
+        check_path(&mut round, 2000, 5, RoutePick::Middle, true);
+
+        let mut offer = RoundObservation::default();
+        offer.power.mask.layout = crate::power_handlers::MaskLayout::Three;
+        offer.power.mask.body_name = Some("目标面具".into());
+        frame(&mut round, 4000, PageId::MaskOffer, &offer);
+        act(
+            &mut round,
+            4200,
+            PageId::MaskOffer,
+            &offer,
+            ActionTag::SelectCard,
+        );
+        offer.power.confirmation_ready = Some(true);
+        offer.power.selected_center = Some(662);
+        act(
+            &mut round,
+            4760,
+            PageId::MaskOffer,
+            &offer,
+            ActionTag::MaskConfirm,
+        );
+        assert!(round.goals.mask().is_none());
+        let mut proof = RoundObservation::default();
+        if proof_page == PageId::MaskEngraving {
+            proof.power.mask.stage = Some(crate::power_handlers::MaskStage::Offer);
+            proof.power.mask.selected_actor = Some(GoalActor::Middle);
+            proof.power.mask.slots = Some([None, None]);
+            proof.power.mask.equipped_body_name = Some("目标面具".into());
+        } else {
+            proof.power.mask.body_receipt_name = Some("目标面具".into());
+        }
+        frame(&mut round, 5461, proof_page, &proof);
+        let received = frame(&mut round, 5620, proof_page, &proof);
+        assert_eq!(received.grants, [Ok(true)]);
+        if proof_page == PageId::MaskEngraving {
+            // No engraving goals: independently of the grant, dismiss this board.
+            let EngineStep::Act(intent) = received.engine else {
+                panic!("expected engraving skip, got {received:?}");
+            };
+            assert_eq!(intent.action, ActionTag::SkipReward);
+            round.control(
+                5675,
+                EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+            );
+        } else {
+            act(&mut round, 6200, proof_page, &proof, ActionTag::CloseNotice);
+        }
+        check_path(&mut round, 6880, 1, RoutePick::Upper, false);
+    }
+
+    #[test]
+    fn verified_compact_badge_replans_only_after_position_and_edges_match() {
+        use crate::route_map::{CompactBadge, RewardWeights};
+        for mask in [true, false] {
+            let (ctx, mut view) =
+                compact_at(1, 2, &[(1, RouteNode::Battle), (5, RouteNode::Battle)]);
+            let start = view.origin().unwrap();
+            let bottom = NodePosition::new(5, 2).unwrap();
+            let badge = if mask {
+                CompactBadge::Mask
+            } else {
+                CompactBadge::Desire
+            };
+            let mut runtime = guide_at_start();
+            let board = Arc::make_mut(&mut runtime.guide.as_mut().unwrap().board);
+            let reward = &mut board.columns[1][4].as_mut().unwrap().reward;
+            reward.mask_body = mask;
+            reward.desire = !mask;
+            let plan = |runtime: &mut SurveyRuntime, view: &MapEvidence, bonus| {
+                let mut signals = MapSignals {
+                    reward_weights: Some(RewardWeights {
+                        mask_body: bonus,
+                        desire: bonus,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                runtime.compact(
+                    &ctx,
+                    view,
+                    None,
+                    RouteWeights([1., 1., 5., 1., 1., 1., 1., 1.]),
+                    &mut signals,
+                    false,
                 );
-            }
-            let mut route = RouteObservation::default();
-            season.configure_route(
-                &ctx,
-                &cfg,
-                &SeasonEvidence::default(),
-                &goals,
-                &mut RouteConfig::default(),
-                &mut route,
-            );
-            runtime.compact(
-                &ctx,
-                &compact_map,
-                None,
-                RouteWeights([1.0, 1.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
-                &mut route.map_signals,
-                false,
-            );
-            assert_eq!(route.map_signals.planned_row, Some(expected_row));
-            assert_eq!(
-                runtime
+                signals.planned_row
+            };
+            // Occlusion preserves the survey. A fulfilled goal changes the score, not the map.
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(5));
+            assert_eq!(plan(&mut runtime, &view, 0.), Some(1));
+            assert!(
+                !runtime
                     .decision(PageId::Route)
                     .unwrap()
                     .reason
-                    .contains("仍缺面具"),
-                !complete
+                    .contains("无面具徽标")
             );
-            assert!(
-                runtime
-                    .chart()
-                    .unwrap()
-                    .board
-                    .tile((2, 4))
-                    .unwrap()
-                    .reward
-                    .mask_body
-            );
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(5));
+            view.set_badge(bottom, Some(badge(false)));
+            view.graph.set_link(start, bottom, None);
+            assert_eq!(plan(&mut runtime, &view, 10.), None);
+            let reward = runtime.chart().unwrap().board.tile((1, 5)).unwrap().reward;
+            assert!(reward.mask_body || reward.desire);
+            view.graph.set_link(start, bottom, Some(true));
+            view.set_badge(bottom, None);
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(5));
+            view.set_badge(bottom, Some(badge(false)));
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(1));
+            view.set_badge(bottom, None);
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(1));
+            let reason = runtime.decision(PageId::Route).unwrap().reason;
+            assert!(reason.contains("第5行改走第1行"), "{reason}");
+            view.set_badge(bottom, Some(badge(true)));
+            let local = view.graph.tile(bottom).unwrap();
+            assert_eq!(local.reward.desire, !mask);
+            assert_eq!(local.reward.mask_body, mask);
+            assert_eq!(plan(&mut runtime, &view, 10.), Some(5));
+            assert_eq!(plan(&mut SurveyRuntime::default(), &view, 10.), None);
+            assert_eq!(view.graph.tile(bottom), Some(local));
         }
+    }
+
+    #[test]
+    fn badge_correction_resets_pending_fast_pick_and_respects_player_order() {
+        use crate::route_map::{MapConfig, RewardWeights, RouteMap, RouteNeeds};
+        let (mut ctx, mut view) =
+            compact_at(1, 2, &[(1, RouteNode::Battle), (5, RouteNode::Battle)]);
+        let bottom = NodePosition::new(5, 2).unwrap();
+        let mut runtime = guide_at_start();
+        let mut selector = RouteMap::default();
+        let cfg = MapConfig {
+            farming: true,
+            full_flow: true,
+            ..Default::default()
+        };
+        view.fingerprint = Some(crate::BoardFingerprint(42));
+        let weights = RouteWeights([1., 1., 5., 1., 1., 1., 1., 1.]);
+        for (i, badge) in [Some(true), Some(false), None].into_iter().enumerate() {
+            view.set_badge(bottom, badge.map(CompactBadge::Desire));
+            let mut signals = MapSignals {
+                override_weights: Some(weights),
+                reward_weights: Some(RewardWeights {
+                    desire: 10.,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            runtime.compact(&ctx, &view, None, weights, &mut signals, false);
+            assert_eq!(signals.planned_row, Some(if i == 0 { 5 } else { 1 }));
+            let step = selector.select(&ctx, &cfg, &RouteNeeds::default(), &view, signals);
+            if i < 2 {
+                assert_eq!(step, RuleDecision::Idle);
+            } else {
+                assert!(
+                    matches!(step, RuleDecision::Offer(action) if *action.input_command() == InputCommand::Tap(RoutePick::Upper.point()))
+                );
+            }
+            ctx.frame.sequence += 1;
+            ctx.now_ms += 550;
+        }
+        let mut signals = MapSignals {
+            node_order: Some([4, 3, 5, 1, 2, 6, 7, 8].map(|v| RouteNode::from_value(v).unwrap())),
+            ..Default::default()
+        };
+        runtime.compact(&ctx, &view, None, weights, &mut signals, false);
+        assert_eq!(signals.planned_row, Some(5));
+    }
+
+    #[test]
+    fn corrected_badge_after_arrival_reports_the_original_planned_row() {
+        let mut runtime = guide_at_start();
+        let board = Arc::make_mut(&mut runtime.guide.as_mut().unwrap().board);
+        board.links.get_mut(&(0, 2)).unwrap().remove(&(1, 5));
+        board.links.get_mut(&(1, 1)).unwrap().insert((2, 4));
+        let tile = board.columns[2][3].as_mut().unwrap();
+        tile.kind = RouteNode::Battle;
+        tile.reward.desire = true;
+        let start = compact_at(1, 2, &[(1, RouteNode::Battle)]);
+        let mut next = compact_at(2, 1, &[(2, RouteNode::Event), (4, RouteNode::Battle)]);
+        next.1.set_badge(
+            NodePosition::new(4, 3).unwrap(),
+            Some(CompactBadge::Desire(false)),
+        );
+        let select = |runtime: &mut SurveyRuntime, screen: &(RuleContext, MapEvidence)| {
+            let mut signals = MapSignals {
+                reward_weights: Some(crate::route_map::RewardWeights {
+                    desire: 10.,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            runtime.compact(
+                &screen.0,
+                &screen.1,
+                None,
+                RouteWeights([1., 1., 5., 1., 1., 1., 1., 1.]),
+                &mut signals,
+                false,
+            );
+            signals.planned_row
+        };
+        assert_eq!(select(&mut runtime, &start), Some(1));
+        runtime.dispatched(&route_tap(1, RoutePick::Upper));
+        runtime.observe(PageId::Battle);
+        assert_eq!(runtime.chart().unwrap().planned.first(), Some(&(2, 4)));
+        next.1.upper = None;
+        assert_eq!(select(&mut runtime, &next), None);
+        next.1.upper = Some(true);
+        assert_eq!(select(&mut runtime, &next), Some(2));
+        let reason = runtime.decision(PageId::Route).unwrap().reason;
+        assert!(reason.contains("第4行改走第2行"), "{reason}");
     }
 
     #[test]
@@ -1431,13 +1833,18 @@ mod tests {
             tile.kind = RouteNode::Battle;
             tile.reward.desire = true;
             let mut season = SeasonState::default();
-            for (target_enabled, expected_row) in [(true, 5), (false, 1)] {
+            for (target_enabled, full, expected_row) in
+                [(true, false, 5), (false, false, 1), (true, true, 1)]
+            {
                 let cfg = SeasonConfig {
                     season: Season::S4,
                     farming: true,
                     s4: S4Config {
                         target: if target_enabled {
-                            DesireTarget::Types(vec![DesireKind::Explore])
+                            DesireTarget::Named {
+                                name: "自恋".into(),
+                                kind: DesireKind::Explore,
+                            }
                         } else {
                             DesireTarget::None
                         },
@@ -1445,6 +1852,21 @@ mod tests {
                     },
                     ..Default::default()
                 };
+                if full {
+                    use crate::season_s4::{DesireCard, DesireStage, S4Evidence};
+                    season.accept_paid_desire(
+                        &S4Evidence {
+                            stage: Some(DesireStage::Receipt),
+                            receipt: Some(DesireCard {
+                                name: Some("自恋".into()),
+                                level: Some(3),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        &cfg,
+                    );
+                }
                 let mut route = RouteObservation::default();
                 season.configure_route(
                     &ctx,
@@ -1464,7 +1886,16 @@ mod tests {
                 );
                 assert_eq!(route.map_signals.planned_row, Some(expected_row));
                 let decision = runtime.decision(PageId::Route).unwrap();
-                assert_eq!(decision.reason.contains("按欲望目标加权"), target_enabled);
+                assert_eq!(
+                    decision.reason.contains("按欲望目标加权"),
+                    target_enabled && !full
+                );
+                assert_eq!(
+                    decision.reason.contains("目标欲望卡已满级"),
+                    full,
+                    "{}",
+                    decision.reason
+                );
                 assert!(
                     runtime
                         .chart()

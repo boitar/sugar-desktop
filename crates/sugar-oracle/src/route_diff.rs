@@ -213,7 +213,7 @@ pub fn run(
                         },
                     )
                 }
-                RuleDecision::Idle => ("wait", None),
+                RuleDecision::Idle | RuleDecision::DeferLoginUntil(_) => ("wait", None),
                 RuleDecision::Hold(_) => ("stop", None),
                 RuleDecision::Recover(_) => ("recover", None),
                 RuleDecision::Milestone(_) => ("milestone", None),

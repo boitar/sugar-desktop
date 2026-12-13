@@ -29,12 +29,19 @@ pub use snapshot::*;
 mod coordinates;
 pub use coordinates::*;
 
+mod battle_evidence;
+mod combat_portraits;
+mod combat_text;
+pub mod ego_evidence;
 pub mod m3_evidence;
+pub use combat_text::{CombatGuide, read_combat_names};
+pub mod sortie_evidence;
 
 mod crystal_evidence;
 pub mod dice_evidence;
 
 pub mod power_evidence;
+mod power_portrait;
 pub mod reward_card_evidence;
 
 pub mod reward_equipment_evidence;

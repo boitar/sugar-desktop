@@ -104,6 +104,26 @@ pub struct DesireCard {
     pub title: Option<BoardFingerprint>,
 }
 
+impl DesireTarget {
+    pub(crate) fn incomplete_receipt(&self, card: Option<&DesireCard>) -> bool {
+        match self {
+            Self::Named { name, .. } | Self::Composition { name, .. } => {
+                let Some(card) = card else {
+                    return true;
+                };
+                let Some(title) = &card.name else {
+                    return true;
+                };
+                title == name
+                    && (card.level.is_none()
+                        || matches!(self, Self::Composition { .. })
+                            && card.level.map(usize::from) != Some(card.attributes.len()))
+            }
+            Self::Types(_) | Self::None => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DesireRefresh {
     pub available: Option<bool>,
@@ -158,7 +178,6 @@ struct Claim {
     inheritance_submitted: bool,
     skipped: bool,
     grace_at: Option<u64>,
-    inherited_title: Option<BoardFingerprint>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -185,15 +204,13 @@ pub struct S4 {
     claim: Option<Claim>,
     worn: Option<DesireCard>,
     recovery: bool,
-    named_count: u8,
-    named_max: bool,
+    named_max: Option<GoalName>,
     unread: Option<u64>,
     skip_started: Option<u64>,
     refresh_unread: Option<u64>,
     refresh: Option<RefreshPending>,
     settling: Option<Settling>,
     misses: [u8; 3],
-    closing: bool,
     molt_badge_spent: bool,
 }
 
@@ -218,7 +235,6 @@ impl S4 {
             self.refresh = None;
             self.settling = None;
             self.misses = [0; 3];
-            self.closing = false;
             if self.stage == Some(DesireStage::Offer) {
                 self.claim = None;
             }
@@ -235,13 +251,11 @@ impl S4 {
         self.refresh = None;
         self.settling = None;
         self.misses = [0; 3];
-        self.closing = false;
     }
 
     pub fn acknowledge(&mut self, action: ActionTag) {
         if action == ActionTag::DesireReceiptClose {
             self.claim = None;
-            self.closing = false;
         }
     }
 
@@ -265,6 +279,16 @@ impl S4 {
         }
     }
 
+    pub(crate) fn shop_material(&self, base: &GoalName, product: &GoalName) -> bool {
+        self.worn.as_ref().is_some_and(|card| {
+            card.name.as_ref() == Some(base)
+                && matches!(card.level, Some(1 | 2))
+                && crate::settings::desire_type(base.as_str()).is_some_and(|kind| {
+                    Some(kind) == crate::settings::desire_type(product.as_str())
+                })
+        })
+    }
+
     pub fn paid_goal_ready(&self, cfg: &SeasonConfig, ev: &S4Evidence) -> bool {
         let Some(card) = &ev.receipt else {
             return false;
@@ -276,7 +300,9 @@ impl S4 {
             return false;
         }
         match &cfg.s4.target {
-            DesireTarget::Named { .. } => self.named_count >= 2 && card.level == Some(3),
+            DesireTarget::Named { .. } => {
+                ev.stage == Some(DesireStage::Receipt) && card.level == Some(3)
+            }
             DesireTarget::Composition { attributes, .. } => {
                 card.level.map(usize::from) == Some(card.attributes.len())
                     && multiset(&card.attributes) == multiset(attributes)
@@ -287,12 +313,50 @@ impl S4 {
 
     pub fn accept_paid_desire(&mut self, ev: &S4Evidence, cfg: &SeasonConfig) {
         if let Some(card) = &ev.receipt
-            && self
-                .shop_target(cfg)
-                .is_some_and(|want| card.name.as_ref() == Some(want))
-            && card.level.is_some_and(|level| (1..=3).contains(&level))
+            && ev.stage.is_none_or(|stage| stage == DesireStage::Receipt)
         {
-            self.update_progress(&cfg.s4.target, card, true);
+            self.record_paid_card(card, cfg);
+        }
+    }
+
+    fn record_paid_card(&mut self, card: &DesireCard, cfg: &SeasonConfig) {
+        if self
+            .shop_target(cfg)
+            .is_none_or(|want| card.name.as_ref() != Some(want))
+            || !matches!(card.level, Some(1..=3))
+        {
+            return;
+        }
+        match cfg.s4.target {
+            DesireTarget::Named { .. } => {
+                self.worn = Some(card.clone());
+                if card.level == Some(3) {
+                    self.named_max.clone_from(&card.name);
+                }
+            }
+            DesireTarget::Composition { .. }
+                if card.level.map(usize::from) == Some(card.attributes.len()) =>
+            {
+                self.update_progress(&cfg.s4.target, card, true);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn settle_receipt(
+        &mut self,
+        cfg: &SeasonConfig,
+        ledger: &GoalLedger,
+        paid: Option<&DesireCard>,
+    ) {
+        // Both acquisition paths stop searching only once the close was
+        // acknowledged and the named card was credited to this run.
+        if let Some(card) = paid {
+            self.record_paid_card(card, cfg);
+        }
+        if let DesireTarget::Named { name, .. } = &cfg.s4.target {
+            self.named_max = (ledger.target_receipt_count(crate::GoalKind::Desire, name) > 0)
+                .then(|| name.clone());
         }
     }
 
@@ -308,9 +372,10 @@ impl S4 {
                         .is_none_or(|card| card.kind != Some(*kind) || card.level.unwrap_or(0) < 3)
                 })
                 .collect(),
-            DesireTarget::Named { kind, .. } => {
-                (!self.named_max).then_some(*kind).into_iter().collect()
-            }
+            DesireTarget::Named { name, kind } => (self.named_max.as_ref() != Some(name))
+                .then_some(*kind)
+                .into_iter()
+                .collect(),
             DesireTarget::Composition {
                 name,
                 attributes,
@@ -350,22 +415,35 @@ impl S4 {
             && (!matches!(cfg.s4.target, DesireTarget::None) || cfg.s4.survival_collection)
     }
 
-    fn accepts(&self, target: &DesireTarget, card: &DesireCard, stage: DesireStage) -> bool {
-        let Some(kind) = card.kind else {
-            return false;
-        };
+    // A matching tag can appear before the title. Only a definite miss may
+    // spend a refresh without using the existing read window.
+    fn accepts(
+        &self,
+        target: &DesireTarget,
+        card: Option<&DesireCard>,
+        stage: DesireStage,
+    ) -> Option<bool> {
+        let card = card?;
+        let kind = card.kind?;
         if !self.targets(target).contains(&kind) {
-            return false;
+            return Some(false);
         }
-        match target {
-            DesireTarget::Named { name, .. } => card.name.as_ref() == Some(name),
+        Some(match target {
+            // The kind was checked above. Once the base belongs to our actor,
+            // any card of that kind can level it up, even with a different title.
+            DesireTarget::Named { name, .. } => {
+                card.name.as_ref()? == name
+                    || self.worn.as_ref().is_some_and(|held| {
+                        held.name.as_ref() == Some(name) && matches!(held.level, Some(1 | 2))
+                    })
+            }
             DesireTarget::Composition {
                 name,
                 attributes,
                 base_first,
             } => {
                 let Some(&base) = attributes.first() else {
-                    return false;
+                    return Some(false);
                 };
                 let held = self
                     .worn
@@ -381,15 +459,16 @@ impl S4 {
                 } else {
                     !held && (!self.recovery || stage == DesireStage::Manifest || !base_first)
                 };
-                card.name.is_some()
-                    && (kind != base || !strict_base || card.name.as_ref() == Some(name))
+                let offered = card.name.as_ref()?;
+                kind != base || !strict_base || offered == name
             }
             _ => true,
-        }
+        })
     }
 
     fn claim(&self, cfg: &S4Config, card: DesireCard, actor: GoalActor, received: bool) -> Claim {
         let (kept_name, attributes) = match &cfg.target {
+            DesireTarget::Named { name, .. } => (Some(name.clone()), Vec::new()),
             DesireTarget::Composition {
                 name, base_first, ..
             } => {
@@ -417,7 +496,6 @@ impl S4 {
             inheritance_submitted: false,
             skipped: false,
             grace_at: None,
-            inherited_title: None,
         }
     }
 
@@ -457,11 +535,10 @@ impl S4 {
             }
             return self.leave(ctx, cfg, ev, DesireStage::Offer);
         }
-        let candidate = ev.cards[0]
-            .as_ref()
-            .filter(|card| self.accepts(&cfg.s4.target, card, DesireStage::Offer));
-        let Some(card) = candidate else {
-            if ev.cards[0].is_none() && !elapsed(&mut self.unread, ctx.now_ms, 2_000, cfg.debug) {
+        let candidate = ev.cards[0].as_ref();
+        let accepted = self.accepts(&cfg.s4.target, candidate, DesireStage::Offer);
+        let Some(card) = candidate.filter(|_| accepted == Some(true)) else {
+            if accepted.is_none() && !elapsed(&mut self.unread, ctx.now_ms, 2_000, cfg.debug) {
                 return idle();
             }
             return self.next_offer(ctx, cfg, ev, DesireStage::Offer, &[0]);
@@ -562,14 +639,15 @@ impl S4 {
             choice.seq = ctx.frame.sequence;
             return manifest_select(choice.slot);
         }
+        let mut unread = false;
         let selected = ev
             .cards
             .iter()
             .enumerate()
             .filter_map(|(index, card)| {
-                let card = card.as_ref()?;
-                self.accepts(&cfg.s4.target, card, DesireStage::Manifest)
-                    .then_some((index, card))
+                let accepted = self.accepts(&cfg.s4.target, card.as_ref(), DesireStage::Manifest);
+                unread |= accepted.is_none();
+                accepted?.then_some((index, card.as_ref()?))
             })
             .min_by_key(|(number, card)| {
                 let exact = match &cfg.s4.target {
@@ -593,9 +671,7 @@ impl S4 {
             });
             return manifest_select(slot);
         }
-        if ev.cards.iter().any(Option::is_none)
-            && !elapsed(&mut self.unread, ctx.now_ms, 2_000, cfg.debug)
-        {
+        if unread && !elapsed(&mut self.unread, ctx.now_ms, 2_000, cfg.debug) {
             return idle();
         }
         let mut slots = [0, 1, 2];
@@ -617,6 +693,19 @@ impl S4 {
             return self.leave(ctx, cfg, ev, DesireStage::Inherit);
         }
         claim.inheritance_seen = true;
+        // On takeover the offer may be a donor for a base already held by
+        // the player. Preserve the visible base, and never finish Lv3 on a donor.
+        if let DesireTarget::Composition { name, .. } = &cfg.s4.target
+            && !claim.inheritance_submitted
+            && claim.kept_name.as_ref() != Some(name)
+            && ev.cards[..2]
+                .iter()
+                .flatten()
+                .any(|card| card.name.as_ref() == Some(name) || card.level == Some(3))
+        {
+            claim.kept_name = Some(name.clone());
+            self.choice = None;
+        }
         let slots = self
             .choice
             .as_ref()
@@ -652,14 +741,32 @@ impl S4 {
             }
             if let Some((slot, card)) = selected
                 && is_highlighted(ev, slot, 2)
-                && claim.inherited_title.is_some()
-                && card.title == claim.inherited_title
+                && self
+                    .choice
+                    .as_ref()
+                    .is_some_and(|choice| same_inheritance(card, &choice.card))
             {
                 claim.grace_at = None;
                 return confirm();
             }
             return idle();
         }
+        // A donor is safe to keep only once the other choice cannot be the base.
+        let selected = selected.filter(|(slot, _)| {
+            if let DesireTarget::Composition {
+                name, attributes, ..
+            } = &cfg.s4.target
+                && claim.kept_name.as_ref() != Some(name)
+                && ev.cards[1 - slot].as_ref().is_none_or(|other| {
+                    other.name.is_none()
+                        && (other.kind.is_none() || other.kind.as_ref() == attributes.first())
+                })
+            {
+                unread = true;
+                return false;
+            }
+            true
+        });
         let Some((slot, card)) = selected else {
             if unread
                 && !elapsed(
@@ -680,12 +787,10 @@ impl S4 {
             }
             if ev.confirm_ready == Some(true)
                 && is_highlighted(ev, slot, 2)
-                && card.title.is_some()
-                && choice.card.title == card.title
+                && same_inheritance(card, &choice.card)
             {
                 claim.inheritance_submitted = true;
                 claim.grace_at = Some(ctx.now_ms.saturating_add(3_000));
-                claim.inherited_title = card.title;
                 return confirm();
             }
             let age = ctx.now_ms.saturating_sub(choice.at);
@@ -723,15 +828,16 @@ impl S4 {
         cfg: &SeasonConfig,
         view: &S4Evidence,
         tx: Option<TransactionId>,
+        credit_actor: Option<GoalActor>,
     ) -> RewardPlan {
-        if !view.close_ready || self.closing {
+        if !view.close_ready {
             return idle();
         }
         let pending = self.claim.clone();
         let mut fact = None;
-        let actor = cfg.s4.actor;
+        let mut incomplete = false;
         if let Some(claim) = pending.filter(|claim| {
-            Some(claim.actor) == actor
+            Some(claim.actor) == credit_actor
                 && !claim.skipped
                 && (!claim.inheritance_seen || claim.inheritance_submitted)
         }) {
@@ -745,6 +851,7 @@ impl S4 {
                 if !elapsed(&mut self.unread, ctx.now_ms, 2_000, cfg.debug) {
                     return idle();
                 }
+                incomplete = cfg.s4.target.incomplete_receipt(view.receipt.as_ref());
                 if matches!(cfg.s4.target, DesireTarget::Composition { .. }) {
                     self.recovery = true;
                 }
@@ -753,11 +860,13 @@ impl S4 {
         let Some(tx) = tx else {
             return idle();
         };
-        self.closing = true;
         let spec = ActionSpec::transaction(ActionTag::DesireReceiptClose, [640, 675], tx)
             .expect("desire receipt point");
-        let plan = RewardPlan::tracked(spec, fact, RewardProof::Pages(EXIT));
-        if let Some(actor) = actor {
+        let mut plan = RewardPlan::tracked(spec, fact, RewardProof::Pages(EXIT));
+        if incomplete {
+            plan.commit.assignment = Some((crate::GoalKind::Desire, tx));
+        }
+        if let Some(actor) = credit_actor {
             plan.with_actor(actor)
         } else {
             plan
@@ -769,11 +878,11 @@ impl S4 {
             DesireTarget::Named { name, .. } => {
                 claim.kept_name.as_ref() == Some(name)
                     && card.name.as_ref() == Some(name)
-                    && (self.named_count < 2
-                        || card.level.is_some_and(|level| (1..=3).contains(&level)))
+                    && card.level.is_some_and(|level| (1..=3).contains(&level))
             }
             DesireTarget::Composition { .. } => {
                 card.name.is_some()
+                    && (!claim.inheritance_submitted || card.name == claim.kept_name)
                     && card.level.is_some_and(|level| (1..=3).contains(&level))
                     && card.level.map(usize::from) == Some(card.attributes.len())
             }
@@ -792,11 +901,11 @@ impl S4 {
     ) -> Option<GoalFact> {
         match target {
             DesireTarget::Named { name, .. } => {
-                self.named_count = self.named_count.saturating_add(1).min(3);
-                if self.named_count >= 3 && confirmed {
-                    self.named_max = card.level == Some(3);
+                if confirmed && card.name.as_ref() == Some(name) {
+                    self.worn = Some(card.clone());
                 }
-                self.named_max.then(|| GoalFact::Desire(name.clone()))
+                (confirmed && card.name.as_ref() == Some(name) && card.level == Some(3))
+                    .then(|| GoalFact::Desire(name.clone()))
             }
             DesireTarget::Composition {
                 name, attributes, ..
@@ -961,6 +1070,7 @@ impl S4 {
         ctx: &RuleContext,
         cfg: &SeasonConfig,
         ev: &SeasonEvidence,
+        ledger: &GoalLedger,
         tx: Option<TransactionId>,
     ) -> RewardPlan {
         let view = &ev.s4;
@@ -968,17 +1078,24 @@ impl S4 {
             return idle();
         };
         let active = Self::active(cfg) && !ev.escaping;
+        if stage == DesireStage::Receipt {
+            if ev.blocked_transaction {
+                return idle();
+            }
+            // The receipt is already onscreen. Its close button only needs
+            // visual proof. Crediting a card still needs an owned goal.
+            let credit_actor = cfg.s4.actor.filter(|&actor| {
+                actor == ledger.actor() && active && !matches!(cfg.s4.target, DesireTarget::None)
+            });
+            return self.receipt(ctx, cfg, view, tx, credit_actor);
+        }
         if !active {
-            return if stage == DesireStage::Receipt {
-                idle()
-            } else {
-                self.leave(ctx, cfg, view, stage)
-            };
+            return self.leave(ctx, cfg, view, stage);
         }
         let Some(actor) = cfg.s4.actor else {
             return idle();
         };
-        if ev.blocked_transaction && stage != DesireStage::Receipt {
+        if ev.blocked_transaction {
             return idle();
         }
         if self.waiting_refresh(ctx, cfg, view) {
@@ -1009,7 +1126,7 @@ impl S4 {
             DesireStage::Offer => self.offer(ctx, cfg, view, actor),
             DesireStage::Manifest => self.manifest(ctx, cfg, view, actor),
             DesireStage::Inherit => self.inherit(ctx, cfg, view, actor),
-            DesireStage::Receipt => self.receipt(ctx, cfg, view, tx),
+            DesireStage::Receipt => unreachable!("receipts handled before offer selection"),
         }
     }
 }
@@ -1025,6 +1142,20 @@ impl SeasonPlugin for S4 {
         route: &mut RouteObservation,
     ) {
         if !Self::active(cfg) {
+            // Do not let generic event scoring take a random card with no S4 goal.
+            if cfg.farming
+                && !cfg.collecting
+                && cfg.season == Season::S4
+                && ctx.frame.page == PageId::Event
+                && route.event.reflected_desire.is_some()
+                && route
+                    .event
+                    .options
+                    .get(2)
+                    .is_some_and(|opt| opt.available == Some(true))
+            {
+                route.event.fixed = Some(3);
+            }
             return;
         }
         let targets = self.targets(&cfg.s4.target);
@@ -1034,6 +1165,17 @@ impl SeasonPlugin for S4 {
                 .reward_weights
                 .get_or_insert(RewardWeights::default())
                 .desire = 8_f64.powi(9) + 1.0;
+        } else {
+            route.map_signals.fulfilled_reward_note = match &cfg.s4.target {
+                DesireTarget::Named { .. } => Some("目标欲望卡已满级，不再优先经过欲望奖励节点。"),
+                DesireTarget::Types(kinds) if !kinds.is_empty() => {
+                    Some("目标欲望卡已满级，不再优先经过欲望奖励节点。")
+                }
+                DesireTarget::Composition { attributes, .. } if !attributes.is_empty() => {
+                    Some("欲望卡组合已达成，不再优先经过欲望奖励节点。")
+                }
+                _ => None,
+            };
         }
         if ctx.frame.page != PageId::Event {
             return;
@@ -1088,11 +1230,11 @@ impl SeasonPlugin for S4 {
         ctx: &RuleContext,
         cfg: &SeasonConfig,
         ev: &SeasonEvidence,
-        _ledger: &GoalLedger,
+        ledger: &GoalLedger,
         tx: Option<TransactionId>,
     ) -> Option<RewardPlan> {
         match ctx.frame.page {
-            PageId::DesireReward => Some(self.decision(ctx, cfg, ev, tx)),
+            PageId::DesireReward => Some(self.decision(ctx, cfg, ev, ledger, tx)),
             PageId::Event
                 if Self::active(cfg)
                     && ev.s4.molt_badge
@@ -1178,6 +1320,13 @@ pub(crate) fn paid_inheritance_matches(
         );
     }
     Some(true)
+}
+
+// The gold title changes pixels when the chosen card lights up. Require an
+// exact title fingerprint only when we cannot compare readable names.
+fn same_inheritance(current: &DesireCard, original: &DesireCard) -> bool {
+    (current.name.is_some() || current.title.is_some() && original.title.is_some())
+        && same_card(current, original)
 }
 
 fn same_card(current: &DesireCard, original: &DesireCard) -> bool {

@@ -2,11 +2,137 @@ use crate::{Pixels, Rect};
 use serde::Serialize;
 use serde_json::Value;
 use sugar_assets::PrivateScenes;
+use sugar_core::reward_cards::FlashBadge;
 
 #[derive(Serialize)]
 pub struct OrdinaryFlashCard {
     pub id: String,
     pub selected: Option<bool>,
+}
+
+/// The cost badge and artwork can move vertically during a flash reveal. The
+/// icon stays in a narrow strip within its own card. Match the round reticle
+/// or the long, symmetric shield contour independently of the page theme.
+pub(crate) fn effect_badge(pixels: Pixels<'_>, center: i32) -> Option<FlashBadge> {
+    let crop = pixels.crop(Rect {
+        x: center - 32,
+        y: 200,
+        w: 64,
+        h: 120,
+    })?;
+    let mut luminance = [[0_u8; 64]; 120];
+    let mut warm = [[false; 64]; 120];
+    let mut light = [[false; 64]; 120];
+    for (y, row) in luminance.iter_mut().enumerate() {
+        for (x, value) in row.iter_mut().enumerate() {
+            let [r, g, b] = crop.rgb(x as i32, y as i32);
+            *value = ((u16::from(r) + 2 * u16::from(g) + u16::from(b)) / 4) as u8;
+            warm[y][x] =
+                r >= 150 && i16::from(r) - i16::from(b) > 25 && i16::from(r) - i16::from(g) > 10;
+            light[y][x] = r.min(g).min(b) >= 165;
+        }
+    }
+    let shield = shield_score(&luminance);
+    if shield >= 1170 {
+        Some(FlashBadge::Divine)
+    } else if shield <= 1140 && round_reticle_visible(&luminance, &warm, &light) {
+        Some(FlashBadge::Ordinary)
+    } else {
+        None
+    }
+}
+
+fn shield_score(luminance: &[[u8; 64]; 120]) -> u16 {
+    // Both sides have long vertical shoulders and taper in towards the bottom
+    // on all observed shield graphics, even when the interior art changes hue.
+    let mut horizontal_ridges = [[0_u8; 64]; 120];
+    for (row, ridges) in luminance.iter().zip(&mut horizontal_ridges) {
+        for x in 3..61 {
+            if row[x] > 115 {
+                ridges[x] = row[x].saturating_sub(row[x - 3].min(row[x + 3])).min(60);
+            }
+        }
+    }
+    let ridge = |x: usize, y: usize| {
+        let row = &horizontal_ridges[y];
+        u16::from(row[x - 1].max(row[x]).max(row[x + 1]))
+    };
+    let mut strongest = 0;
+    for x in 28..=36 {
+        for y in 13..=71 {
+            for width in 15..=18 {
+                let vertical =
+                    |side| [12, 16, 20, 24, 29, 33, 37, 41].map(|dy| ridge(side, y + dy));
+                let left = vertical(x - width);
+                let right = vertical(x + width);
+                if [left, right]
+                    .iter()
+                    .any(|side| side.iter().filter(|&&strength| strength >= 19).count() < 5)
+                {
+                    continue;
+                }
+                let taper: u16 = [(10, 6), (13, 8), (12, 44), (7, 47)]
+                    .into_iter()
+                    .map(|(dx, dy)| ridge(x - dx, y + dy) + ridge(x + dx, y + dy))
+                    .sum();
+                strongest = strongest.max(left.into_iter().chain(right).sum::<u16>() + taper);
+            }
+        }
+    }
+    strongest
+}
+
+fn round_reticle_visible(
+    luminance: &[[u8; 64]; 120],
+    warm: &[[bool; 64]; 120],
+    light: &[[bool; 64]; 120],
+) -> bool {
+    let value = |x: i32, y: i32| i32::from(luminance[y as usize][x as usize]);
+    for x in 28_i32..=36 {
+        for y in 33_i32..=86 {
+            if !light[y as usize][x as usize]
+                || [(-4, -4), (-4, 4), (4, -4), (4, 4)]
+                    .into_iter()
+                    .filter(|&(dx, dy)| warm[(y + dy) as usize][(x + dx) as usize])
+                    .count()
+                    < 3
+            {
+                continue;
+            }
+            let ridge = |(dx, dy): (i32, i32)| {
+                let peak = [(0, 0), (0, 1), (0, -1), (1, 0), (-1, 0)]
+                    .into_iter()
+                    .map(|(col, row)| value(x + dx + col, y + dy + row))
+                    .max()
+                    .unwrap_or(0);
+                let sx = dx.signum() * 3;
+                let sy = dy.signum() * 3;
+                (peak - value(x + dx + sx, y + dy + sy).min(value(x + dx - sx, y + dy - sy)))
+                    .clamp(0, 60)
+            };
+            let ring: i32 = [
+                (-9, -9),
+                (9, -9),
+                (9, 9),
+                (-9, 9),
+                (-12, -6),
+                (12, -6),
+                (12, 6),
+                (-12, 6),
+            ]
+            .into_iter()
+            .map(ridge)
+            .sum();
+            let arms: i32 = [(0, -12), (12, 0), (0, 12), (-12, 0)]
+                .into_iter()
+                .map(ridge)
+                .sum();
+            if 2 * ring + arms >= 1020 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn selected(pixels: Pixels<'_>, x: i32, y: i32) -> Option<bool> {

@@ -13,7 +13,6 @@ use crate::{
 const BACK: LogicalPoint = LogicalPoint::new(56, 33);
 const STORE: LogicalPoint = LogicalPoint::new(1120, 665);
 const OBSERVE_CONFIRM: LogicalPoint = LogicalPoint::new(844, 474);
-const GOD_CONFIRM: LogicalPoint = LogicalPoint::new(843, 454);
 const FREE_RETURN: &[PageId] = &[
     PageId::CodexSystem,
     PageId::CodexSlot,
@@ -262,7 +261,7 @@ pub struct CodexState {
     opened_system: bool,
     slot: Option<SlotSelection>,
     verified_slot: Option<u8>,
-    prepared_slot: Option<u8>,
+    prepared_slot: Option<(u8, CodexDetails)>,
     remembered_map: Option<u8>,
     synthesis_at: Option<u64>,
     map_scan: ListScan,
@@ -288,12 +287,30 @@ impl CodexState {
         self.verified_slot
     }
 
+    pub(crate) fn entry_details(&self, ev: &CodexEvidence) -> CodexDetails {
+        let actual = ev.slot_details;
+        let Some((slot, stored)) = self.prepared_slot else {
+            return actual;
+        };
+        if ev.selected_slot != Some(slot) || details_match(actual, stored).conflict {
+            return actual;
+        }
+        CodexDetails {
+            map: actual.map.or(stored.map),
+            element: actual.element.or(stored.element),
+        }
+    }
+
     pub fn replacement_pending(&self) -> bool {
         self.replacement.is_some()
     }
 
     pub fn observation_pending(&self) -> bool {
         self.reroll.is_some() || self.season.is_some()
+    }
+
+    pub(crate) fn god_claim_pending(&self) -> bool {
+        self.store.is_some_and(|store| store.god)
     }
 
     pub fn verified_cancel(&mut self, tag: ActionTag) {
@@ -405,6 +422,8 @@ impl CodexState {
             if page == PageId::CodexSlot {
                 self.opened_system = false;
                 self.coordinate_resets = 0;
+            } else {
+                self.prepared_slot = None;
             }
             if let Some(store) = self.store
                 && store.free
@@ -703,7 +722,7 @@ impl CodexState {
         if let Some(store) = self.store.filter(|store| !store.free) {
             let DetailsMatch { conflict, .. } = details_match(ev.slot_details, store.details);
             if ev.slot_enter_ready == Some(true) && !conflict {
-                self.prepared_slot = Some(slot);
+                self.prepared_slot = Some((slot, store.details));
                 self.payment = None;
                 self.store = None;
                 self.replacement = None;
@@ -715,7 +734,11 @@ impl CodexState {
             return hold();
         }
         let empty = ev.slot_empty == Some(true);
-        if self.prepared_slot == Some(slot) && self.replacement.is_none() {
+        if let Some((prepared, stored)) = self.prepared_slot
+            && prepared == slot
+            && self.replacement.is_none()
+            && !details_match(ev.slot_details, stored).conflict
+        {
             if ev.slot_enter_ready == Some(true) {
                 return enter();
             }
@@ -1551,6 +1574,9 @@ impl CodexState {
                 if tx.is_none() {
                     return Some(hold());
                 }
+                let Some(confirm) = crate::modal::confirm_point(ctx) else {
+                    return Some(hold());
+                };
                 store.god_confirmed = true;
                 store.at = ctx.now_ms;
                 let tag = if store.free && self.replacement.is_some() {
@@ -1560,7 +1586,7 @@ impl CodexState {
                 };
                 return Some(transaction(
                     tag,
-                    GOD_CONFIRM,
+                    confirm,
                     tx,
                     if store.free { FREE_RETURN } else { PAID_RETURN },
                     None,

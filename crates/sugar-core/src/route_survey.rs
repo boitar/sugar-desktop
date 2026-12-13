@@ -247,7 +247,7 @@ impl MapView {
                     (None, 0.0)
                 } else {
                     (
-                        ranks[tile.kind as usize],
+                        ranks[tile.scoring_kind() as usize],
                         route_tile_score(tile, weights, bonus),
                     )
                 };

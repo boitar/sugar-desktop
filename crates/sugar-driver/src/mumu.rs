@@ -155,6 +155,8 @@ impl MuMuIpcDriver {
 }
 
 impl DeviceDriver for MuMuIpcDriver {
+    const IPC_TOUCH: bool = true;
+
     fn capture_rgba(&mut self) -> Operation<'_, RgbaFrame> {
         Box::pin(async {
             let (reply, result) = oneshot::channel();

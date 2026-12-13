@@ -287,6 +287,31 @@ impl<'a> ItemReader<'a> {
         self.read_gear(pixels, area, false)
     }
 
+    pub(crate) fn equipment_receipt(self, pixels: Pixels<'_>) -> Option<GearName> {
+        let heading = Rect {
+            x: 573,
+            y: 62,
+            w: 135,
+            h: 39,
+        };
+        let area = match title(pixels, self.provider, heading)?.as_str() {
+            "获得装备" => Rect {
+                x: 566,
+                y: 170,
+                w: 198,
+                h: 35,
+            },
+            "已继承" | "已继承。" => Rect {
+                x: 529,
+                y: 278,
+                w: 260,
+                h: 35,
+            },
+            _ => return None,
+        };
+        self.gear(pixels, area)
+    }
+
     fn read_gear(self, pixels: Pixels<'_>, area: Rect, shelf: bool) -> Option<GearName> {
         let area = if shelf {
             area
@@ -446,14 +471,34 @@ impl<'a> ItemReader<'a> {
     }
 
     pub(crate) fn mask_body(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
-        let (bottom, text) = effect(pixels, self.provider, area, OcrSite::ItemEffect)?;
+        self.read_mask_body(pixels, area, OcrSite::ItemEffect)
+    }
+
+    pub(crate) fn equipped_mask(
+        self,
+        pixels: Pixels<'_>,
+        area: Rect,
+        engraved: bool,
+    ) -> Option<GoalName> {
+        // Engraved cards have busier backgrounds. The item scale keeps the
+        // [唯一/安息] label intact instead of leaving /安息 as part of the effect.
+        let site = if engraved {
+            OcrSite::ItemEffect
+        } else {
+            OcrSite::MaskEngravingReceipt
+        };
+        self.read_mask_body(pixels, area, site)
+    }
+
+    fn read_mask_body(self, pixels: Pixels<'_>, area: Rect, site: OcrSite) -> Option<GoalName> {
+        let (bottom, text) = effect(pixels, self.provider, area, site)?;
         let text = prose(&text);
         if let Some(name) = self.lookup_mask_body(&text) {
             return Some(name);
         }
         // A wrap can leave just the final glyph and closing bracket on their own line.
         if !text.ends_with("发动后恢") {
-            return self.reread_mask_condition(pixels, area, &text);
+            return self.reread_mask_condition(pixels, area, site, &text);
         }
         let top = bottom.ceil() as i32 + 2;
         let tail = entry_ocr::line(
@@ -470,13 +515,19 @@ impl<'a> ItemReader<'a> {
         self.lookup_mask_body(&format!("{text}{}", prose(&tail)))
     }
 
-    fn reread_mask_condition(self, pixels: Pixels<'_>, area: Rect, text: &str) -> Option<GoalName> {
+    fn reread_mask_condition(
+        self,
+        pixels: Pixels<'_>,
+        area: Rect,
+        site: OcrSite,
+        text: &str,
+    ) -> Option<GoalName> {
         if !text.contains("赋予的痛苦每有") {
             return None;
         }
         // The first OCR pass already boxed this line. Keep the row isolated and
         // give it the card's horizontal padding before running recognition again.
-        let mut lines = entry_ocr::lines(pixels, self.provider, OcrSite::ItemEffect, area)?
+        let mut lines = entry_ocr::lines(pixels, self.provider, site, area)?
             .into_iter()
             .filter_map(|line| {
                 let bounds = line.rect?;
@@ -534,14 +585,17 @@ impl<'a> ItemReader<'a> {
         if heading != "获得面具卡牌" {
             return None;
         }
-        self.mask_body(
+        // The larger receipt card wraps above y=460. Use the same native-size
+        // OCR as mask engravings to retain short trailing digits and glyphs.
+        self.read_mask_body(
             pixels,
             Rect {
-                x: 518,
-                y: 460,
-                w: 272,
-                h: 112,
+                x: 513,
+                y: 410,
+                w: 270,
+                h: 166,
             },
+            OcrSite::MaskEngravingReceipt,
         )
     }
 
@@ -561,7 +615,28 @@ impl<'a> ItemReader<'a> {
         if receipt && bottom < f64::from(area.h - 18) {
             return None;
         }
-        self.lookup_mask_mark(&text, family, receipt)
+        let found = self.lookup_mask_mark(&text, family, receipt);
+        if !receipt || found.is_some() || !text.contains("回合内") {
+            return found;
+        }
+        // A mark icon can swallow the leading duration on the final two lines.
+        // Read it off the card, never infer it from the selected reward.
+        let tail = Rect {
+            x: 551,
+            y: 510,
+            w: 225,
+            h: 64,
+        };
+        let (end, reread) = effect(pixels, self.provider, tail, site)?;
+        let reread = mask_prose(&reread);
+        let duration = reread.chars().next().filter(char::is_ascii_digit)?;
+        let suffix = reread.strip_prefix(duration)?.strip_prefix("回合内")?;
+        let original = mask_prose(&text);
+        let prefix = original.strip_suffix(suffix)?.strip_suffix("回合内")?;
+        if end < f64::from(tail.h - 18) || prefix.ends_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        self.lookup_mask_mark(&reread, family, true)
     }
 
     fn lookup_mask_mark(
@@ -641,6 +716,11 @@ fn mask_prose(text: &str) -> String {
     prose(&text)
         .replace("自身每有1层光之刻印", "每有1层光之刻印")
         .replace("自身每有1层暗之刻印", "每有1层暗之刻印")
+        .replace("光之刻印5赋予己方脆弱3抽取3", "光之刻印5赋予自身脆弱3抽取3")
+        .replace(
+            "本回合内卡牌因效果被丢弃时每有1层暗之刻印即可使伤害量+50%",
+            "本回合内丢弃卡牌时每有1层暗之刻印即可使伤害量+50%",
+        )
 }
 
 fn mask_mark_catalog() -> Vec<(MarkFamily, GoalName, String)> {
@@ -679,7 +759,11 @@ fn one<'a, T: Ord>(dict: &'a BTreeMap<String, BTreeSet<T>>, text: &str) -> Optio
     unique(dict.get(text)?)
 }
 
-fn normalize(text: &str) -> String {
+pub(crate) fn card_names() -> &'static [String] {
+    &TEXT.cards
+}
+
+pub(crate) fn normalize(text: &str) -> String {
     entry_ocr::normalize(text)
         .chars()
         .filter(|ch| !matches!(ch, '\u{200b}'..='\u{200f}'))
@@ -833,6 +917,127 @@ mod tests {
     }
 
     #[test]
+    fn mark_receipt_rereads_the_duration_but_never_guesses_it() {
+        let full = Rect {
+            x: 514,
+            y: 365,
+            w: 284,
+            h: 209,
+        };
+        let last = Rect {
+            x: 551,
+            y: 510,
+            w: 225,
+            h: 64,
+        };
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let effect = "回合内自身攻击卡牌伤害总量提升30%";
+        let catalog = ItemCatalog {
+            mask_marks: vec![(MarkFamily::Dark, "自身增伤".into(), format!("1{effect}"))],
+            ..Default::default()
+        };
+        for (first, second, family, accepted) in [
+            ("", "1", MarkFamily::Dark, true),
+            ("", "", MarkFamily::Dark, false),
+            ("", "2", MarkFamily::Dark, false),
+            ("2", "1", MarkFamily::Dark, false),
+            ("", "1", MarkFamily::Light, false),
+        ] {
+            let provider = ReadsByCrop(vec![
+                (
+                    full,
+                    vec![boxed(
+                        &format!("面具{first}{effect}"),
+                        [10., 150., 200., 199.],
+                    )],
+                ),
+                (
+                    last,
+                    vec![boxed(&format!("{second}{effect}"), [6., 10., 214., 55.])],
+                ),
+            ]);
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(
+                reader.mask_mark(pixels, full, Some(family), true).is_some(),
+                accepted
+            );
+            assert!(
+                reader
+                    .mask_mark(pixels, full, Some(family), false)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn equipment_receipt_requires_the_equipment_heading_and_a_known_item() {
+        let frame = RgbaFrame::new(vec![255; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let mut catalog = ItemCatalog::default();
+        register(
+            &mut catalog.gear,
+            "黑曜石剑",
+            GearName {
+                name: "黑曜石剑".into(),
+                slot: GearSlot::Weapon,
+            },
+        );
+        for (header, name, accepted) in [
+            ("获得装备", "黑曜石剑", true),
+            ("已继承。", "黑曜石剑", true),
+            ("已继承", "黑曜石剑", true),
+            ("已继承。", "未知装备", false),
+            ("获得卡牌", "黑曜石剑", false),
+            ("获得装备", "未知装备", false),
+            ("", "黑曜石剑", false),
+        ] {
+            let provider = ReadsByCrop(vec![
+                (
+                    Rect {
+                        x: 573,
+                        y: 62,
+                        w: 135,
+                        h: 39,
+                    },
+                    vec![boxed(header, [0.; 4])],
+                ),
+                (
+                    if header.starts_with("已继承") {
+                        Rect {
+                            x: 529,
+                            y: 278,
+                            w: 260,
+                            h: 35,
+                        }
+                    } else {
+                        Rect {
+                            x: 566,
+                            y: 170,
+                            w: 198,
+                            h: 35,
+                        }
+                    },
+                    vec![boxed(name, [0.; 4])],
+                ),
+            ]);
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(
+                reader
+                    .equipment_receipt(pixels)
+                    .map(|gear| (gear.slot, gear.name)),
+                accepted.then(|| (GearSlot::Weapon, "黑曜石剑".into()))
+            );
+        }
+    }
+
+    #[test]
     fn memory_refresh_accepts_through_six_remaining() {
         let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
         let pixels = frame.view(Rotation::Normal, None);
@@ -880,6 +1085,53 @@ mod tests {
                 .lookup_mask_body("伤害250%若上回合生成过卡牌则伤害总量提升50%")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn mask_body_receipt_needs_the_heading_and_complete_native_size_effect() {
+        let frame = RgbaFrame::new(vec![255; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let catalog = ItemCatalog {
+            mask_body: vec![(
+                Regex::new(r"^伤害200%死亡烙印1$").unwrap(),
+                "死亡烙印".into(),
+            )],
+            ..Default::default()
+        };
+        for (heading, last, expected) in [
+            ("获得面具卡牌", "死亡烙印1", Some("死亡烙印")),
+            ("获得面具卡牌", "死亡烙印", None),
+            ("刻印完毕", "死亡烙印1", None),
+        ] {
+            let provider = StubOcr(
+                [
+                    (
+                        OcrSite::ItemTitle,
+                        OcrResult::Text(vec![boxed(heading, [0., 0., 160., 32.])]),
+                    ),
+                    (
+                        OcrSite::MaskEngravingReceipt,
+                        OcrResult::Text(vec![
+                            boxed("[唯一]", [90., 75., 160., 95.]),
+                            boxed("伤害200%", [70., 103., 170., 124.]),
+                            boxed(last, [78., 129., 170., 151.]),
+                        ]),
+                    ),
+                ]
+                .into(),
+            );
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(
+                reader
+                    .mask_body_receipt(pixels)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1060,6 +1312,37 @@ mod tests {
             prose("己方主动丢弃安息卡牌时，抽取1张（每回合1次）")
         );
         assert_ne!(prose("攻击卡牌伤害量+30%"), prose("攻击卡牌伤害量+3%"));
+    }
+
+    #[test]
+    fn discard_mark_keeps_the_stack_family_and_percentage() {
+        let printed = "本回合内卡牌因效果被丢弃时，自身每有1层暗之刻印，即可使伤害量+50%";
+        let catalog = mask_prose("本回合内丢弃卡牌时，每有1层暗之刻印，即可使伤害量+50%");
+        assert_eq!(mask_prose(printed), catalog);
+        for (from, to) in [
+            ("暗之", "光之"),
+            ("1层", "2层"),
+            ("50%", "5%"),
+            ("丢弃", "消耗"),
+        ] {
+            assert_ne!(mask_prose(&printed.replace(from, to)), catalog);
+        }
+    }
+
+    #[test]
+    fn mask_self_wording_is_scoped_to_the_exact_light_five_effect() {
+        let expected = mask_prose("赋予消耗，费用增加1；光之刻印5：赋予自身脆弱3，抽取3");
+        let printed = "赋予消耗，费用增加1 光之刻印5：赋予己方脆弱3，抽取3";
+        assert_eq!(mask_prose(printed), expected);
+        for other in ["暗之刻印5：赋予", "光之刻印4：赋予", "赋予"] {
+            assert_ne!(
+                mask_prose(&format!("{other}己方脆弱3，抽取3")),
+                mask_prose(&format!("{other}自身脆弱3，抽取3"))
+            );
+        }
+        for change in [("增加1", "增加2"), ("脆弱3", "脆弱2"), ("抽取3", "抽取2")] {
+            assert_ne!(mask_prose(&printed.replace(change.0, change.1)), expected);
+        }
     }
 
     #[test]

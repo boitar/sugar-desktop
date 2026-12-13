@@ -150,30 +150,37 @@ impl AdbDriver {
 
     async fn package(&mut self) -> DriverResult<Option<String>> {
         self.ensure_device().await?;
-        // IPC capture can continue after the ADB transport drops. Invalidate
-        // before awaiting so a cancelled probe also rechecks the selected serial.
+        // If an external frame deadline cancels the probe, recheck the transport next time.
         self.verified = false;
-        let activity = self
-            .read(
-                &["shell", "-T", "dumpsys", "activity", "activities"],
-                4 * 1024 * 1024,
-            )
-            .await;
-        if let Ok(output) = &activity
-            && let Some(package) = foreground(output, &["topResumedActivity", "mResumedActivity"])
-        {
-            self.verified = true;
-            return Ok(Some(package));
+        let mut online = false;
+        let mut failure = None;
+        for (section, limit) in [("displays", 256 * 1024), ("windows", 4 * 1024 * 1024)] {
+            match self
+                .read(&["shell", "-T", "dumpsys", "window", section], limit)
+                .await
+            {
+                Ok(output) => {
+                    online = true;
+                    // A resumed activity may be under a system overlay or in transition.
+                    // Only a focused window authorizes input. Try the legacy section
+                    // if the newer command omitted the field entirely.
+                    let package = match window_focus(&output) {
+                        WindowFocus::Missing => continue,
+                        WindowFocus::Uncertain => None,
+                        WindowFocus::Package(package) => Some(package),
+                    };
+                    self.verified = true;
+                    return Ok(package);
+                }
+                Err(error) => failure = Some(error),
+            }
         }
-
-        let output = self
-            .read(
-                &["shell", "-T", "dumpsys", "window", "windows"],
-                4 * 1024 * 1024,
-            )
-            .await?;
-        self.verified = true;
-        Ok(foreground(&output, &["mCurrentFocus", "mFocusedApp"]))
+        self.verified = online;
+        if online {
+            Ok(None)
+        } else {
+            Err(failure.expect("at least one foreground probe"))
+        }
     }
 
     fn allow_input(&self) -> DriverResult<()> {
@@ -554,40 +561,46 @@ fn decode_png(encoded: Vec<u8>) -> DriverResult<RgbaFrame> {
         .map_err(|_| DriverError::InvalidFrame(PNG_FORMAT))
 }
 
-fn foreground(output: &[u8], keys: &[&str]) -> Option<String> {
-    let text = std::str::from_utf8(output).ok()?;
-    for key in keys {
-        let packages = text
-            .lines()
-            .filter_map(|line| {
-                let (name, value) = line.trim_start().split_once([':', '='])?;
-                if name.trim_end() != *key {
-                    return None;
-                }
-                value.split_whitespace().find_map(|token| {
-                    let (package, class) = token.split_once('/')?;
-                    if class.is_empty()
-                        || package.is_empty()
-                        || !package.split('.').all(|part| {
-                            let mut bytes = part.bytes();
-                            bytes
-                                .next()
-                                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
-                                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                        })
-                    {
-                        return None;
-                    }
-                    Some(package)
-                })
-            })
-            .collect::<std::collections::BTreeSet<_>>();
-        if !packages.is_empty() {
-            return (packages.len() == 1)
-                .then(|| packages.into_iter().next().expect("one package").to_owned());
+#[derive(Debug, PartialEq, Eq)]
+enum WindowFocus {
+    Missing,
+    Uncertain,
+    Package(String),
+}
+
+fn window_focus(output: &[u8]) -> WindowFocus {
+    let text = String::from_utf8_lossy(output);
+    let reports = text.lines().filter_map(|line| {
+        let (name, value) = line.trim_start().split_once([':', '='])?;
+        (name.trim_end() == "mCurrentFocus").then_some(value)
+    });
+    let mut focused = None;
+    for report in reports {
+        let package = report.split_whitespace().find_map(|token| {
+            let (package, class) = token.split_once('/')?;
+            (!class.is_empty()
+                && package.split('.').all(|part| {
+                    let mut bytes = part.bytes();
+                    bytes
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                        && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                }))
+            .then_some(package)
+        });
+        let Some(package) = package else {
+            return WindowFocus::Uncertain;
+        };
+        if focused
+            .replace(package)
+            .is_some_and(|previous| previous != package)
+        {
+            return WindowFocus::Uncertain;
         }
     }
-    None
+    focused.map_or(WindowFocus::Missing, |package| {
+        WindowFocus::Package(package.to_owned())
+    })
 }
 
 #[cfg(test)]
@@ -689,31 +702,44 @@ mod tests {
     }
 
     #[test]
-    fn foreground_requires_unique_resumed_identity() {
-        let keys = ["topResumedActivity", "mResumedActivity"];
+    fn foreground_requires_a_focused_window_not_a_resumed_activity() {
         assert_eq!(
-            foreground(b"mResumedActivity: ActivityRecord{123 u0 com.old/.Old t3}\n  topResumedActivity=ActivityRecord{234 u0 com.active/.Current t2}\n", &keys).as_deref(),
-            Some("com.active"),
+            window_focus(b"mResumedActivity: ActivityRecord{123 u0 com.old/.Old t3}\n topResumedActivity=ActivityRecord{234 u0 com.tencent.czn/.Current t2}\n"),
+            WindowFocus::Missing,
         );
         assert_eq!(
-            foreground(b"mResumedActivity: ActivityRecord{123 u0 com.one/.First t3}\n  mResumedActivity: ActivityRecord{234 u0 com.two/.Second t2}\n", &keys),
-            None,
+            window_focus(b"mCurrentFocus=Window{12 u0 com.other/.Current}\n topResumedActivity=ActivityRecord{234 u0 com.tencent.czn/.Old t2}\n"),
+            WindowFocus::Package("com.other".into()),
         );
         assert_eq!(
-            foreground(
-                b"mCurrentFocus=Window{21 u0 com.active/com.active.Scene}\n",
-                &["mCurrentFocus"]
-            )
-            .as_deref(),
-            Some("com.active")
+            window_focus(b"mCurrentFocus=Window{21 u0 com.active/com.active.Scene}\n"),
+            WindowFocus::Package("com.active".into())
         );
         assert_eq!(
-            foreground(
-                b"mCurrentFocus=null\nmFocusedApp=null\n",
-                &["mCurrentFocus", "mFocusedApp"]
+            window_focus(
+                b"mCurrentFocus=null\nmFocusedApp=ActivityRecord{a u0 com.tencent.czn/.Main}"
             ),
-            None
+            WindowFocus::Uncertain
         );
+        assert_eq!(
+            window_focus(b"mCurrentFocus=Window{a u0 NotificationShade}\nmFocusedApp=ActivityRecord{a u0 com.tencent.czn/.Main}"),
+            WindowFocus::Uncertain
+        );
+    }
+
+    #[test]
+    fn lightweight_display_probe_tolerates_non_utf8_noise_but_not_invalid_or_ambiguous_packages() {
+        assert_eq!(
+            window_focus(
+                b"title=\xff\n mCurrentFocus=Window{ab u0 com.tencent.czn/.Main title=\xfe}\n"
+            ),
+            WindowFocus::Package("com.tencent.czn".into())
+        );
+        assert_eq!(
+            window_focus(b" mCurrentFocus=Window{ab u0 com.tencent.\xffczn/.Main}"),
+            WindowFocus::Uncertain
+        );
+        assert_eq!(window_focus(b"mCurrentFocus=Window{a u0 com.tencent.czn/.Main}\nmCurrentFocus=Window{b u0 another.app/.Other}"), WindowFocus::Uncertain);
     }
 
     #[test]

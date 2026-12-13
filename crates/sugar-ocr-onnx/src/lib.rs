@@ -22,8 +22,8 @@ use cache::OcrCache;
 pub use cache::OcrCacheStats;
 use models::VerifiedModels;
 pub use models::{
-    CheckedFile, DETECTOR_FILE, DICTIONARY_FILE, ModelConfig, ModelHashes, RECOGNIZER_FILE,
-    RUNTIME_FILE,
+    CN_TINY_R3_SHA256, CheckedFile, DETECTOR_FILE, DICTIONARY_FILE, ModelConfig, ModelHashes,
+    RECOGNIZER_FILE, RUNTIME_FILE,
 };
 use pipeline::{
     ImageTensor, MIN_CONFIDENCE, TextBox, decode_ctc, detector_boxes, detector_tensor,
@@ -112,13 +112,10 @@ impl LocalOcr {
     }
 
     pub fn backend_name(&self) -> Option<&'static str> {
-        self.backend.as_ref().ok().map(|pipeline| {
-            if pipeline.borrow().directml {
-                "DirectML"
-            } else {
-                "CPU"
-            }
-        })
+        self.backend
+            .as_ref()
+            .ok()
+            .map(|p| p.borrow().execution.name())
     }
 
     pub fn cache_stats(&self) -> OcrCacheStats {
@@ -230,13 +227,64 @@ fn initialize_runtime(path: PathBuf, sha256: [u8; 32]) -> Result<(), OcrUnavaila
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Execution {
+    Cpu,
+    DirectMl,
+    DirectMlDetector,
+}
+
+impl Execution {
+    fn select(gpu: bool, cn_tiny_r3: bool) -> Self {
+        if !gpu {
+            Self::Cpu
+        } else if cn_tiny_r3 {
+            // Tiny sees many different widths. On DirectML, widths other than
+            // the first can be much slower. Keep detection on the GPU.
+            Self::DirectMlDetector
+        } else {
+            Self::DirectMl
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "CPU",
+            Self::DirectMl => "DirectML",
+            Self::DirectMlDetector => "DirectML + CPU",
+        }
+    }
+
+    fn open<T, E>(
+        self,
+        detector: impl Fn(bool) -> Result<T, E>,
+        recognizer: impl Fn(bool, usize) -> Result<T, E>,
+    ) -> Result<(T, T, Self), E> {
+        let cpu = || Ok((detector(false)?, recognizer(false, 2)?, Self::Cpu));
+        if self == Self::Cpu {
+            return cpu();
+        }
+        let gpu = || -> Result<_, E> {
+            let detector = detector(true)?;
+            if self == Self::DirectMlDetector
+                && let Ok(recognizer) = recognizer(false, 1)
+            {
+                return Ok((detector, recognizer, Self::DirectMlDetector));
+            }
+            Ok((detector, recognizer(true, 2)?, Self::DirectMl))
+        };
+        gpu().or_else(|_| cpu())
+    }
+}
+
 struct Pipeline {
     detector: Session,
     recognizer: Session,
     detector_dims: ImageShape,
     recognizer_dims: ImageShape,
     dictionary: Vec<String>,
-    directml: bool,
+    execution: Execution,
+    cn_tiny_r3: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -296,22 +344,13 @@ impl Pipeline {
         if !prefer_gpu {
             initialize_runtime(runtime_path, config.runtime.sha256)?;
         }
-        let sessions = |directml| -> Result<_, OcrUnavailable> {
-            Ok((
-                Self::session(&detector, directml)?,
-                Self::session(&recognizer, directml)?,
-                directml,
-            ))
-        };
         // The DirectML runtime also contains the CPU provider, so a failed GPU
         // setup does not attempt to replace the process-global runtime.
-        let (detector, recognizer, directml) = sessions(prefer_gpu).or_else(|error| {
-            if prefer_gpu {
-                sessions(false)
-            } else {
-                Err(error)
-            }
-        })?;
+        let cn_tiny_r3 = config.uses_cn_tiny_r3();
+        let (detector, recognizer, execution) = Execution::select(prefer_gpu, cn_tiny_r3).open(
+            |gpu| Self::session(&detector, gpu, 2),
+            |gpu, threads| Self::session(&recognizer, gpu, threads),
+        )?;
         let detector_dims = ImageShape::read(&detector, "detector")?;
         let recognizer_dims = ImageShape::read(&recognizer, "recognizer")?;
         Ok(Self {
@@ -320,15 +359,17 @@ impl Pipeline {
             detector_dims,
             recognizer_dims,
             dictionary,
-            directml,
+            execution,
+            cn_tiny_r3,
         })
     }
 
-    fn session(bytes: &[u8], directml: bool) -> Result<Session, OcrUnavailable> {
+    fn session(bytes: &[u8], directml: bool, threads: usize) -> Result<Session, OcrUnavailable> {
         (|| {
             let mut session = Session::builder()?
                 .with_no_environment_execution_providers()?
-                .with_intra_threads(2)?;
+                .with_intra_threads(threads)?
+                .with_intra_op_spinning(false)?;
             if directml {
                 let provider = ort::ep::DirectML::default().with_performance_preference(
                     ort::ep::directml::PerformancePreference::HighPerformance,
@@ -364,12 +405,32 @@ impl Pipeline {
         Ok(read(shape, tensor))
     }
 
+    fn read_line(
+        &mut self,
+        image: &image::RgbImage,
+        region: TextBox,
+    ) -> Result<Option<String>, OcrUnavailable> {
+        let input = recognizer_tensor(
+            image,
+            region,
+            self.recognizer_dims.width,
+            self.recognizer_dims.height.unwrap_or(48),
+        );
+        let line = Self::decode(&mut self.recognizer, input, "recognizer", |shape, data| {
+            decode_ctc(shape, data, &self.dictionary)
+        })?;
+        Ok(line.and_then(|(text, score)| {
+            (score >= MIN_CONFIDENCE && !text.trim().is_empty()).then_some(text)
+        }))
+    }
+
     fn recognize(
         &mut self,
         site: OcrSite,
         crop: Crop<'_>,
     ) -> Result<Option<OcrResult>, OcrUnavailable> {
         let prepared = site_image(site, crop);
+        // The installed CN recognizer accepts a few additional fixed, one-line crops.
         let single_line = matches!(
             site,
             OcrSite::AffixTag
@@ -378,14 +439,10 @@ impl Pipeline {
                 | OcrSite::Difficulty
                 | OcrSite::DestinyTitle
                 | OcrSite::ItemTitle
-        );
+        ) || self.cn_tiny_r3
+            && matches!(site, OcrSite::EventHeader | OcrSite::ShopFreeRefreshCount);
         let boxes = if single_line {
-            vec![TextBox {
-                left: 0,
-                top: 0,
-                right: prepared.width(),
-                bottom: prepared.height(),
-            }]
+            vec![TextBox::full(&prepared)]
         } else {
             let input = detector_tensor(
                 &prepared,
@@ -399,25 +456,24 @@ impl Pipeline {
         };
         let mut lines = Vec::new();
         for region in boxes {
-            let input = recognizer_tensor(
-                &prepared,
-                region,
-                self.recognizer_dims.width,
-                self.recognizer_dims.height.unwrap_or(48),
-            );
-            let line = Self::decode(&mut self.recognizer, input, "recognizer", |shape, data| {
-                decode_ctc(shape, data, &self.dictionary)
-            })?;
-
-            if let Some((text, score)) = line
-                && score >= MIN_CONFIDENCE
-                && !text.trim().is_empty()
-            {
+            if let Some(text) = self.read_line(&prepared, region)? {
                 lines.push(OcrLine {
                     text,
                     rect: (!single_line).then(|| region.crop_local(&prepared, crop)),
                 });
             }
+        }
+        if site == OcrSite::MemoryRefreshCount
+            && let [line] = lines.as_slice()
+            && !line.text.contains('/')
+        {
+            return Ok(pipeline::ratio::retry(
+                &line.text,
+                crop,
+                pipeline::ratio::COUNT_DIGITS,
+                |image, region| self.read_line(image, region),
+            )?
+            .map(|(value, _)| OcrResult::Number(value)));
         }
         Ok(site_result(site, lines))
     }
@@ -433,6 +489,64 @@ mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
     use sugar_vision::{Rect, RgbaFrame, Rotation};
+
+    #[test]
+    fn hybrid_backend_falls_back_without_opening_the_same_detector_twice() {
+        use Execution::{Cpu, DirectMl, DirectMlDetector};
+        for (fail_gpu_detector, fail_hybrid_recognizer, fail_gpu_recognizer, expected, calls) in [
+            (
+                false,
+                false,
+                false,
+                DirectMlDetector,
+                vec!["det-gpu", "rec-cpu-1"],
+            ),
+            (
+                false,
+                true,
+                false,
+                DirectMl,
+                vec!["det-gpu", "rec-cpu-1", "rec-gpu"],
+            ),
+            (
+                true,
+                false,
+                false,
+                Cpu,
+                vec!["det-gpu", "det-cpu", "rec-cpu-2"],
+            ),
+            (
+                false,
+                true,
+                true,
+                Cpu,
+                vec!["det-gpu", "rec-cpu-1", "rec-gpu", "det-cpu", "rec-cpu-2"],
+            ),
+        ] {
+            let seen = RefCell::new(Vec::new());
+            let (_, _, actual) = DirectMlDetector
+                .open(
+                    |gpu| {
+                        seen.borrow_mut()
+                            .push(if gpu { "det-gpu" } else { "det-cpu" });
+                        (!gpu || !fail_gpu_detector).then_some(()).ok_or(())
+                    },
+                    |gpu, threads| {
+                        let (name, fail) = match (gpu, threads) {
+                            (true, 2) => ("rec-gpu", fail_gpu_recognizer),
+                            (false, 1) => ("rec-cpu-1", fail_hybrid_recognizer),
+                            (false, 2) => ("rec-cpu-2", false),
+                            other => panic!("unexpected session {other:?}"),
+                        };
+                        seen.borrow_mut().push(name);
+                        (!fail).then_some(()).ok_or(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(seen.into_inner(), calls);
+        }
+    }
 
     #[test]
     fn unavailable_model_is_safe_for_all_provider_calls() {

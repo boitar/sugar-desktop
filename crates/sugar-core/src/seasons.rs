@@ -48,6 +48,26 @@ pub struct SeasonConfig {
     pub s5: S5Config,
 }
 
+impl SeasonConfig {
+    pub(crate) fn s1_events(&self) -> bool {
+        self.season == Season::S1 || self.event_season == Season::S1
+    }
+
+    pub(crate) fn final_shop_takeover(&self) -> bool {
+        self.season == Season::S5 && self.s5.pause_qualified_final_shop
+    }
+
+    pub(crate) fn desire_preferences(&self) -> bool {
+        use crate::season_s4::DesireTarget;
+        self.season == Season::S4
+            && match &self.s4.target {
+                DesireTarget::Types(kinds) => !kinds.is_empty(),
+                DesireTarget::Named { .. } | DesireTarget::Composition { .. } => true,
+                DesireTarget::None => false,
+            }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SeasonOption {
     pub engraving_direct: bool,
@@ -144,9 +164,20 @@ pub struct SeasonState {
     pub s4: S4,
     pub s5: S5,
     active: Season,
+    s1_events: bool,
 }
 
 impl SeasonState {
+    fn plugin(&mut self, season: Season) -> Option<&mut dyn SeasonPlugin> {
+        match season {
+            Season::S1 => Some(&mut self.s1),
+            Season::S3 => Some(&mut self.s3),
+            Season::S4 => Some(&mut self.s4),
+            Season::S5 => Some(&mut self.s5),
+            Season::Unspecified => None,
+        }
+    }
+
     pub fn observe(&mut self, ctx: &RuleContext, cfg: &SeasonConfig, ev: &SeasonEvidence) {
         if !ctx.frame.is_complete()
             || ctx.frame.flags.network_retry
@@ -154,16 +185,28 @@ impl SeasonState {
         {
             return;
         }
+        // S1 events can change independently of the equipped season.
         if self.active != cfg.season || ctx.frame.page == PageId::Formation {
             *self = Self {
                 active: cfg.season,
+                s1_events: cfg.s1_events(),
                 ..Self::default()
             };
+        } else if self.s1_events != cfg.s1_events() {
+            self.s1 = S1::default();
+            self.s1_events = cfg.s1_events();
         }
-        self.s1.observe(ctx, ev);
-        self.s3.observe(ctx, ev);
+        if self.s1_events {
+            self.s1.observe(ctx, ev);
+        }
+        if cfg.season == Season::S3 {
+            self.s3.observe(ctx, ev);
+        }
+        // A visible desire receipt must still close even without an active S4 goal.
         self.s4.observe(ctx, ev);
-        self.s5.observe(ctx, ev);
+        if cfg.season == Season::S5 {
+            self.s5.observe(ctx, ev);
+        }
     }
 
     pub fn configure_route(
@@ -175,12 +218,8 @@ impl SeasonState {
         rules: &mut RouteConfig,
         route: &mut RouteObservation,
     ) {
-        match cfg.season {
-            Season::S1 => self.s1.configure_route(ctx, cfg, ev, ledger, rules, route),
-            Season::S3 => self.s3.configure_route(ctx, cfg, ev, ledger, rules, route),
-            Season::S4 => self.s4.configure_route(ctx, cfg, ev, ledger, rules, route),
-            Season::S5 => self.s5.configure_route(ctx, cfg, ev, ledger, rules, route),
-            Season::Unspecified => {}
+        if let Some(plugin) = self.plugin(cfg.season) {
+            plugin.configure_route(ctx, cfg, ev, ledger, rules, route);
         }
         // Taboo tunnels can belong to the map's event pack rather than the equipped season.
         if cfg.event_season == Season::S1 && cfg.season != Season::S1 {
@@ -201,7 +240,6 @@ impl SeasonState {
         }
         match ctx.frame.page {
             PageId::ExpandedMap => return self.s1.decide(ctx, cfg, ev, ledger, tx),
-            PageId::BossChoice => return self.s5.decide(ctx, cfg, ev, ledger, tx),
             PageId::DesireReward => return self.s4.decide(ctx, cfg, ev, ledger, tx),
             _ => {}
         }
@@ -212,16 +250,7 @@ impl SeasonState {
         {
             return Some(decision);
         }
-        match cfg.season {
-            Season::S1 => self.s1.decide(ctx, cfg, ev, ledger, tx),
-            Season::S3 => self.s3.decide(ctx, cfg, ev, ledger, tx),
-            Season::S4 => self.s4.decide(ctx, cfg, ev, ledger, tx),
-            Season::S5 => self.s5.decide(ctx, cfg, ev, ledger, tx),
-            Season::Unspecified if cfg.event_season == Season::S1 => {
-                self.s1.decide(ctx, cfg, ev, ledger, tx)
-            }
-            Season::Unspecified => None,
-        }
+        self.plugin(cfg.season)?.decide(ctx, cfg, ev, ledger, tx)
     }
 
     pub fn acknowledge(&mut self, action: ActionTag) {

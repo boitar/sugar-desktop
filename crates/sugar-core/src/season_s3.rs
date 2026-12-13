@@ -1,11 +1,12 @@
 //! S3 progression gates, octopus priorities and service timing.
 use crate::{
     GearSlot, GoalKind, GoalLedger, PageId, PauseReason, RuleContext, RuleDecision, TransactionId,
-    reward_flow::RewardPlan,
-    route_events::OpeningPolicy,
+    reward_flow::{GATE_RECHECK_MS, RewardPlan},
+    route_events::{OpeningPolicy, waypoint_reward_page},
     route_handlers::{RouteConfig, RouteObservation},
     route_map::{
-        FloorProgress, RewardWeights, RouteNode, RouteOrderMode, RouteWeights, S3RewardPriority,
+        FloorProgress, RewardWeights, RouteNode, RouteOrderMode, RouteWeightSource, RouteWeights,
+        S3RewardPriority,
     },
     seasons::{SeasonConfig, SeasonEvidence, SeasonPlugin},
 };
@@ -30,6 +31,18 @@ pub enum S3Stage {
     Mask,
     #[default]
     Finish,
+}
+impl S3Stage {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::PrepareOctopus => "备章鱼位刻印",
+            Self::HuntOctopus => "追章鱼",
+            Self::ShopAndHunt => "补刻印兼找章鱼",
+            Self::Engraving => "补装备刻印",
+            Self::Mask => "补面具",
+            Self::Finish => "达标收尾",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum S3RouteStyle {
@@ -65,6 +78,7 @@ pub struct S3Config {
     pub route_style: S3RouteStyle,
     pub route_order: Vec<RouteNode>,
     pub stage_routes: BTreeMap<S3Stage, Vec<RouteNode>>,
+    pub stage_weights: BTreeMap<S3Stage, [u8; 8]>,
     pub target_reward_priority: bool,
     pub gear_first: S3ShopOrder,
     pub removal: S3ServiceTiming,
@@ -72,9 +86,6 @@ pub struct S3Config {
     pub first_floor_gate: S3Gate,
     pub waypoint_gate: S3Gate,
     pub waypoint_octopus_exception: bool,
-    pub first_floor_octopus: bool,
-    pub octopus_retry: bool,
-    pub safe_octopus_exit: bool,
     pub pause_after_qualified: bool,
     pub prefer_engraving_events: bool,
     pub opening_messenger_first: bool,
@@ -86,26 +97,37 @@ pub struct S3Evidence {
     pub waypoint_started: Option<u64>,
     pub waypoint_reward_verified: Option<bool>,
     pub octopus_seen: Option<bool>,
-    pub octopus_retry_needed: bool,
+    pub watch_first_floor_octopus: bool,
     pub floor1_end_shop: bool,
-    pub before_boss_shop: bool,
     pub legal_shop_target: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetryGate {
+    FirstFloor,
+    SecondWaypoint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GateReview {
+    Waiting(RetryGate, u64),
+    Inconclusive(RetryGate),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct S3 {
     waypoint_seen: Option<u64>,
     waypoint_ordinal: u8,
-    waypoint_pending: bool,
-    waypoint_reward: Option<bool>,
+    // None outside the second waypoint; a story transition alone is not its reward.
+    second_reward: Option<bool>,
     second_waypoint_cleared: bool,
     returned_from_shop: bool,
     seen_octopus: bool,
     shop_gate_checked: bool,
     shop_gate_arrival: bool,
-    boss_shop_arrival: bool,
     shop_return: bool,
-    route_abort: bool,
+    review: Option<GateReview>,
+    route_abort: Option<RetryGate>,
     goal_paused: bool,
     last: Option<PageId>,
 }
@@ -118,26 +140,43 @@ pub enum GateOutcome {
 }
 
 impl S3 {
+    fn gate_page(page: PageId) -> bool {
+        matches!(page, PageId::Route | PageId::Safety)
+    }
+
     pub fn observe(&mut self, ctx: &RuleContext, ev: &SeasonEvidence) {
         let s3 = &ev.s3;
         if let Some(visit) = s3.waypoint_started
-            && self.waypoint_seen != Some(visit)
+            && self.waypoint_ordinal < 2
+            && self.waypoint_seen.is_none_or(|seen| visit > seen)
         {
             self.waypoint_seen = Some(visit);
-            self.waypoint_pending = true;
-            self.waypoint_ordinal = self.waypoint_ordinal.saturating_add(1);
-            self.waypoint_reward = None;
+            self.waypoint_ordinal += 1;
+            self.second_reward = (self.waypoint_ordinal == 2).then_some(false);
         }
-        if self.waypoint_pending && s3.waypoint_reward_verified.is_some() {
-            self.waypoint_reward = s3.waypoint_reward_verified;
+        if let Some(verified) = &mut self.second_reward
+            && s3
+                .waypoint_started
+                .is_none_or(|visit| Some(visit) == self.waypoint_seen)
+        {
+            // Either gate page can separate the story from its reward. While navigation
+            // is held, accept only the immediate, non-shop equipment screen.
+            let late_reward = self.last.is_some_and(Self::gate_page)
+                && waypoint_reward_page(ctx.frame)
+                && matches!(self.review, Some(GateReview::Waiting(RetryGate::SecondWaypoint, since))
+                    if ctx.now_ms.saturating_sub(since) < GATE_RECHECK_MS);
+            *verified |= s3.waypoint_reward_verified == Some(true) || late_reward;
+        }
+        if !Self::gate_page(ctx.frame.page)
+            && matches!(self.review, Some(GateReview::Inconclusive(_)))
+        {
+            self.review = None;
         }
         self.seen_octopus |= s3.octopus_seen == Some(true);
         if ctx.frame.page == PageId::Shop {
             self.shop_gate_arrival |= s3.floor1_end_shop;
-            self.boss_shop_arrival |= s3.before_boss_shop;
         }
-        self.shop_return = matches!(ctx.frame.page, PageId::Route | PageId::Safety)
-            && self.last == Some(PageId::Shop)
+        self.shop_return = Self::gate_page(ctx.frame.page) && self.last == Some(PageId::Shop)
             || self.shop_return && ctx.frame.page == PageId::Safety;
         if ctx.frame.page == PageId::Safety && self.shop_return {
             self.returned_from_shop = self.second_waypoint_cleared;
@@ -148,7 +187,13 @@ impl S3 {
     }
 
     pub fn abort_ready(&self) -> bool {
+        self.route_abort.is_some()
+    }
+    pub(crate) fn retry_gate(&self) -> Option<RetryGate> {
         self.route_abort
+    }
+    pub(crate) fn review(&self) -> Option<GateReview> {
+        self.review
     }
     pub fn second_waypoint_cleared(&self) -> bool {
         self.second_waypoint_cleared
@@ -285,51 +330,19 @@ impl S3 {
         })
     }
 
-    fn reserve(ledger: &GoalLedger, slot: GearSlot, known: bool) -> bool {
-        let (Some(mark), Some(gear)) = (
-            ledger.live(GoalKind::Engraving),
-            ledger.live(GoalKind::Gear(slot)),
-        ) else {
-            return false;
-        };
-        if !known
-            || ledger
-                .slot_engraving(slot)
-                .is_some_and(|name| mark.item.accepted().contains(name))
-        {
-            return false;
-        }
-        let free = GearSlot::ALL
-            .into_iter()
-            .filter(|&other| {
-                other != slot
-                    && ledger
-                        .slot_engraving(other)
-                        .is_none_or(|name| !mark.item.accepted().contains(name))
-                    && ledger
-                        .item(GoalKind::Gear(other))
-                        .is_none_or(|body| body.remaining() != 0)
-            })
-            .count() as u32;
-        mark.item.required_remaining() > free
-            || !gear.item.required() && mark.item.remaining() > free
-    }
-
-    pub fn stage(&self, cfg: &SeasonConfig, ev: &SeasonEvidence, ledger: &GoalLedger) -> S3Stage {
+    pub fn stage(&self, _cfg: &SeasonConfig, ev: &SeasonEvidence, ledger: &GoalLedger) -> S3Stage {
         let hunting = self.hunting(ledger);
-        let gear = ledger.wants(GoalKind::Engraving, None);
+        let gear = !ledger.engraving_route_targets().is_empty();
         if hunting
             && GearSlot::ALL.into_iter().any(|slot| {
-                Self::octopus_slot(ledger, slot)
-                    && ledger.wants(GoalKind::Gear(slot), None)
-                    && !Self::reserve(
-                        ledger,
-                        slot,
-                        ev.s3.progress_known && !ledger.progress_unknown(),
-                    )
+                ledger
+                    .gear_targets(slot)
+                    .iter()
+                    .any(|n| OCTOPUS.contains(&n.as_str()))
+                    && !ledger.mark_reserved(slot)
             })
         {
-            let early_hunt = cfg.s3.first_floor_octopus
+            let early_hunt = ev.s3.watch_first_floor_octopus
                 && ev.floor.is_none_or(|floor| floor < FloorProgress::Second);
             if gear && strict_remaining(ledger) > 0 && !early_hunt {
                 S3Stage::ShopAndHunt
@@ -379,7 +392,11 @@ impl S3 {
         }
         let mask_missing =
             ledger.wants(GoalKind::Mask, None) || ledger.wants(GoalKind::MaskEngraving, None);
-        let shop_useful = self.removal_allowed(cfg, ledger) || ev.s3.legal_shop_target;
+        let shop_useful = self.removal_allowed(cfg, ledger)
+            || ev.s3.legal_shop_target
+            || ledger.wants(GoalKind::Engraving, None)
+            || ledger.wants(GoalKind::Card, None)
+            || ledger.needs_gear();
         let base = default_order(stage, mask_missing, shop_useful);
         let mut order = chosen.cloned().unwrap_or_default();
         for kind in base {
@@ -402,6 +419,27 @@ impl S3 {
         Some((RouteWeights(weights), chosen.map(Vec::as_slice)))
     }
 
+    // An inconclusive read may delay a route action, never manufacture a failed goal.
+    fn resolve(&mut self, gate: RetryGate, outcome: GateOutcome, now: u64) -> bool {
+        if outcome == GateOutcome::Unknown {
+            let since = match self.review {
+                Some(GateReview::Waiting(active, since)) if gate == active => since,
+                _ => now,
+            };
+            if now.saturating_sub(since) < GATE_RECHECK_MS {
+                self.review = Some(GateReview::Waiting(gate, since));
+                return false;
+            }
+            self.review = Some(GateReview::Inconclusive(gate));
+        } else {
+            self.review = None;
+            if outcome == GateOutcome::Retry {
+                self.route_abort.get_or_insert(gate);
+            }
+        }
+        true
+    }
+
     fn update_gates(
         &mut self,
         ctx: &RuleContext,
@@ -409,44 +447,32 @@ impl S3 {
         ev: &SeasonEvidence,
         ledger: &GoalLedger,
     ) {
-        if ev.escaping || ev.blocked_transaction {
+        if ev.escaping || self.abort_ready() || !Self::gate_page(ctx.frame.page) {
             return;
         }
-        if ctx.frame.page == PageId::Route
-            && cfg.s3.octopus_retry
-            && ev.s3.octopus_retry_needed
-            && (!cfg.s3.safe_octopus_exit || self.waypoint_pending)
-        {
-            self.route_abort = true;
+        if let Some(verified) = self.second_reward {
+            let outcome = if verified {
+                self.gate(cfg, ev, ledger, true)
+                    .unwrap_or(GateOutcome::Continue)
+            } else {
+                GateOutcome::Unknown
+            };
+            if !self.resolve(RetryGate::SecondWaypoint, outcome, ctx.now_ms) {
+                return;
+            }
+            self.second_reward = None;
+            // Timing of services follows the verified waypoint, not an assumed mark count.
+            self.second_waypoint_cleared = verified && !self.abort_ready();
         }
-        if ctx.frame.page == PageId::Route && self.waypoint_pending {
-            self.waypoint_pending = false;
-            if self.waypoint_ordinal == 2
-                && self.waypoint_reward == Some(true)
-                && ev.s3.progress_known
-                && !ledger.progress_unknown()
-            {
-                if self.gate(cfg, ev, ledger, true) == Some(GateOutcome::Retry) {
-                    self.route_abort = true;
-                } else {
-                    self.second_waypoint_cleared = true;
-                }
+        if self.shop_gate_arrival && !self.shop_gate_checked && !self.abort_ready() {
+            let outcome = self
+                .gate(cfg, ev, ledger, false)
+                .unwrap_or(GateOutcome::Continue);
+            if !self.resolve(RetryGate::FirstFloor, outcome, ctx.now_ms) {
+                return;
             }
-        }
-        if self.shop_return {
-            if self.shop_gate_arrival && !self.shop_gate_checked {
-                self.shop_gate_checked = true;
-                self.route_abort |= self.gate(cfg, ev, ledger, false) == Some(GateOutcome::Retry);
-                self.shop_gate_arrival = false;
-            }
-            if self.boss_shop_arrival && cfg.s3.safe_octopus_exit {
-                self.route_abort |= cfg.s3.octopus_retry && ev.s3.octopus_retry_needed
-                    || cfg.s3.first_floor_octopus
-                        && ev.floor.is_some_and(|floor| floor < FloorProgress::Second)
-                        && self.hunting(ledger)
-                        && ev.s3.octopus_seen == Some(false);
-            }
-            self.boss_shop_arrival = false;
+            self.shop_gate_checked = true;
+            self.shop_gate_arrival = false;
         }
     }
 }
@@ -473,11 +499,51 @@ impl SeasonPlugin for S3 {
         rules.shop.gear_first = self.gear_order(cfg, ledger);
         rules.shop.removal_allowed &= self.removal_allowed(cfg, ledger);
         route.safety.meditation_allowed &= self.meditation_allowed(cfg, ledger);
-        if self.route_abort {
+        if self.abort_ready() {
             route.map_signals.must_leave = true;
             route.safety.boss_shop_checkpoint_exit = true;
         }
-        let order = if let Some((weights, order)) = self.weights(cfg, ev, ledger) {
+        let stage = self.stage(cfg, ev, ledger);
+        if stage == S3Stage::PrepareOctopus {
+            route.map_signals.fulfilled_reward_note = Some("先给章鱼装备所在部位垫必达刻印。");
+        } else if self.hunting(ledger)
+            && GearSlot::ALL.into_iter().any(|s| {
+                ledger.has_target_mark(s)
+                    && !ledger.mark_reserved(s)
+                    && ledger
+                        .gear_targets(s)
+                        .iter()
+                        .any(|n| OCTOPUS.contains(&n.as_str()))
+            })
+        {
+            route.map_signals.fulfilled_reward_note = Some("刻印已准备好，接下来找章鱼装备。");
+        }
+        if stage == S3Stage::Finish
+            && ledger
+                .item(GoalKind::Engraving)
+                .is_some_and(|m| m.remaining() == 0)
+            && ledger.progress_known(GoalKind::Engraving)
+            && GearSlot::ALL
+                .into_iter()
+                .any(|s| ledger.item(GoalKind::Gear(s)).is_some())
+            && GearSlot::ALL.into_iter().all(|s| {
+                let kind = GoalKind::Gear(s);
+                ledger.progress_known(kind)
+                    && ledger.item(kind).is_none_or(|g| g.remaining() == 0)
+                    && ledger.gear_targets(s).is_empty()
+            })
+        {
+            route.map_signals.fulfilled_reward_note = Some("装备和刻印都已达标，不再为它们绕路。");
+        }
+        let stage_weights = cfg.s3.stage_weights.get(&stage);
+        let order = if cfg.s3.route_style == S3RouteStyle::Stages
+            && let Some(&weights) = stage_weights
+        {
+            route
+                .map_signals
+                .set_custom_weights(RouteWeightSource::Stage(stage), weights);
+            &[][..]
+        } else if let Some((weights, order)) = self.weights(cfg, ev, ledger) {
             route.map_signals.override_weights = Some(weights);
             order.unwrap_or_default()
         } else {
@@ -493,8 +559,18 @@ impl SeasonPlugin for S3 {
         {
             let body_needed = ledger.wants(GoalKind::Mask, None);
             let mark_needed = !body_needed && ledger.wants(GoalKind::MaskEngraving, None);
-            let gear = ledger.live(GoalKind::Engraving);
-            let pending = gear.as_ref().map_or(&[][..], |need| need.item.pending());
+            if !mark_needed
+                && route.map_signals.fulfilled_reward_note.is_none()
+                && ledger.progress_known(GoalKind::Mask)
+                && ledger
+                    .item(GoalKind::Mask)
+                    .is_some_and(|goal| goal.remaining() == 0)
+                && ledger.mask().is_some()
+            {
+                route.map_signals.fulfilled_reward_note =
+                    Some("目标面具已获取，不再优先经过面具奖励节点。");
+            }
+            let pending = ledger.engraving_route_targets();
             route.map_signals.reward_weights = Some(RewardWeights {
                 s3: Some(S3RewardPriority {
                     mask_needed: body_needed || mark_needed,
@@ -502,7 +578,7 @@ impl SeasonPlugin for S3 {
                     mask_first: (body_needed || mark_needed)
                         && strict_remaining(ledger) == 0
                         && !self.hunting(ledger),
-                    gear_needed: gear.is_some(),
+                    gear_needed: !pending.is_empty(),
                     light_needed: pending
                         .iter()
                         .any(|name| LIGHT_ENGRAVINGS.contains(&name.as_str())),
@@ -513,7 +589,7 @@ impl SeasonPlugin for S3 {
                 ..RewardWeights::default()
             });
         }
-        if !self.shop_gate_checked {
+        if !self.shop_gate_checked && !self.abort_ready() {
             let gate = self.gate(cfg, ev, ledger, false);
             route.map_signals.first_floor_engraving_gate = gate.is_some();
             route.map_signals.abort_first_floor |= gate == Some(GateOutcome::Retry);
@@ -586,33 +662,16 @@ impl SeasonPlugin for S3 {
         ledger: &GoalLedger,
         _tx: Option<TransactionId>,
     ) -> Option<RewardPlan> {
-        let strict = [
-            GoalKind::Engraving,
-            GoalKind::Mask,
-            GoalKind::MaskEngraving,
-            GoalKind::Card,
-            GoalKind::Memory,
-            GoalKind::Gear(GearSlot::Weapon),
-            GoalKind::Gear(GearSlot::Armor),
-            GoalKind::Gear(GearSlot::Accessory),
-        ];
         let active = Self::active(cfg, ledger);
         if active
             && ctx.frame.page == PageId::Route
             && cfg.s3.pause_after_qualified
             && !self.goal_paused
             && ev.s3.progress_known
-            && !ledger.progress_unknown()
             && !ev.blocked_transaction
             && !ev.escaping
-            && strict
-                .into_iter()
-                .any(|kind| ledger.item(kind).is_some_and(|item| item.required()))
-            && strict.into_iter().all(|kind| {
-                ledger
-                    .item(kind)
-                    .is_none_or(|item| item.required_remaining() == 0)
-            })
+            && ledger.has_required_goals()
+            && ledger.status() == crate::GoalStatus::Collected
         {
             self.goal_paused = true;
             return Some(RewardPlan::plain(RuleDecision::Hold(

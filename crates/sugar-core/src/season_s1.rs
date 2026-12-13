@@ -1,4 +1,20 @@
 //! S1 taboo event choices and bounded expanded-map scan.
+
+pub const TABOO_TITLES_CN: [(&str, &str); 7] = [
+    ("card_ta_00001", "禁忌：铭刻恶意"),
+    ("card_ta_00002", "禁忌：暴怒之像"),
+    ("card_ta_00003", "禁忌：暴虐欢愉"),
+    ("card_ta_00004", "禁忌：虚无指引"),
+    ("card_ta_00005", "禁忌：即弃之我"),
+    ("card_ta_00006", "禁忌：自由之召"),
+    ("card_ta_00007", "禁忌：永生饥渴"),
+];
+
+pub fn taboo_title_cn(id: &str) -> Option<&'static str> {
+    TABOO_TITLES_CN
+        .iter()
+        .find_map(|(key, title)| (*key == id).then_some(*title))
+}
 use crate::{
     ActionSpec, ActionTag, BoardFingerprint, Completion, GoalKind, GoalLedger, GoalName,
     InputCommand, LogicalPoint, PageId, PageVisit, RuleContext, RuleDecision, TransactionId,

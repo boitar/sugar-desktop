@@ -181,6 +181,8 @@ pub struct EventEvidence {
     pub other_transaction_pending: bool,
     pub messenger: bool,
     pub neutral_opening: Option<NeutralRarity>,
+    /// Verified three-option reflection board, including while the title is folded.
+    pub reflected_desire: Option<crate::season_s4::DesireKind>,
     pub needs_waypoint: bool,
     pub waypoint_active: bool,
     pub identity: EventIdentity,
@@ -217,6 +219,10 @@ pub struct EventEvidence {
 }
 
 impl EventEvidence {
+    pub(crate) fn opening_remove_two(&self, cfg: &EventConfig) -> bool {
+        self.messenger && !cfg.collecting && cfg.opening_policy == OpeningPolicy::RemoveTwo
+    }
+
     fn panel_safety(&self, ordinal: usize) -> EventPanelSafety {
         self.panel_text
             .get(ordinal - 1)
@@ -304,6 +310,7 @@ struct Selection {
     read_title: Option<String>,
     read_options: Vec<Option<String>>,
     required: Option<u8>,
+    waypoint_activation: bool,
     selection_x: u16,
     sequence: u64,
     at_ms: u64,
@@ -378,6 +385,7 @@ pub struct RouteEvents {
     dialogue: Option<DialogueReturn>,
     treasury: TreasuryRound,
     waypoint: Option<(PageVisit, bool)>,
+    waypoint_story: Option<PageVisit>,
     confirmed_taboo_copy: bool,
     automatic_cards: Vec<GoalName>,
     opening_neutral: Option<NeutralTransition>,
@@ -438,7 +446,7 @@ impl RouteEvents {
         }
         let choice = self.selected.as_ref().and_then(|selection| {
             let selecting = matches!(step, EngineStep::Act(intent)
-                if matches!(intent.action, ActionTag::EventChoice | ActionTag::EventFallbackConfirm));
+                if matches!(intent.action, ActionTag::EventChoice | ActionTag::EventConfirm | ActionTag::EventFallbackConfirm));
             let issued_now = selecting && (selection.sequence == frame.sequence
                 || selection.confirmation.is_some_and(|(sequence, _)| sequence == frame.sequence));
             let still_visible = (selecting || matches!(step, EngineStep::Wait(_)))
@@ -547,15 +555,11 @@ impl RouteEvents {
             TreasuryLayout::Live => [[670, 355], [874, 273], [1024, 344]],
             TreasuryLayout::Legacy => [[669, 307], [824, 342], [1024, 311]],
         };
-        let mut exhausted = false;
-        for (slot, (visible, point)) in witness.visible.into_iter().zip(positions).enumerate() {
-            if visible != Some(true) {
-                continue;
-            }
-            if self.treasury.attempts[slot] >= 2 {
-                exhausted = true;
-                continue;
-            }
+        let visible = |slot: usize| witness.visible[slot] == Some(true);
+        let next = (0..positions.len())
+            .filter(|&slot| visible(slot) && self.treasury.attempts[slot] < 2)
+            .min_by_key(|&slot| self.treasury.attempts[slot]);
+        if let Some(slot) = next {
             if view.other_transaction_pending || self.selected.is_some() {
                 return Some(RewardPlan::plain(RuleDecision::Idle));
             }
@@ -566,7 +570,7 @@ impl RouteEvents {
             };
             self.treasury.attempts[slot] += 1;
             self.treasury.unread_since = None;
-            let spec = ActionSpec::transaction(ActionTag::TreasuryPickup, point, id)
+            let spec = ActionSpec::transaction(ActionTag::TreasuryPickup, positions[slot], id)
                 .expect("fixed treasury action");
             return Some(RewardPlan::tracked(
                 spec,
@@ -574,7 +578,7 @@ impl RouteEvents {
                 RewardProof::Treasury { slot: slot as u8 },
             ));
         }
-        if exhausted {
+        if (0..positions.len()).any(visible) {
             return Some(RewardPlan::plain(self.guard(
                 ctx,
                 cfg,
@@ -819,7 +823,7 @@ impl RouteEvents {
                 _ => {}
             }
         }
-        let remove_two = opening && cfg.opening_policy == OpeningPolicy::RemoveTwo;
+        let remove_two = view.opening_remove_two(cfg);
         if layout == 1
             && view.identity != EventIdentity::Verified
             && view.require_verified_options
@@ -1356,6 +1360,7 @@ impl RouteEvents {
             stage: view.stage.clone(),
             board: view.board,
             source_visit: ctx.visit,
+            waypoint_activation: waypoint_activation(view, &option, index),
             option,
             kind,
             titles: view
@@ -1468,7 +1473,7 @@ impl RouteEvents {
                     let tag = if text_choice {
                         ActionTag::EventFallbackConfirm
                     } else {
-                        ActionTag::EventChoice
+                        ActionTag::EventConfirm
                     };
                     return offer(
                         tag,
@@ -1576,7 +1581,7 @@ impl RouteEvents {
         let tag = if matches!(selected.kind, SelectionKind::Fallback(_)) {
             ActionTag::EventFallbackConfirm
         } else {
-            ActionTag::EventChoice
+            ActionTag::EventConfirm
         };
         offer(tag, target, Completion::Advanced)
     }
@@ -1609,6 +1614,13 @@ impl RouteEvents {
             .filter(|_| view.require_verified_options && !view.partial)
         {
             self.observe_heading(layout, view);
+        }
+        let waypoint_equipment = waypoint_reward_page(ctx.frame);
+        if page != PageId::Story
+            && let Some(visit) = self.waypoint_story.take()
+            && waypoint_equipment
+        {
+            self.waypoint = Some((visit, true));
         }
         if page == PageId::Event && view.treasury.is_none() {
             self.treasury.reward_verified = false;
@@ -1665,16 +1677,10 @@ impl RouteEvents {
                     }
                     self.confirmed_taboo_copy =
                         crate::season_s1::is_taboo_copy_option(&selected.option.key);
-                    if selected
-                        .event_id
-                        .as_ref()
-                        .is_some_and(|id| id.as_str() == "waypoint-activate")
-                        && selected.confirmation.is_some()
-                    {
-                        let reward = page == PageId::EquipmentOffer
-                            || page == PageId::EquipmentRecipient
-                                && ctx.frame.subtype.unwrap_or(0) == 0;
-                        self.waypoint = Some((selected.source_visit, reward));
+                    if selected.waypoint_activation && selected.confirmation.is_some() {
+                        self.waypoint = Some((selected.source_visit, waypoint_equipment));
+                        self.waypoint_story =
+                            (page == PageId::Story).then_some(selected.source_visit);
                     }
                     if page == PageId::Story && selected.confirmation.is_some() {
                         self.dialogue = Some(DialogueReturn {
@@ -1791,6 +1797,26 @@ impl RouteEvents {
         }
         best.map(|(_, ordinal)| ordinal)
     }
+}
+
+pub(crate) fn waypoint_reward_page(frame: FrameSnapshot) -> bool {
+    frame.page == PageId::EquipmentOffer
+        || frame.page == PageId::EquipmentRecipient && frame.subtype.unwrap_or(0) == 0
+}
+
+fn waypoint_activation(view: &EventEvidence, option: &EventOption, index: usize) -> bool {
+    let id = view.event_id.as_ref().map(EventId::as_str);
+    if id == Some("waypoint-activate") || option.key.as_str() == "uk_sys_s00_99_s1" {
+        return true;
+    }
+    let title = view.observed_title().or(view.name.as_deref());
+    let option = option.label.as_deref().or_else(|| {
+        view.observed_options()
+            .get(index)
+            .and_then(Option::as_deref)
+    });
+    (id == Some("uk_sys_s00_99") || matches!(title.map(str::trim), Some("航路点" | "传送点")))
+        && matches!(option.map(str::trim), Some("激活航路点" | "激活传送点"))
 }
 
 impl Selection {
@@ -2089,6 +2115,118 @@ mod neutral_event_tests {
     }
 
     #[test]
+    fn catalog_waypoint_confirmation_and_delayed_reward_unlock_second_waypoint_services() {
+        use crate::{
+            EventQuotas, GoalActor, GoalConfig, GoalSection,
+            route_handlers::{RouteConfig, RouteObservation},
+            season_s3::S3ServiceTiming,
+            seasons::{Season, SeasonConfig, SeasonEvidence, SeasonState},
+        };
+
+        let view = EventEvidence {
+            identity: EventIdentity::Verified,
+            event_id: Some("uk_sys_s00_99".into()),
+            stage: Some("uk_sys_s00_99-1".into()),
+            name: Some("航路点".into()),
+            board: Some(BoardFingerprint(27)),
+            options: vec![EventOption {
+                key: "uk_sys_s00_99_s1".into(),
+                label: Some("激活航路点".into()),
+                available: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut title_only = view.clone();
+        title_only.event_id = None;
+        title_only.options[0].key = EventOptionId::default();
+        title_only.options[0].label = Some("激活传送点".into());
+        title_only.name = Some("传送点".into());
+        assert!(waypoint_activation(&title_only, &title_only.options[0], 0));
+        title_only.options[0].label = Some("离开".into());
+        assert!(!waypoint_activation(&title_only, &title_only.options[0], 0));
+
+        let config = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut season_config = SeasonConfig {
+            season: Season::S3,
+            farming: true,
+            ..Default::default()
+        };
+        season_config.s3.removal = S3ServiceTiming::AfterSecondWaypoint;
+        season_config.s3.meditation = S3ServiceTiming::AfterSecondWaypoint;
+        let ledger = crate::GoalLedger::new(GoalConfig {
+            actor: GoalActor::Top,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: true,
+            targets: vec![],
+            quotas: EventQuotas::default(),
+        });
+        let mut events = RouteEvents::default();
+        let mut season = SeasonState::default();
+        let mut route_config = RouteConfig::default();
+        let mut route = RouteObservation::default();
+        let mut season_view = SeasonEvidence::default();
+        season_view.s3.progress_known = true;
+        for visit in [1, 2] {
+            let base = visit * 10;
+            let mut source = frame(PageId::Event, base, base * 100);
+            source.frame.subtype = Some(1);
+            source.visit = PageVisit(visit);
+            events.select(&source, &view, 1, 1, SelectionKind::Catalog, None);
+            let mut raised = view.clone();
+            raised.selected = SelectionProof::Selected;
+            raised.selected_ordinal = Some(1);
+            source.frame.sequence += 1;
+            source.now_ms += 700;
+            assert!(matches!(
+                events.continue_selection(&source, &config, &raised, 1),
+                RuleDecision::Offer(_)
+            ));
+
+            for (offset, page) in [
+                (2, PageId::Story),
+                (3, PageId::EquipmentOffer),
+                (4, PageId::Route),
+            ] {
+                let ctx = frame(page, base + offset, source.now_ms + offset * 100);
+                events.observe_transition(&ctx, &EventEvidence::default());
+                let waypoint = events.take_waypoint();
+                if page == PageId::Story {
+                    assert_eq!(waypoint, Some((PageVisit(visit), false)));
+                }
+                if page == PageId::EquipmentOffer {
+                    assert_eq!(waypoint, Some((PageVisit(visit), true)));
+                }
+                season_view.s3.waypoint_started = waypoint.map(|(visit, _)| visit.0);
+                season_view.s3.waypoint_reward_verified = waypoint.map(|(_, reward)| reward);
+                season.observe(&ctx, &season_config, &season_view);
+                season.configure_route(
+                    &ctx,
+                    &season_config,
+                    &season_view,
+                    &ledger,
+                    &mut route_config,
+                    &mut route,
+                );
+            }
+            assert_eq!(season.s3.second_waypoint_cleared(), visit == 2);
+        }
+        let shop = frame(PageId::Shop, 25, 4500);
+        season.observe(&shop, &season_config, &season_view);
+        assert!(season.s3.removal_allowed(&season_config, &ledger));
+        season.observe(
+            &frame(PageId::Safety, 26, 4700),
+            &season_config,
+            &season_view,
+        );
+        assert!(season.s3.meditation_allowed(&season_config, &ledger));
+    }
+
+    #[test]
     fn a_folded_heading_after_selecting_keeps_its_name_and_confirms_the_lifted_slot() {
         let config = EventConfig {
             enabled: true,
@@ -2171,7 +2309,7 @@ mod neutral_event_tests {
             let decision = state.decide(&raised, &config, &view);
             assert!(
                 matches!(decision, RuleDecision::Offer(ref spec)
-                if spec.tag() == ActionTag::EventChoice && *spec.input_command() == InputCommand::Tap(LogicalPoint::new(point.0[0], 683))),
+                if spec.tag() == ActionTag::EventConfirm && *spec.input_command() == InputCommand::Tap(LogicalPoint::new(point.0[0], 683))),
                 "{layout} options: {decision:?}"
             );
             let shown = state

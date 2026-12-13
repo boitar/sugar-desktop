@@ -1,0 +1,175 @@
+/* Keep the running task and its manual controls visible on small desktops. */
+@media (max-width: 1110px) {
+  .top:has(.connection-capsule:not([hidden])) .navigation .icon { display: none; }
+}
+@media (max-width: 900px) {
+  .top:has(.connection-capsule:not([hidden])) .brand-name { display: none; }
+}
+@media (max-width: 740px) {
+  .top:has(.connection-capsule:not([hidden])) { flex-wrap: wrap; }
+}
+
+.battle-page {
+  width: 100%; max-width: 932px;
+  margin-inline: auto;
+  --panel-inset: clamp(16px, 2.15vw, 24px);
+}
+.battle-heading { display: flex; align-items: center; gap: 12px; min-height: 34px; margin-bottom: 12px; }
+.battle-heading h2 { flex: none; font-size: 21px; font-weight: 680; }
+#battle-preview-open { margin-left: auto; }
+#battle-assist {
+  display: inline-flex; align-items: center; gap: 9px; min-height: 34px;
+  padding: 0 3px; background: transparent; border: 0; font-weight: 600; color: var(--text);
+}
+#battle-assist::after {
+  content: ""; width: 34px; height: 20px; border-radius: 12px;
+  background: radial-gradient(circle at 10px 10px, var(--surface) 6.7px, transparent 7.5px) var(--faint);
+}
+#battle-assist[aria-checked="true"]::after {
+  background: radial-gradient(circle at 24px 10px, var(--surface) 6.7px, transparent 7.5px) var(--good);
+}
+#battle-assist:disabled { color: var(--muted); cursor: default; }
+#battle-assist:not(:disabled) { cursor: pointer; }
+.battle-board { overflow: hidden; }
+.battle-page fieldset { min-width: 0; padding: 0; border: 0; }
+#battle-config, .battle-readout { padding: var(--panel-inset); }
+#battle-config { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-weight: 600; }
+#battle-strategies { display: flex; width: min(320px, 65%); padding: 3px; }
+#battle-strategies label { position: relative; flex: 1; }
+#battle-strategies span { min-height: 33px; padding: 4px; font-size: 15px; font-weight: 550; }
+.battle-readout h3, #battle-detail h3 { font-size: 16px; font-weight: 650; line-height: 26px; }
+.battle-readout { min-width: 0; }
+#battle-reason { margin-top: 4px; color: var(--muted); overflow-wrap: anywhere; }
+#battle-readings { margin-top: 10px; }
+#battle-tactical { color: var(--primary); margin-bottom: 6px; text-wrap: balance; }
+#battle-detail { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 13px; }
+#battle-hand-view { margin-bottom: 16px; }
+#battle-hand { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+#battle-hand li {
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: space-between;
+  gap: 2px 8px;
+  min-width: 72px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--control);
+  color: var(--muted);
+  font-size: 13px;
+}
+#battle-hand strong { grid-column: 1 / -1; font-size: 15px; color: var(--text); font-weight: 600; }
+#battle-hand small {
+  grid-column: 1 / -1; font-size: 12px; color: var(--primary);
+  max-width: 6em; white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+}
+#battle-hand .battle-selected { background: var(--accent-surface); color: var(--primary); border-color: var(--primary); }
+#battle-hand .battle-selected strong { color: var(--primary); }
+/* Preserve the short type-only layout for older and unlabelled reports. */
+#battle-hand:has(.card-name, .card-attribution) {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+  max-height: 222px;
+  overflow-y: auto;
+}
+#battle-hand:has(.card-name, .card-attribution) li {
+  min-width: 0;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 1px 5px;
+  padding: 4px 6px;
+  align-items: baseline;
+  align-content: start;
+  line-height: 1.35;
+}
+#battle-hand:has(.card-name, .card-attribution) strong {
+  grid-column: 2; grid-row: 1;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#battle-hand:has(.card-name, .card-attribution) small { max-width: none; }
+.card-attribution {
+  grid-column: 1 / -1;
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font-size: 12px; font-weight: 500; line-height: 1.35;
+}
+#battle-counters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 9px;
+}
+#battle-counters dt { color: var(--muted); font-size: 14px; }
+#battle-counters dd { font: 600 18px/1.5 var(--mono); overflow-wrap: anywhere; }
+
+/* One compact row, in battlefield order. Details follow the inspected slot. */
+.battle-vitals {
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#battle-vitals { margin-bottom: 7px; }
+.battle-vitals > div { display: flex; gap: 3px; }
+.battle-vitals button {
+  --bar: #a5613b;
+  min-width: 0; flex: 1;
+  display: grid; grid-template-columns: auto auto; justify-content: space-between;
+  align-items: center; row-gap: 3px;
+  color: var(--muted); background: transparent;
+  border: none; border-radius: 4px;
+  padding: 3px 4px 5px;
+  font: inherit; line-height: 1.25;
+}
+.battle-vitals button:first-child { --bar: #2b826c; }
+.battle-vitals button:hover { background: var(--control); }
+.battle-vitals button[aria-pressed="true"] { background: var(--hover); color: var(--text); }
+.battle-vitals strong { font-weight: 600; }
+.battle-vitals meter {
+  grid-column: 1 / -1; width: 100%; height: 5px;
+  appearance: none; border: none; border-radius: 3px; background: var(--line);
+}
+.battle-vitals meter::-webkit-meter-bar { border: 0; border-radius: 3px; background: transparent; }
+.battle-vitals meter::-webkit-meter-optimum-value { background: var(--bar); border-radius: 3px; }
+.battle-vitals p {
+  min-width: 0; overflow-wrap: anywhere; margin: 3px 0 0 3px;
+  color: var(--muted); line-height: 1.35;
+}
+@media(max-width: 960px) {
+  .battle-vitals:has(button:nth-child(5)) button { font-size: 12px; padding-inline: 3px; }
+}
+
+@media (max-width: 900px) {
+  .battle-heading { margin-bottom: 8px; }
+}
+@media (max-height: 680px), (max-width: 900px) {
+  #battle-config, #battle-live { padding-block: 13px; }
+  #battle-live .decision-value { margin-top: 7px; font-size: 20px; }
+  #battle-readings { margin-top: 5px; }
+  #battle-detail { margin-top: 9px; padding-top: 8px; }
+  #battle-hand-view { margin-bottom: 7px; }
+  #battle-hand { gap: 5px; margin-top: 4px; }
+  #battle-hand li { min-width: 53px; padding: 3px 5px; gap: 0 4px; font-size: 12px; }
+  #battle-hand strong { font-size: 14px; }
+  #battle-hand:has(.card-name, .card-attribution) { max-height: 130px; }
+  #battle-hand:has(.card-name, .card-attribution) li { padding: 3px 5px; }
+  #battle-counters { gap: 4px 9px; margin-top: 5px; }
+  #battle-counters dd { font-size: 16px; }
+}
+@media (max-height: 680px) {
+  .battle-page { padding-block: 9px; }
+  #battle-counters { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 4px 10px; }
+  #battle-counters > div { display: flex; align-items: baseline; gap: 6px; }
+  #battle-counters dt { flex: none; }
+  #battle-counters dd { font-size: 15px; }
+  #battle-live:has(.card-attribution) {
+    padding-block: 9px;
+    #battle-detail { margin-top: 6px; padding-top: 5px; }
+    #battle-hand-view { margin-bottom: 5px; }
+    #battle-hand { max-height: 119px; }
+    #battle-hand li { row-gap: 0; padding: 2px 4px; }
+    #battle-vitals, #battle-tactical { margin-bottom: 3px; }
+  }
+}
+@media (max-width: 730px) {
+  .battle-heading { flex-wrap: wrap; }
+}

@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use crate::{FrameQuality, PageId, is_interrupt_page};
 
@@ -136,6 +139,39 @@ pub struct GoalItem {
 impl GoalItem {
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    pub fn display_label(&self, kind: GoalKind) -> Cow<'_, str> {
+        match kind {
+            GoalKind::Memory | GoalKind::Taboo => self.display_target(kind, self.label()),
+            _ => Cow::Borrowed(self.label()),
+        }
+    }
+
+    pub fn display_target<'a>(&'a self, kind: GoalKind, name: &'a str) -> Cow<'a, str> {
+        match kind {
+            GoalKind::Gear(_) => Cow::Borrowed(
+                self.priorities
+                    .as_ref()
+                    .and_then(|choices| {
+                        choices.iter().find_map(|(key, choice)| {
+                            (key.as_str() == name).then_some(choice.display_name.as_str())
+                        })
+                    })
+                    .unwrap_or(name),
+            ),
+            GoalKind::Memory => match &self.memory_identity {
+                MemoryIdentity::AnyOf(names) if names.len() == 1 => {
+                    Cow::Owned(format!("记忆：{}", names[0].as_str()))
+                }
+                MemoryIdentity::Target => Cow::Owned(format!("记忆：{name}")),
+                _ => Cow::Borrowed(name),
+            },
+            GoalKind::Taboo => {
+                Cow::Borrowed(crate::season_s1::taboo_title_cn(name).unwrap_or(name))
+            }
+            _ => Cow::Borrowed(name),
+        }
     }
 
     pub fn accepted(&self) -> &[GoalName] {
@@ -387,6 +423,36 @@ pub struct EventQuotas {
     pub copy: u64,
 }
 
+/// One independent quota. Equipment alternatives share a slot, while named
+/// cards and engravings can mix required copies and optional copies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GoalProgress {
+    pub kind: GoalKind,
+    pub label: String,
+    pub required: bool,
+    pub total: u32,
+    pub remaining: Option<u32>,
+    pub unavailable: bool,
+    pub owned: Option<String>,
+}
+
+impl GoalProgress {
+    pub fn category(&self) -> &'static str {
+        match self.kind {
+            GoalKind::Gear(GearSlot::Weapon) => "武器",
+            GoalKind::Gear(GearSlot::Armor) => "防具",
+            GoalKind::Gear(GearSlot::Accessory) => "饰品",
+            GoalKind::Engraving => "装备刻印",
+            GoalKind::Card => "卡牌",
+            GoalKind::Memory => "记忆",
+            GoalKind::Mask => "面具",
+            GoalKind::MaskEngraving => "面具刻印",
+            GoalKind::Desire => "欲望卡",
+            GoalKind::Taboo => "禁忌卡",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoalConfig {
     pub actor: GoalActor,
@@ -401,6 +467,8 @@ pub struct GoalConfig {
 pub enum GoalStatus {
     Running,
     Collected,
+    /// No confirmed shortfall, but at least one required result is unresolved.
+    Unverified,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -465,9 +533,14 @@ pub struct GoalLedger {
     config: GoalConfig,
     items: BTreeMap<GoalKind, GoalItem>,
     receipts: BTreeSet<GoalReceiptId>,
+    target_receipts: BTreeMap<(GoalKind, GoalName), u32>,
     quotas: EventQuotas,
     worn: BTreeMap<GearSlot, GearWear>,
     slot_engravings: BTreeMap<GearSlot, GoalName>,
+    // Missing wear evidence affects the mark count, never input ownership.
+    unverified_marks: BTreeMap<GearSlot, crate::TransactionId>,
+    // Several different cards can be outstanding in the same goal group.
+    unverified_assignments: BTreeMap<crate::TransactionId, (GoalKind, Option<GoalName>)>,
     cancelled_mythics: BTreeMap<GearSlot, Vec<GoalName>>,
     mask: Option<GoalName>,
     mask_engravings: BTreeMap<MaskSlot, GoalName>,
@@ -496,8 +569,11 @@ impl GoalLedger {
             config,
             items,
             receipts: BTreeSet::new(),
+            target_receipts: BTreeMap::new(),
             worn: BTreeMap::new(),
             slot_engravings: BTreeMap::new(),
+            unverified_marks: BTreeMap::new(),
+            unverified_assignments: BTreeMap::new(),
             cancelled_mythics: BTreeMap::new(),
             mask: None,
             mask_engravings: BTreeMap::new(),
@@ -514,10 +590,115 @@ impl GoalLedger {
         self.items.get(&kind)
     }
 
+    pub fn configured_goals(&self) -> impl Iterator<Item = (GoalKind, &GoalItem)> {
+        self.config
+            .targets
+            .iter()
+            .map(|target| (target.kind, &target.item))
+    }
+
+    pub fn target_receipt_count(&self, kind: GoalKind, name: &GoalName) -> u32 {
+        self.target_receipts
+            .get(&(kind, name.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn configured_quotas(&self) -> EventQuotas {
+        self.config.quotas
+    }
+
+    pub fn progress_known(&self, kind: GoalKind) -> bool {
+        !(self.progress_unknown
+            || self
+                .unverified_assignments
+                .values()
+                .any(|(pending, _)| *pending == kind)
+            || kind == GoalKind::Engraving && self.unverified_engraving()
+            || (matches!(kind, GoalKind::Mask | GoalKind::MaskEngraving)
+                && self.mask_progress_unknown))
+    }
+
+    /// Shared by the live plan and the end-of-round missing-goal analysis.
+    /// A missing receipt must never be presented as proof of success or failure.
+    pub fn progress_rows(&self) -> Vec<GoalProgress> {
+        let mut rows = Vec::new();
+        for (kind, initial) in self.configured_goals() {
+            let item = self.item(kind);
+            // Once a mythic is worn the mutually exclusive options no longer
+            // participate in this round. Do not report them as missed rewards.
+            if item.is_none()
+                && matches!(kind, GoalKind::Gear(slot) if !self.cancelled_mythics(slot).is_empty())
+            {
+                continue;
+            }
+            let known = self.progress_known(kind) && item.is_some();
+            let mut add =
+                |label: String, required: bool, total: u32, remaining: u32, known: bool| {
+                    if total > 0 {
+                        rows.push(GoalProgress {
+                            kind,
+                            label,
+                            required,
+                            total,
+                            remaining: known.then_some(remaining),
+                            unavailable: item.is_some_and(GoalItem::unavailable),
+                            owned: item.and_then(GoalItem::owned_gear).map(|wear| {
+                                initial
+                                    .display_target(kind, wear.name.as_str())
+                                    .into_owned()
+                            }),
+                        });
+                    }
+                };
+            if initial.strict_pending().is_none() {
+                add(
+                    item.unwrap_or(initial).display_label(kind).into_owned(),
+                    initial.required(),
+                    initial.total(),
+                    item.map_or(initial.total(), GoalItem::remaining),
+                    known,
+                );
+                continue;
+            }
+            let current = item.unwrap_or(initial);
+            let mut seen = BTreeSet::new();
+            for name in initial.accepted().iter().filter(|name| seen.insert(*name)) {
+                let count = |names: &[GoalName]| names.iter().filter(|n| n == &name).count() as u32;
+                let strict = count(initial.strict_targets());
+                let left = count(current.strict_pending().unwrap_or_default());
+                let label = || initial.display_target(kind, name.as_str()).into_owned();
+                if strict > 0 {
+                    let known = if kind == GoalKind::Card {
+                        !self.progress_unknown && (left == 0 || self.unresolved_cards(name) == 0)
+                    } else {
+                        known
+                    };
+                    add(label(), true, strict, left, known);
+                }
+                let optional = count(initial.pending()).saturating_sub(strict);
+                if optional > 0 {
+                    add(
+                        label(),
+                        false,
+                        optional,
+                        count(current.pending()).saturating_sub(left),
+                        if kind == GoalKind::Card {
+                            !self.progress_unknown
+                        } else {
+                            known
+                        },
+                    );
+                }
+            }
+        }
+        rows
+    }
+
     pub fn need(&self, kind: GoalKind) -> Option<GoalNeed<'_>> {
         let item = self.item(kind)?;
         let accepted = match kind {
-            GoalKind::Gear(slot) if item.has_priorities() => {
+            GoalKind::Gear(slot) => {
                 let targets = self.gear_targets(slot);
                 if targets.is_empty() {
                     return None;
@@ -613,8 +794,65 @@ impl GoalLedger {
         self.mask_engravings.get(&slot)
     }
 
+    /// Called before reconciling a newly verified equipped mask. A slot seen
+    /// empty on that card cannot inherit an earlier award's engraving.
+    pub(crate) fn forget_empty_mask_slots(&mut self, occupied: [bool; 2]) {
+        for (slot, occupied) in [MaskSlot::First, MaskSlot::Second]
+            .into_iter()
+            .zip(occupied)
+        {
+            if !occupied {
+                self.mask_engravings.remove(&slot);
+            }
+        }
+    }
+
     pub fn progress_unknown(&self) -> bool {
-        self.progress_unknown
+        self.progress_unknown || self.unverified_engraving()
+    }
+
+    fn unverified_engraving(&self) -> bool {
+        !self.unverified_marks.is_empty()
+            && self
+                .item(GoalKind::Engraving)
+                .is_some_and(|item| item.remaining() > 0)
+    }
+
+    pub(crate) fn await_gear_mark(&mut self, slot: GearSlot, tx: crate::TransactionId) {
+        self.unverified_marks.insert(slot, tx);
+    }
+
+    pub(crate) fn await_assignment(
+        &mut self,
+        kind: GoalKind,
+        tx: crate::TransactionId,
+        card_target: Option<usize>,
+    ) {
+        if let Some(item) = self.item(kind) {
+            let name = card_target.and_then(|i| item.accepted().get(i)).cloned();
+            self.unverified_assignments.insert(tx, (kind, name));
+        }
+    }
+
+    fn unresolved_cards(&self, name: &GoalName) -> usize {
+        self.unverified_assignments
+            .values()
+            .filter(|(_, card)| card.as_ref() == Some(name))
+            .count()
+    }
+
+    pub(crate) fn resolve_assignment(&mut self, tx: crate::TransactionId) {
+        self.unverified_assignments.remove(&tx);
+    }
+
+    fn resolve_kind(&mut self, kind: GoalKind) {
+        self.unverified_assignments
+            .retain(|_, (pending, _)| *pending != kind);
+    }
+
+    pub(crate) fn cancel_assignment(&mut self, tx: crate::TransactionId) {
+        self.resolve_assignment(tx);
+        self.unverified_marks.retain(|_, id| *id != tx);
     }
 
     pub fn mask_progress_unknown(&self) -> bool {
@@ -623,6 +861,9 @@ impl GoalLedger {
 
     pub fn memory_upgrade_pending(&self) -> bool {
         self.memory_upgrade_pending
+            && !self
+                .item(GoalKind::Memory)
+                .is_some_and(GoalItem::unavailable)
     }
 
     pub fn set_memory_upgrade_pending(&mut self, pending: bool) {
@@ -645,6 +886,93 @@ impl GoalLedger {
         self.mask_progress_unknown = unknown;
     }
 
+    pub(crate) fn acquired_gear(&self, slot: GearSlot, name: &GoalName) -> bool {
+        self.target_receipt_count(GoalKind::Gear(slot), name) > 0
+    }
+
+    // Preferences still apply to offers. In a mixed plan they need not
+    // detour the route after every mandatory mark is in place.
+    pub(crate) fn engraving_route_targets(&self) -> &[GoalName] {
+        let Some(need) = self.live(GoalKind::Engraving) else {
+            return &[];
+        };
+        if need.item.strict_targets().is_empty() {
+            need.item.pending()
+        } else {
+            need.item.strict_pending().unwrap_or_default()
+        }
+    }
+
+    // Only protect a copy whose loss would reduce required progress.
+    // The same name may occur in both the strict and preferred lists.
+    pub(crate) fn required_slot_mark(&self, slot: GearSlot) -> Option<&GoalName> {
+        let name = self.slot_engraving(slot)?;
+        let goal = self.item(GoalKind::Engraving)?;
+        if !goal.required() || !goal.accepted().contains(name) {
+            return None;
+        }
+        if goal.strict_pending().is_none() {
+            return Some(name);
+        }
+        let required = goal.strict_targets().iter().filter(|n| *n == name).count();
+        let worn = self.slot_engravings.values().filter(|n| *n == name).count();
+        (worn <= required).then_some(name)
+    }
+
+    pub(crate) fn has_target_mark(&self, slot: GearSlot) -> bool {
+        self.config.linked_s3
+            && self.slot_engraving(slot).is_some_and(|name| {
+                self.item(GoalKind::Engraving)
+                    .is_some_and(|m| m.accepted().contains(name))
+            })
+    }
+
+    // An unmarked final piece costs an opportunity, not just an empty slot.
+    // Count other slots that can still be prepared without losing a finished item.
+    pub(crate) fn mark_reserved(&self, slot: GearSlot) -> bool {
+        let Some(marks) = self.item(GoalKind::Engraving) else {
+            return false;
+        };
+        let needed = marks.required_remaining();
+        // A preference is still usable space for a required mark, even on
+        // the slot we're about to finish. Only required copies are settled.
+        if !self.config.linked_s3 || needed == 0 || self.required_slot_mark(slot).is_some() {
+            return false;
+        }
+        let other_slots = GearSlot::ALL
+            .into_iter()
+            .filter(|&s| {
+                if s == slot || self.required_slot_mark(s).is_some() {
+                    return false;
+                }
+                let Some(body) = self.item(GoalKind::Gear(s)) else {
+                    return true;
+                };
+                if body.unavailable() {
+                    return false;
+                }
+                // A lower tier can still be upgraded. A spent first tier can't.
+                body.accepted()
+                    .iter()
+                    .take_while(|n| body.owned_gear().is_none_or(|w| w.name != **n))
+                    .any(|n| {
+                        !self.acquired_gear(s, n)
+                            && (self.mythic_allowed(s)
+                                || !is_special_mythic(n)
+                                    && body.priorities.as_ref().and_then(|p| p[n].quality)
+                                        != Some(GearQuality::Mythic))
+                    })
+            })
+            .count();
+        needed as usize > other_slots
+    }
+
+    pub(crate) fn needs_gear(&self) -> bool {
+        GearSlot::ALL
+            .into_iter()
+            .any(|slot| !self.gear_targets(slot).is_empty())
+    }
+
     pub fn gear_targets(&self, slot: GearSlot) -> Vec<&GoalName> {
         let Some(item) = self
             .item(GoalKind::Gear(slot))
@@ -654,7 +982,10 @@ impl GoalLedger {
         };
         let Some(priorities) = &item.priorities else {
             return if item.remaining > 0 {
-                item.accepted.iter().collect()
+                item.accepted
+                    .iter()
+                    .filter(|n| !self.acquired_gear(slot, n))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -665,10 +996,12 @@ impl GoalLedger {
             .and_then(|gear| item.accepted.iter().position(|name| *name == gear.name));
         let count = if item.remaining > 0 {
             owned_rank.map_or(item.accepted.len(), |index| index + 1)
-        } else if GearSlot::ALL.into_iter().any(|slot| {
-            self.item(GoalKind::Gear(slot))
-                .is_some_and(|goal| goal.remaining > 0)
-        }) {
+        } else if !self.has_target_mark(slot)
+            && GearSlot::ALL.into_iter().any(|slot| {
+                self.item(GoalKind::Gear(slot))
+                    .is_some_and(|goal| goal.remaining > 0)
+            })
+        {
             0
         } else {
             owned_rank.unwrap_or(0)
@@ -676,7 +1009,9 @@ impl GoalLedger {
         item.accepted[..count]
             .iter()
             .filter(|name| {
-                priorities[*name].quality != Some(GearQuality::Mythic) || self.mythic_allowed(slot)
+                !self.acquired_gear(slot, name)
+                    && (priorities[*name].quality != Some(GearQuality::Mythic)
+                        || self.mythic_allowed(slot))
             })
             .collect()
     }
@@ -710,13 +1045,52 @@ impl GoalLedger {
             })
     }
 
-    pub fn receive(&mut self, receipt: GoalReceipt) -> Result<bool, GoalError> {
+    pub fn receive(&mut self, mut receipt: GoalReceipt) -> Result<bool, GoalError> {
         if receipt.id.as_str().is_empty() {
             return Err(GoalError::EmptyReceiptId);
         }
         if !receipt.confirmed || self.has_receipt(&receipt.id) {
             return Ok(false);
         }
+        if let GoalFact::Gear {
+            slot,
+            name,
+            quality,
+            ..
+        }
+        | GoalFact::WornEquipment {
+            slot,
+            name,
+            quality,
+            ..
+        } = &mut receipt.fact
+        {
+            if receipt.actor != Some(self.config.actor) {
+                return Ok(false);
+            }
+            // An out-of-order second receipt must not put an old item back on.
+            if self.acquired_gear(*slot, name)
+                && self.worn_gear(*slot).is_none_or(|gear| gear.name != *name)
+            {
+                return Ok(false);
+            }
+            if is_special_mythic(name) {
+                *quality = Some(GearQuality::Mythic);
+            } else if quality.is_none() {
+                *quality = self
+                    .item(GoalKind::Gear(*slot))
+                    .and_then(|item| item.priorities.as_ref()?.get(name)?.quality)
+                    .or_else(|| self.worn.get(slot).filter(|old| old.name == *name)?.quality);
+            }
+            if *quality == Some(GearQuality::Mythic) && !self.mythic_allowed(*slot) {
+                return Ok(false);
+            }
+        }
+        let target = self.receipt_target(&receipt.fact);
+        let verified_slot = match &receipt.fact {
+            GoalFact::Engraving { slot, .. } => Some(*slot),
+            _ => None,
+        };
         let accepted = match receipt.fact {
             GoalFact::Remove(count) => apply_quota(&mut self.quotas.remove, count, 2),
             GoalFact::Copy(count) => apply_quota(&mut self.quotas.copy, count, 1),
@@ -746,25 +1120,84 @@ impl GoalLedger {
                 name,
                 in_place,
             } => self.receive_engraving(slot, name, in_place),
-            GoalFact::Card(name) => self.collect(GoalKind::Card, &name),
+            GoalFact::Card(name) => {
+                receipt.actor == Some(self.config.actor) && self.collect(GoalKind::Card, &name)
+            }
             GoalFact::Memory { name, card_name } => {
                 let matches_identity =
                     match self.item(GoalKind::Memory).map(GoalItem::memory_identity) {
                         Some(MemoryIdentity::AnyOf(names)) if !names.is_empty() => {
                             card_name.is_some_and(|card| names.contains(&card))
                         }
+                        Some(MemoryIdentity::Target) => card_name.as_ref() == Some(&name),
                         _ => true,
                     };
-                matches_identity && self.collect(GoalKind::Memory, &name)
+                receipt.actor == Some(self.config.actor)
+                    && matches_identity
+                    && self.collect(GoalKind::Memory, &name)
             }
             GoalFact::Mask(name) => self.collect(GoalKind::Mask, &name),
             GoalFact::MaskEngraving { name, .. } => self.collect(GoalKind::MaskEngraving, &name),
             GoalFact::Desire(name) => self.collect(GoalKind::Desire, &name),
         };
         if accepted {
+            if let Some(slot) = verified_slot {
+                self.unverified_marks.remove(&slot);
+            }
             self.receipts.insert(receipt.id);
+            if let Some((kind, name)) = target {
+                if self
+                    .item(kind)
+                    .is_some_and(|item| item.required_remaining() == 0)
+                {
+                    self.resolve_kind(kind);
+                }
+                let count = self.target_receipts.entry((kind, name)).or_default();
+                *count = if matches!(kind, GoalKind::Gear(_) | GoalKind::Mask) {
+                    // An equipment award and its wear confirmation can describe the same item.
+                    1
+                } else {
+                    count.saturating_add(1)
+                };
+            }
         }
         Ok(accepted)
+    }
+
+    fn receipt_target(&self, fact: &GoalFact) -> Option<(GoalKind, GoalName)> {
+        let (kind, name) = match fact {
+            GoalFact::Gear {
+                slot,
+                name,
+                unknown: false,
+                ..
+            }
+            | GoalFact::WornEquipment {
+                slot,
+                name,
+                unknown: false,
+                ..
+            } => return Some((GoalKind::Gear(*slot), name.clone())),
+            GoalFact::Engraving { slot, name, .. }
+                if self.slot_engravings.get(slot) != Some(name) =>
+            {
+                (GoalKind::Engraving, name)
+            }
+            GoalFact::MaskEngraving { slot, name }
+                if slot.and_then(|slot| self.mask_engravings.get(&slot)) != Some(name) =>
+            {
+                (GoalKind::MaskEngraving, name)
+            }
+            GoalFact::Card(name) => (GoalKind::Card, name),
+            GoalFact::Memory { name, .. } => (GoalKind::Memory, name),
+            GoalFact::Mask(name) => (GoalKind::Mask, name),
+            GoalFact::Desire(name) => (GoalKind::Desire, name),
+            GoalFact::Taboo(name) => (GoalKind::Taboo, name),
+            _ => return None,
+        };
+        self.item(kind)
+            .filter(|item| item.accepted().contains(name))
+            .map(|_| (kind, name.clone()))
     }
 
     fn collect(&mut self, kind: GoalKind, name: &GoalName) -> bool {
@@ -792,29 +1225,10 @@ impl GoalLedger {
         name: GoalName,
         quality: Option<GearQuality>,
     ) -> bool {
-        let kind = GoalKind::Gear(slot);
-        let Some(priorities) = self.item(kind).and_then(|item| item.priorities.as_ref()) else {
-            return self.collect(kind, &name);
-        };
         if !self.gear_targets(slot).contains(&&name) {
             return false;
         }
-        let quality = quality.or(priorities[&name].quality);
-        if quality == Some(GearQuality::Mythic) && !self.mythic_allowed(slot) {
-            return false;
-        }
-        let wear = GearWear {
-            name: name.clone(),
-            quality,
-        };
-        let item = self.items.get_mut(&kind).expect("priority gear exists");
-        item.remaining = 0;
-        item.unavailable = false;
-        item.owned = Some(wear.clone());
-        self.equip(slot, wear);
-        if quality == Some(GearQuality::Mythic) {
-            self.cancel_other_mythics(slot, &name);
-        }
+        self.equip(slot, GearWear { name, quality });
         true
     }
 
@@ -823,12 +1237,8 @@ impl GoalLedger {
             return false;
         }
         self.slot_engravings.insert(slot, name);
-        if !in_place
-            && let Some(gear) = self.items.get_mut(&GoalKind::Gear(slot))
-            && gear.remaining == 0
-        {
-            gear.remaining = 1;
-            gear.owned = None;
+        if !in_place {
+            self.remove_gear(slot);
         }
         true
     }
@@ -858,11 +1268,6 @@ impl GoalLedger {
                 quality,
                 unknown,
             } => {
-                let quality = if is_special_mythic(&name) {
-                    Some(GearQuality::Mythic)
-                } else {
-                    quality
-                };
                 self.equip(slot, GearWear { name, quality });
                 self.progress_unknown |= unknown;
             }
@@ -873,12 +1278,18 @@ impl GoalLedger {
             } => {
                 self.slot_engravings.insert(slot, name);
                 if !in_place {
-                    self.worn.remove(&slot);
+                    self.remove_gear(slot);
                 }
             }
             GoalFact::Mask(name) => {
-                self.mask = Some(name);
-                self.mask_engravings.clear();
+                // A later equipped-card check and a delayed award can prove the
+                // same mask. Only a real change of body invalidates its marks.
+                if self.mask.as_ref() == Some(&name) {
+                    return Ok(false);
+                }
+                if self.mask.replace(name).is_some() {
+                    self.mask_engravings.clear();
+                }
                 self.mask_progress_unknown = false;
             }
             GoalFact::MaskEngraving {
@@ -897,13 +1308,18 @@ impl GoalLedger {
     }
 
     fn equip(&mut self, slot: GearSlot, wear: GearWear) {
-        if let Some(item) = self.items.get_mut(&GoalKind::Gear(slot))
-            && item.owned.as_ref().is_some_and(|old| old.name != wear.name)
-        {
-            item.remaining = 1;
-            item.owned = None;
+        self.resolve_kind(GoalKind::Gear(slot));
+        if self.worn.get(&slot) == Some(&wear) {
+            return;
         }
         self.worn.insert(slot, wear);
+        self.reconcile_gear();
+    }
+
+    fn remove_gear(&mut self, slot: GearSlot) {
+        if self.worn.remove(&slot).is_some() {
+            self.reconcile_gear();
+        }
     }
 
     fn cancel_other_mythics(&mut self, chosen_slot: GearSlot, chosen_name: &GoalName) {
@@ -943,7 +1359,24 @@ impl GoalLedger {
         }
     }
 
-    fn reconcile(&mut self) {
+    fn reconcile_gear(&mut self) {
+        // Exclusivity follows the currently worn mythic. A replacement can
+        // restore even a whole slot that had no compatible alternatives.
+        if !self.cancelled_mythics.is_empty() {
+            for goal in &self.config.targets {
+                if let GoalKind::Gear(slot) = goal.kind
+                    && self.cancelled_mythics.contains_key(&slot)
+                {
+                    let mut initial = goal.item.clone();
+                    initial.unavailable = self
+                        .items
+                        .get(&goal.kind)
+                        .is_some_and(GoalItem::unavailable);
+                    self.items.insert(goal.kind, initial);
+                }
+            }
+            self.cancelled_mythics.clear();
+        }
         for slot in GearSlot::ALL {
             let Some(item) = self.items.get_mut(&GoalKind::Gear(slot)) else {
                 continue;
@@ -954,6 +1387,9 @@ impl GoalLedger {
                 .filter(|gear| item.accepted.contains(&gear.name))
                 .cloned();
             item.remaining = u32::from(item.owned.is_none());
+            if item.owned.is_some() {
+                item.unavailable = false;
+            }
             if let Some(gear) = &item.owned
                 && gear.quality == Some(GearQuality::Mythic)
             {
@@ -961,6 +1397,9 @@ impl GoalLedger {
                 self.cancel_other_mythics(slot, &name);
             }
         }
+    }
+
+    fn reconcile(&mut self) {
         let mask_matches = if let Some(item) = self.items.get_mut(&GoalKind::Mask) {
             let matches = self
                 .mask
@@ -988,15 +1427,47 @@ impl GoalLedger {
             .any(|item| item.required_remaining() > 0)
     }
 
+    pub(crate) fn has_required_goals(&self) -> bool {
+        self.config
+            .targets
+            .iter()
+            .any(|target| target.item.required)
+    }
+
     pub fn required_complete(&self) -> bool {
-        !self.required_pending() && !self.progress_unknown
+        self.required_status() == GoalStatus::Collected
+    }
+
+    fn required_status(&self) -> GoalStatus {
+        let mut status = GoalStatus::Collected;
+        for (&kind, item) in &self.items {
+            if !item.required {
+                continue;
+            }
+            if !self.progress_known(kind) {
+                // One unresolved assignment can cover at most one copy of that exact card.
+                if kind == GoalKind::Card
+                    && !self.progress_unknown
+                    && let Some(missing) = item.strict_pending()
+                    && missing.iter().any(|name| {
+                        missing.iter().filter(|n| *n == name).count() > self.unresolved_cards(name)
+                    })
+                {
+                    return GoalStatus::Running;
+                }
+                status = GoalStatus::Unverified;
+            } else if item.required_remaining() > 0 {
+                return GoalStatus::Running;
+            }
+        }
+        status
     }
 
     pub fn status(&self) -> GoalStatus {
-        if self.items.is_empty() || self.required_pending() {
+        if self.items.is_empty() {
             GoalStatus::Running
         } else {
-            GoalStatus::Collected
+            self.required_status()
         }
     }
 
@@ -1038,6 +1509,58 @@ impl GoalLedger {
         let mut next = Self::new(self.config.clone());
         next.round = self.round.saturating_add(1);
         next
+    }
+
+    pub(crate) fn set_season_targets(
+        &mut self,
+        section: GoalSection,
+        linked_s3: bool,
+        targets: &[GoalTarget],
+    ) {
+        self.config.section = section;
+        self.config.linked_s3 = linked_s3;
+        for kind in [
+            GoalKind::Engraving,
+            GoalKind::Mask,
+            GoalKind::MaskEngraving,
+            GoalKind::Memory,
+            GoalKind::Desire,
+        ] {
+            let next = targets.iter().find(|target| target.kind == kind);
+            if self
+                .config
+                .targets
+                .iter()
+                .find(|target| target.kind == kind)
+                == next
+            {
+                continue;
+            }
+            self.config.targets.retain(|target| target.kind != kind);
+            self.resolve_kind(kind);
+            if let Some(target) = next {
+                self.config.targets.push(target.clone());
+                self.items.insert(kind, target.item.clone());
+            } else {
+                self.items.remove(&kind);
+            }
+            match kind {
+                GoalKind::Mask => self.mask = None,
+                GoalKind::MaskEngraving => {
+                    self.mask_engravings.clear();
+                    self.mask_progress_unknown = false;
+                }
+                GoalKind::Engraving => {
+                    self.slot_engravings.clear();
+                    self.unverified_marks.clear();
+                }
+                GoalKind::Memory => {
+                    self.memory_upgrade_pending = next.is_some();
+                    self.memory_upgrade_unavailable = false;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn need_opening(&self) -> bool {
@@ -1186,8 +1709,12 @@ impl DestinyScoring {
         let mut weights = self.prices[0];
         weights[0] = 1.0;
 
-        let card = ledger.live(GoalKind::Card);
-        let card = card.as_ref().map(|goal| goal.item.label());
+        let pending_cards = ledger.live(GoalKind::Card);
+        let accepts_card = |wanted: &str| {
+            pending_cards
+                .as_ref()
+                .is_some_and(|goal| goal.accepted.iter().any(|name| name.as_str() == wanted))
+        };
         let accepts = |slot, wanted: &[&str]| {
             ledger.live(GoalKind::Gear(slot)).is_some_and(|goal| {
                 goal.accepted
@@ -1210,7 +1737,7 @@ impl DestinyScoring {
                 GoalKind::Gear(Accessory),
                 &["过…机关", "破碎核心", "终极指令"],
             );
-        let opening_card = matches!(card, Some("环绕之光" | "梦之边境"));
+        let opening_card = accepts_card("环绕之光") || accepts_card("梦之边境");
         let engraving = ledger.need(GoalKind::Engraving).is_some();
         let sky_gear = accepts(Weapon, &["符…样锤", "讥笑匕首", "欺…匕首"])
             || accepts(Accessory, &["过…机关"])
@@ -1221,8 +1748,8 @@ impl DestinyScoring {
             accepts(Weapon, &["混沌之识", "乱世之触"]) || accepts(Accessory, &["随机之球"]);
 
         for (index, active) in [
-            (1, card == Some("急救包")),
-            (3, opening_card || card == Some("装备包")),
+            (1, accepts_card("急救包")),
+            (3, opening_card || accepts_card("装备包")),
             (5, opening_card),
             (6, engraving),
             (7, sky_gear || engraving),

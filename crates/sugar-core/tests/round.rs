@@ -1,7 +1,7 @@
 use sugar_core::{
     ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, EventQuotas, FrameSnapshot,
     GoalActor, GoalConfig, GoalLedger, GoalSection, PageId,
-    round::{Round, RoundConfig, RoundObservation},
+    round::{DecisionDomain, Round, RoundConfig, RoundObservation},
     route_map::FloorProgress,
     rules_common::CheckpointObservation,
 };
@@ -20,6 +20,46 @@ fn round() -> Round {
         }),
         0,
     )
+}
+
+#[test]
+fn confirmed_frames_report_the_rule_owner_and_candidates_report_engine_wait() {
+    use sugar_core::{desire_shop::DesireShopStage, entry::TeamMode, seasons::Season};
+
+    for (page, expected) in [
+        (PageId::Confirmation, DecisionDomain::Modal),
+        (PageId::Notice, DecisionDomain::Notice),
+        (PageId::Formation, DecisionDomain::Entry),
+        (PageId::CodexSlot, DecisionDomain::Codex),
+        (PageId::DesireReward, DecisionDomain::Reward),
+        (PageId::BossChoice, DecisionDomain::Season),
+        (PageId::Shop, DecisionDomain::Route),
+        (PageId::Story, DecisionDomain::Common),
+    ] {
+        let mut round = round();
+        round.config.season.season = Season::S5;
+        round.config.season.farming = true;
+        round.config.entry.enabled = matches!(page, PageId::Formation | PageId::Home);
+        round.config.codex.enabled = page == PageId::CodexSlot;
+        let mut view = RoundObservation::default();
+        view.entry.mode = Some(TeamMode::Normal);
+        view.entry.team_storage = Some(true);
+        view.common.modal.safe_cancel = Some([435, 454].into());
+        if page == PageId::DesireReward {
+            round.rewards.desire_shop.begin("自恋".into());
+            view.desire_shop.stage = Some(DesireShopStage::Receipt);
+            view.desire_shop.receipt_name = Some("自恋".into());
+            view.desire_shop.close_ready = true;
+        }
+        let first = round.on_frame(100, FrameSnapshot::known(1, page), &view);
+        assert_eq!(first.domain, DecisionDomain::Engine, "{page:?}");
+        let confirmed = round.on_frame(1_000, FrameSnapshot::known(2, page), &view);
+        assert_eq!(
+            confirmed.domain, expected,
+            "{page:?}: {:?}",
+            confirmed.engine
+        );
+    }
 }
 
 #[test]
@@ -104,6 +144,147 @@ fn round_restart_does_not_tap_an_unverified_menu_or_confirm_crystals() {
             ),
             "{step:?}"
         );
+    }
+}
+
+#[test]
+fn round_restart_watchdog_uses_the_host_when_already_outside() {
+    use sugar_core::Recovery;
+    for page in [
+        PageId::Formation,
+        PageId::CodexSlot,
+        PageId::CodexSynthesis,
+        PageId::SeasonList,
+        PageId::StorageList,
+        PageId::CodexReward,
+        PageId::Home,
+    ] {
+        let mut round = round();
+        round.enable_round_restart_on_stall();
+        let blank = RoundObservation::default();
+        for (time, seq, page) in [
+            (100, 1, PageId::Battle),
+            (300, 2, PageId::Battle),
+            (600, 3, page),
+            (900, 4, page),
+        ] {
+            let step = round
+                .on_frame(time, FrameSnapshot::known(seq, page), &blank)
+                .engine;
+            if let EngineStep::Act(action) = step {
+                round.control(
+                    time + 1,
+                    EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        let mut recovered = false;
+        for (time, seq) in [(181_000, 5), (185_000, 6), (190_000, 7)] {
+            let step = round
+                .on_frame(time, FrameSnapshot::known(seq, page), &blank)
+                .engine;
+            if let EngineStep::Recover(intent) = step
+                && intent.ticket.is_some()
+            {
+                assert_eq!(intent.reason, Recovery::Watchdog, "{page:?}");
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "host recovery missing on {page:?}");
+        assert!(!round.restarting_round_on_stall(), "{page:?}");
+    }
+}
+
+#[test]
+fn leaving_a_run_prevents_recovery_touches_on_a_following_unknown_screen() {
+    use sugar_core::{Engine, MotionFingerprint, RuleDecision};
+
+    for page in [
+        PageId::Formation,
+        PageId::StorageList,
+        PageId::CodexSynthesis,
+        PageId::SeasonList,
+        PageId::Home,
+    ] {
+        let mut engine = Engine::new(EngineConfig::default(), 0);
+        for (seq, time, known) in [
+            (1, 100, PageId::Battle),
+            (2, 400, PageId::Battle),
+            (3, 700, page),
+            (4, 1_000, page),
+        ] {
+            engine.on_frame(time, FrameSnapshot::known(seq, known), |_| {
+                RuleDecision::Idle
+            });
+        }
+        for (seq, time) in [
+            (5, 2_000),
+            (6, 12_500),
+            (7, 17_500),
+            (8, 27_500),
+            (9, 37_500),
+        ] {
+            let step = engine.on_frame(
+                time,
+                FrameSnapshot::unknown(seq, Some(MotionFingerprint(1))),
+                |_| RuleDecision::Idle,
+            );
+            assert!(!matches!(step, EngineStep::Act(_)), "{page:?}: {step:?}");
+        }
+    }
+}
+
+#[test]
+fn a_frozen_or_black_screen_escalates_after_one_escape_window_and_retries_the_host() {
+    use sugar_core::{MotionFingerprint, Recovery, WaitReason};
+    for becomes_black in [false, true] {
+        let mut round = round();
+        round.enable_round_restart_on_stall();
+        let mut view = RoundObservation::default();
+        view.common.escape_menu_visible = true;
+        let story = |seq| FrameSnapshot::known(seq, PageId::Story);
+        round.on_frame(0, story(1), &view);
+        round.on_frame(250, story(2), &view);
+        let initial = round.on_frame(180_500, story(3), &view).engine;
+        assert!(
+            matches!(initial, EngineStep::Recover(intent) if intent.reason == Recovery::ClearRecognition && intent.ticket.is_none())
+        );
+        assert!(round.restarting_round_on_stall());
+        round.on_frame(180_750, story(4), &view);
+        let EngineStep::Act(action) = round.on_frame(181_000, story(5), &view).engine else {
+            panic!("escape attempt not sent")
+        };
+        assert_eq!(action.action, ActionTag::EscapeMenu);
+        round.control(
+            181_001,
+            EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+        );
+
+        let stalled = |seq| {
+            if becomes_black {
+                FrameSnapshot::unknown(seq, Some(MotionFingerprint(1)))
+            } else {
+                story(seq)
+            }
+        };
+        let EngineStep::Recover(intent) = round.on_frame(192_501, stalled(6), &view).engine else {
+            panic!("expired escape window must escalate")
+        };
+        assert_eq!(intent.reason, Recovery::Watchdog);
+        assert!(!round.restarting_round_on_stall());
+        assert_eq!(
+            round.control(
+                192_502,
+                EngineEvent::RecoveryFinished(intent.ticket.unwrap(), false)
+            ),
+            EngineStep::Wait(WaitReason::BackoffUntil(207_502))
+        );
+        let EngineStep::Recover(retry) = round.on_frame(207_502, stalled(7), &view).engine else {
+            panic!("retry host recovery after backoff")
+        };
+        assert!(retry.ticket.is_some());
+        assert!(!round.restarting_round_on_stall());
     }
 }
 
@@ -257,6 +438,66 @@ fn a_business_watchdog_request_cannot_restart_before_the_watchdog_deadline() {
         matches!(engine.on_frame(180_300, frame(4), recover), EngineStep::Recover(intent)
         if intent.reason==Recovery::Watchdog && intent.ticket.is_some())
     );
+}
+
+#[test]
+fn consecutive_route_nodes_can_use_the_same_button_without_waiting_for_the_old_tap() {
+    use sugar_core::{
+        BoardFingerprint,
+        route_map::{MapEvidence, MapTile, NodePosition, RouteNode},
+    };
+    let mut run = round();
+    run.config.routes.map.farming = true;
+    run.config.routes.map.full_flow = true;
+    let mut picks = Vec::new();
+    for seq in 1..=14 {
+        let now = seq * 200;
+        let page = if (7..=8).contains(&seq) {
+            PageId::Battle
+        } else {
+            PageId::Route
+        };
+        let mut obs = RoundObservation::default();
+        if page == PageId::Route {
+            let column = if seq < 7 { 2 } else { 3 };
+            let origin = NodePosition::new(3, column).unwrap();
+            let mut map = MapEvidence::default();
+            map.fingerprint = Some(BoardFingerprint(seq));
+            map.upper = Some(true);
+            map.set_origin(origin, Some(true));
+            for row in 1..=5 {
+                let next = NodePosition::new(row, column + 1).unwrap();
+                map.graph.set_link(origin, next, Some(row == 3));
+                if row == 3 {
+                    map.graph.set_tile(
+                        next,
+                        Some(MapTile {
+                            kind: RouteNode::Battle,
+                            reward: Default::default(),
+                        }),
+                    );
+                }
+            }
+            obs.route.map = Some(map);
+        }
+        if let EngineStep::Act(a) = run
+            .on_frame(now, FrameSnapshot::known(seq, page), &obs)
+            .engine
+        {
+            if page == PageId::Route {
+                assert_eq!(a.action, ActionTag::RouteSelect);
+                picks.push((seq, a.visit, a.input));
+            }
+            run.control(
+                now + 1,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(picks.len(), 2, "{picks:?}");
+    assert!(picks[0].0 <= 6 && picks[1].0 >= 9);
+    assert_ne!(picks[0].1, picks[1].1);
+    assert_eq!(picks[0].2, picks[1].2);
 }
 
 #[test]
@@ -498,12 +739,221 @@ fn verified_cancel_releases_only_matching_clinic_and_extra_reward_state() {
 }
 
 #[test]
-fn ordinary_and_flash_notices_wait_for_the_opening_animation_before_closing() {
-    use sugar_core::{InputCommand, LogicalPoint, rules_common::NoticeKind};
+fn result_rechecks_the_visible_stage_and_bounds_same_button_retries() {
+    use sugar_core::rules_common::ResultButton::{Confirm, Next, Obscured};
+    for report in [
+        DeliveryReport::Sent,
+        DeliveryReport::DeliveryUnknown,
+        DeliveryReport::TimedOut,
+    ] {
+        let mut run = round();
+        let mut clicks = Vec::new();
+        let mut exited = false;
+        for seq in 1..=150 {
+            let now = seq * 100;
+            let button = match now {
+                0..=700 | 1500..=2400 | 4900..=5300 => Obscured,
+                800..=1400 => Next,
+                _ => Confirm,
+            };
+            let mut obs = RoundObservation::default();
+            obs.common.result_button = Some(button);
+            let frame = FrameSnapshot::known(seq, PageId::ExplorationResult);
+            if let EngineStep::Act(a) = run.on_frame(now, frame, &obs).engine {
+                assert_ne!(button, Obscured);
+                if a.action == ActionTag::RecoveryBack {
+                    exited = true;
+                    break;
+                }
+                assert_eq!(a.action, ActionTag::ExplorationResultContinue);
+                clicks.push((button, now));
+                run.control(now + 1, EngineEvent::Delivery(a.attempt, report));
+            }
+        }
+        assert_eq!(
+            clicks.iter().map(|p| p.0).collect::<Vec<_>>(),
+            [Next, Confirm, Confirm, Confirm]
+        );
+        assert!(clicks[1].1 - clicks[0].1 < 3000);
+        assert!(clicks[1..].windows(2).all(|w| w[1].1 - w[0].1 >= 3000));
+        assert!(exited);
+    }
+}
 
-    for (kind, subtype) in [
-        (NoticeKind::Other, Some(0)),
-        (NoticeKind::CardFlashResult, None),
+#[test]
+fn notice_after_fade_waits_once_and_same_screen_retries_are_bounded() {
+    for jitter in [false, true] {
+        let mut run = round();
+        let obs = RoundObservation::default();
+        let mut clicks = Vec::new();
+        for seq in 1..=101 {
+            let now = (seq - 1) * 100;
+            let mut frame = FrameSnapshot::known(seq, PageId::Notice);
+            frame.subtype = Some(0);
+            if (400..1300).contains(&now) || (jitter && now >= 1300 && seq % 3 == 0) {
+                frame = FrameSnapshot::unknown(seq, None);
+            }
+            if let EngineStep::Act(a) = run.on_frame(now, frame, &obs).engine {
+                if a.action == ActionTag::RecoveryBack {
+                    assert_eq!(clicks.len(), 3);
+                    break;
+                }
+                assert_eq!(a.action, ActionTag::CloseNotice);
+                clicks.push(now);
+                run.control(
+                    now + 1,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        assert!((1600..=2100).contains(&clicks[0]), "{clicks:?}");
+        assert!((2..=3).contains(&clicks.len()), "{clicks:?}");
+        assert!((1200..=2000).contains(&(clicks[1] - clicks[0])));
+    }
+}
+
+#[test]
+fn stuck_notice_rechecks_before_one_exit_then_recovers() {
+    for report in [
+        DeliveryReport::Sent,
+        DeliveryReport::TimedOut,
+        DeliveryReport::DeliveryUnknown,
+    ] {
+        for disappears in [true, false] {
+            let mut run = round();
+            let mut taps = 0;
+            let mut exits = 0;
+            let mut recovered = false;
+            for seq in 1..=160 {
+                let now = seq * 100;
+                let page = if disappears && now >= 4400 {
+                    PageId::Loading
+                } else {
+                    PageId::Notice
+                };
+                let step = run.on_frame(
+                    now,
+                    FrameSnapshot::known(seq, page),
+                    &RoundObservation::default(),
+                );
+                match step.engine {
+                    EngineStep::Act(a) => {
+                        assert_eq!(page, PageId::Notice);
+                        match a.action {
+                            ActionTag::CloseNotice => taps += 1,
+                            ActionTag::RecoveryBack => {
+                                assert_eq!(taps, 3);
+                                assert!(now >= 5400);
+                                exits += 1;
+                            }
+                            _ => panic!("{a:?}"),
+                        }
+                        run.control(now + 1, EngineEvent::Delivery(a.attempt, report));
+                    }
+                    EngineStep::Recover(r) if r.ticket.is_some() => {
+                        recovered = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (taps, exits, recovered),
+                (3, usize::from(!disappears), !disappears),
+                "{report:?}, leaves={disappears}"
+            );
+        }
+    }
+}
+
+#[test]
+fn notice_normal_close_can_be_followed_by_a_different_prompt() {
+    let mut run = round();
+    let obs = RoundObservation::default();
+    let mut clicks = Vec::new();
+    for seq in 1..=41 {
+        let now = (seq - 1) * 100;
+        let mut frame = FrameSnapshot::known(seq, PageId::Notice);
+        frame.subtype = Some(u16::from(now >= 900));
+        if now >= 1800 {
+            frame = FrameSnapshot::known(seq, PageId::Loading);
+        }
+        if let EngineStep::Act(a) = run.on_frame(now, frame, &obs).engine {
+            assert_eq!(a.action, ActionTag::CloseNotice);
+            clicks.push(now);
+            run.control(
+                now + 1,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(clicks, [800, 1700]);
+}
+
+#[test]
+#[ignore = "requires the archived D3/D4 performance timeline"]
+fn real_notice_timing_after_flash() {
+    let rows = std::fs::read_to_string(std::env::var_os("SUGAR_NOTICE_TIMELINE").unwrap()).unwrap();
+    let rows: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    let mut early = 0;
+    for first in [
+        1084, 1724, 2590, 3023, 3099, 3425, 3992, 4151, 6717, 7222, 8240,
+    ] {
+        let index = rows.iter().position(|r| r["sequence"] == first).unwrap();
+        let mut start = index;
+        while rows[start - 1]["pageId"] == 5 {
+            start -= 1;
+        }
+        while rows[start - 1]["pageId"] == 8 {
+            start -= 1;
+        }
+        let mut run = round();
+        let mut delay = None;
+        let ms = |r: &serde_json::Value| r["decisionStartUs"].as_u64().unwrap() / 1000;
+        for r in &rows[start..=index + 10] {
+            let seq = r["sequence"].as_u64().unwrap();
+            let mut frame = FrameSnapshot::known(seq, PageId::Notice);
+            frame.subtype = Some(0);
+            if r["pageId"] == 5 {
+                frame = FrameSnapshot::unknown(seq, None);
+            }
+            let out = run.on_frame(
+                ms(r) - ms(&rows[start]),
+                frame,
+                &RoundObservation::default(),
+            );
+            if let EngineStep::Act(a) = out.engine {
+                assert_eq!(a.action, ActionTag::CloseNotice);
+                delay = Some(ms(r).saturating_sub(ms(&rows[index])));
+                break;
+            }
+        }
+        let delay = delay.unwrap();
+        eprintln!("return={first} close_after={delay}ms");
+        early += usize::from(delay < 300);
+        assert!(delay <= 700);
+    }
+    assert_eq!(early, 0);
+}
+
+#[test]
+fn ordinary_and_flash_notices_wait_for_the_opening_animation_before_closing() {
+    use sugar_core::{
+        InputCommand, LogicalPoint,
+        notice::{NoticeKind, NoticePrompt},
+    };
+
+    for (kind, subtype, settled_at) in [
+        (NoticeKind::Prompt(NoticePrompt::Other), Some(0), 1_350),
+        (NoticeKind::Prompt(NoticePrompt::Other), Some(1), 1_350),
+        (
+            NoticeKind::Prompt(NoticePrompt::CardFlashResult),
+            None,
+            1_000,
+        ),
     ] {
         let mut run = round();
         let mut view = RoundObservation::default();
@@ -515,19 +965,200 @@ fn ordinary_and_flash_notices_wait_for_the_opening_animation_before_closing() {
         run.on_frame(200, FrameSnapshot::known(2, PageId::Event), &view);
         view.common.notice.kind = kind;
         run.on_frame(500, notice(3), &view);
-        for (at, sequence) in [(650, 4), (800, 5), (950, 6)] {
-            let step = run.on_frame(at, notice(sequence), &view).engine;
+        for (at, sequence) in [(650, 4), (800, 5), (settled_at - 1, 6)] {
+            let outcome = run.on_frame(at, notice(sequence), &view);
+            assert_eq!(outcome.notice_reason, Some("等待通知稳定 · 关闭键尚在过渡"));
+            let step = outcome.engine;
             assert!(
                 matches!(step, EngineStep::Wait(_)),
                 "{kind:?} at {at}: {step:?}"
             );
         }
-        let step = run.on_frame(1000, notice(7), &view).engine;
+        let outcome = run.on_frame(settled_at, notice(7), &view);
+        assert_eq!(outcome.notice_reason, Some("关闭通知 · 普通提示"));
+        let step = outcome.engine;
         assert!(
             matches!(step, EngineStep::Act(intent) if intent.action == ActionTag::CloseNotice
                 && intent.input == InputCommand::Tap(LogicalPoint::new(695, 674))),
             "{kind:?}",
         );
+    }
+}
+
+#[test]
+fn opening_taps_wait_for_the_confirmed_page_before_the_first_send() {
+    use sugar_core::{InputCommand, LogicalPoint, entry::TeamMode};
+
+    for (page, action, point) in [
+        (PageId::Formation, ActionTag::TeamEnter, [1160, 659]),
+        (PageId::CardOffer, ActionTag::SkipReward, [915, 669]),
+    ] {
+        let mut run = round();
+        run.config.entry.enabled = true;
+        let mut view = RoundObservation::default();
+        view.entry.mode = Some(TeamMode::Normal);
+        let frame = |sequence| FrameSnapshot::known(sequence, page);
+        for (at, seq) in [(100, 1), (250, 2), (400, 3), (899, 4)] {
+            assert!(
+                matches!(
+                    run.on_frame(at, frame(seq), &view).engine,
+                    EngineStep::Wait(_)
+                ),
+                "{page:?} at {at}"
+            );
+        }
+        let EngineStep::Act(first) = run.on_frame(900, frame(5), &view).engine else {
+            panic!("first {action:?} after the page settles")
+        };
+        assert_eq!(first.action, action);
+        assert_eq!(first.input, InputCommand::Tap(LogicalPoint(point)));
+        run.control(
+            901,
+            EngineEvent::Delivery(first.attempt, DeliveryReport::Sent),
+        );
+        for (at, seq) in [(1_300, 6), (1_600, 7), (4_200, 8)] {
+            let step = run
+                .on_frame(
+                    at,
+                    FrameSnapshot::known(seq, PageId::Route),
+                    &RoundObservation::default(),
+                )
+                .engine;
+            assert!(
+                !matches!(step, EngineStep::Act(intent) if intent.action == action),
+                "successful opening tap was retried"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordinary_story_changes_ink_every_frame_without_blocking_or_resetting_retries() {
+    use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint};
+
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    let mut clicks = Vec::new();
+    // Same continue arrow, unstable subtitles and short gaps like the incident.
+    for seq in 1..=90 {
+        let now = 150 * seq;
+        let frame = if seq % 7 == 0 {
+            FrameSnapshot::unknown(seq, None)
+        } else {
+            FrameSnapshot::known(seq, PageId::Story)
+        };
+        view.common.story_continue = frame.page == PageId::Story;
+        view.common.story_board = view.common.story_continue.then_some(BoardFingerprint(seq));
+        match run.on_frame(now, frame, &view).engine {
+            EngineStep::Act(act) => {
+                assert_eq!(frame.page, PageId::Story);
+                clicks.push((now, act.visit, act.action));
+                run.control(
+                    now + 55,
+                    EngineEvent::Delivery(act.attempt, DeliveryReport::Sent),
+                );
+            }
+            EngineStep::Wait(_) => {}
+            step => panic!("unexpected {step:?}"),
+        }
+    }
+    assert_eq!(clicks.len(), 3, "{clicks:?}");
+    assert_eq!(clicks[0].0, 300);
+    assert_eq!(clicks[0].2, ActionTag::StoryContinue);
+    assert_eq!(clicks[1].2, ActionTag::StoryContinue);
+    assert_eq!(clicks[2].2, ActionTag::StorySafeTap);
+    assert!(clicks.iter().all(|c| c.1 == clicks[0].1));
+
+    // A new stable line must still receive its own click budget.
+    view.common.story_board = Some(BoardFingerprint(1000));
+    let mut next = None;
+    for seq in 91..=93 {
+        if let EngineStep::Act(intent) = run
+            .on_frame(seq * 150, FrameSnapshot::known(seq, PageId::Story), &view)
+            .engine
+        {
+            next = Some(intent);
+            break;
+        }
+    }
+    let next = next.expect("stable new line");
+    assert_ne!(next.visit, clicks[0].1);
+    assert_eq!(next.input, InputCommand::Tap(LogicalPoint::new(1196, 623)));
+}
+
+#[test]
+#[ignore = "requires SUGAR_STORY_TIMELINE from the 2026-12-12 incident"]
+fn story_replays_recorded_interleaving_with_unstable_subtitles() {
+    use sugar_core::BoardFingerprint;
+
+    let log = std::fs::read_to_string(std::env::var_os("SUGAR_STORY_TIMELINE").unwrap()).unwrap();
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    let mut first = None;
+    let mut sent = Vec::new();
+    let mut frames = 0;
+    for line in log.lines() {
+        let row: serde_json::Value = serde_json::from_str(line).unwrap();
+        let seq = row["sequence"].as_u64().unwrap_or_default();
+        if row["kind"] != "frame" || !(71611..=72827).contains(&seq) {
+            continue;
+        }
+        let at = row["decisionStartUs"].as_u64().unwrap() / 1000;
+        let now = at - *first.get_or_insert(at);
+        // The trace has page IDs and timestamps but no text hashes. Inject
+        // different hashes after the recorded first tap to model moving text.
+        let frame = if row["pageId"] == 4 {
+            view.common.story_continue = true;
+            view.common.story_board = Some(BoardFingerprint(seq.max(71612)));
+            FrameSnapshot::known(seq, PageId::Story)
+        } else {
+            assert_eq!(row["pageId"], 5);
+            FrameSnapshot::unknown(seq, None)
+        };
+        frames += 1;
+        match run.on_frame(now, frame, &view).engine {
+            EngineStep::Act(act) => {
+                assert_eq!(frame.page, PageId::Story);
+                sent.push((seq, now, act.action));
+                run.control(
+                    now + 55,
+                    EngineEvent::Delivery(act.attempt, DeliveryReport::Sent),
+                );
+            }
+            EngineStep::Wait(_) => {}
+            step => panic!("seq={seq} got {step:?}"),
+        }
+    }
+    println!("frames={frames} taps={sent:?}");
+    assert_eq!(frames, 1217);
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].0, 71612);
+    assert_eq!(sent[1].2, ActionTag::StoryContinue);
+    assert!(sent[1].1 - sent[0].1 < 4000);
+    assert_eq!(sent[2].2, ActionTag::StorySafeTap);
+}
+
+#[test]
+fn story_branch_and_incomplete_overlay_do_not_use_the_continue_arrow() {
+    use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint, rules_common::StorySide};
+    let mut view = RoundObservation::default();
+    view.common.story_continue = true;
+    view.common.story_side = Some(StorySide::Left);
+    let mut run = round();
+    for seq in 1..=6 {
+        let mut frame = FrameSnapshot::known(seq, PageId::Story);
+        frame.flags.overlay_incomplete = seq <= 4;
+        frame.subtype = Some(if seq <= 4 { 0 } else { 1 });
+        view.common.story_board = Some(BoardFingerprint(seq.min(5)));
+        let step = run.on_frame(seq * 200, frame, &view).engine;
+        if seq < 6 {
+            assert!(matches!(step, EngineStep::Wait(_)));
+        } else {
+            let EngineStep::Act(intent) = step else {
+                panic!("{step:?}")
+            };
+            assert_eq!(intent.input, InputCommand::Tap(LogicalPoint::new(293, 327)));
+        }
     }
 }
 
@@ -613,6 +1244,238 @@ fn ordinary_story_rearms_on_the_next_text_without_rearming_the_same_board() {
     };
     assert_eq!(next.action, ActionTag::StoryContinue);
     assert_ne!(next.visit, first.visit);
+}
+
+#[test]
+fn flash_retry_prefers_the_same_card_until_a_new_preset_or_page_is_seen() {
+    use sugar_core::{InputCommand, reward_cards::FlashBadge};
+    for (next, changed, expected) in [
+        (false, false, vec![969, 969]),
+        (false, true, vec![969, 323]),
+        (true, false, vec![969]),
+    ] {
+        let mut run = round();
+        let mut obs = RoundObservation::default();
+        obs.cards.flash_visible = [Some(true); 3];
+        obs.cards.flash_badges = [Some(FlashBadge::Ordinary); 3];
+        obs.cards.recommendations = [Some(false); 6];
+        let mut taps = Vec::new();
+        for seq in 1..=31 {
+            let now = seq * 100;
+            obs.cards.recommendations[2] = Some(taps.is_empty());
+            obs.cards.recommendations[0] = Some(!taps.is_empty() && changed);
+            let page = if next && !taps.is_empty() {
+                PageId::Loading
+            } else {
+                PageId::FlashEffect
+            };
+            if let EngineStep::Act(a) = run
+                .on_frame(now, FrameSnapshot::known(seq, page), &obs)
+                .engine
+            {
+                assert_eq!(a.action, ActionTag::FlashEffectChoose);
+                if taps.is_empty() {
+                    assert!(now <= 400);
+                }
+                let InputCommand::Tap(p) = a.input else {
+                    panic!()
+                };
+                taps.push(p.0[0]);
+                run.control(
+                    now + 1,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        assert_eq!(taps, expected);
+    }
+}
+
+#[test]
+fn flash_stable_middle_survives_particle_noise_on_another_slot() {
+    use sugar_core::{InputCommand, reward_cards::FlashBadge::Ordinary};
+    let mut run = round();
+    let mut obs = RoundObservation::default();
+    obs.cards.flash_visible = [Some(true); 3];
+    obs.cards.recommendations = [Some(false); 6];
+    for seq in 1..=24 {
+        obs.cards.flash_badges = [(seq % 2 == 0).then_some(Ordinary), Some(Ordinary), None];
+        obs.cards.recommendations[2] = (seq % 3 == 0).then_some(false);
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                seq * 100,
+                FrameSnapshot::known(seq, PageId::FlashEffect),
+                &obs,
+            )
+            .engine
+        {
+            assert_eq!(a.input, InputCommand::Tap([646, 333].into()));
+            return;
+        }
+    }
+    panic!("a stable ordinary candidate should not wait for unrelated effects");
+}
+
+#[test]
+fn flash_alternating_ordinary_badges_progress_on_the_current_visible_choice() {
+    use sugar_core::{InputCommand, reward_cards::FlashBadge::Ordinary};
+    let mut run = round();
+    let mut obs = RoundObservation::default();
+    obs.cards.flash_visible = [Some(true); 3];
+    obs.cards.recommendations = [Some(false); 6];
+    for seq in 1..=33 {
+        obs.cards.flash_badges = [Some(Ordinary), (seq % 2 == 0).then_some(Ordinary), None];
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                seq * 100,
+                FrameSnapshot::known(seq, PageId::FlashEffect),
+                &obs,
+            )
+            .engine
+        {
+            let x = if seq % 2 == 0 { 646 } else { 323 };
+            assert_eq!(a.input, InputCommand::Tap([x, 333].into()));
+            return;
+        }
+    }
+    panic!("badge flicker kept restarting the scan");
+}
+
+#[test]
+fn flash_badges_keep_presets_first_then_prefer_ordinary_and_skip_all_divine() {
+    use FlashBadge::{Divine, Ordinary};
+    use sugar_core::{InputCommand, LogicalPoint, reward_cards::FlashBadge};
+
+    for (badges, preset, skip_center, skip_right, expected, x) in [
+        (
+            [Some(Ordinary), Some(Divine), Some(Ordinary)],
+            Some(1),
+            true,
+            false,
+            ActionTag::FlashEffectChoose,
+            645,
+        ),
+        (
+            [Some(Ordinary), Some(Divine), Some(Ordinary)],
+            None,
+            true,
+            false,
+            ActionTag::FlashEffectChoose,
+            321,
+        ),
+        (
+            [Some(Divine); 3],
+            None,
+            false,
+            true,
+            ActionTag::FlashEffectSkip,
+            1160,
+        ),
+        (
+            [Some(Divine); 3],
+            None,
+            true,
+            false,
+            ActionTag::FlashEffectSkip,
+            915,
+        ),
+        (
+            [Some(Divine); 3],
+            None,
+            false,
+            false,
+            ActionTag::FlashEffectChoose,
+            645,
+        ),
+        (
+            [Some(Divine), None, Some(Divine)],
+            None,
+            false,
+            true,
+            ActionTag::FlashEffectChoose,
+            645,
+        ),
+    ] {
+        let mut run = round();
+        let mut view = RoundObservation::default();
+        view.cards.flash_visible = [Some(true); 3];
+        view.cards.flash_badges = badges;
+        view.cards.recommendations = [Some(false); 6];
+        view.cards.skip_ready = Some(skip_center);
+        view.cards.flash_right_skip_ready = Some(skip_right);
+        if let Some(index) = preset {
+            view.cards.recommendations[index] = Some(true);
+        }
+        let input = (0..=4000)
+            .step_by(250)
+            .enumerate()
+            .find_map(|(seq, now)| {
+                let step = run.on_frame(
+                    now,
+                    FrameSnapshot::known(seq as u64 + 1, PageId::FlashEffectNext),
+                    &view,
+                );
+                match step.engine {
+                    EngineStep::Wait(_) => None,
+                    EngineStep::Act(intent) => Some(intent),
+                    other => panic!("{other:?} for {badges:?}"),
+                }
+            })
+            .expect("a verified flash should progress");
+        let y = if expected == ActionTag::FlashEffectSkip {
+            669
+        } else {
+            299
+        };
+        assert_eq!(
+            (input.action, input.input),
+            (expected, InputCommand::Tap(LogicalPoint::new(x, y)))
+        );
+    }
+}
+
+#[test]
+fn expired_divine_flash_selection_releases_unknown_screen_recovery() {
+    use sugar_core::{MotionFingerprint, Recovery};
+
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    view.cards.recommendations[1] = Some(true);
+    run.on_frame(0, FrameSnapshot::known(1, PageId::FlashEffectNext), &view);
+    let EngineStep::Act(flash) = run
+        .on_frame(250, FrameSnapshot::known(2, PageId::FlashEffectNext), &view)
+        .engine
+    else {
+        panic!("expected the recommended effect");
+    };
+    assert_eq!(flash.action, ActionTag::FlashEffectChoose);
+    run.control(
+        251,
+        EngineEvent::Delivery(flash.attempt, DeliveryReport::Sent),
+    );
+    let unknown = |seq| FrameSnapshot::unknown(seq, Some(MotionFingerprint(5)));
+    assert!(matches!(
+        run.on_frame(500, unknown(3), &view).engine,
+        EngineStep::Wait(_)
+    ));
+    assert_eq!(run.engine.pending_attempt(), Some(flash.attempt));
+
+    let mut cleared = false;
+    let mut attempted_safe_exit = false;
+    for (index, now) in (2_000..20_000).step_by(500).enumerate() {
+        match run.on_frame(now, unknown(index as u64 + 4), &view).engine {
+            EngineStep::Recover(recovery) if recovery.reason == Recovery::ClearRecognition => {
+                cleared = true
+            }
+            EngineStep::Act(act) if act.action == ActionTag::UnknownSafeTap => {
+                attempted_safe_exit = true;
+                break;
+            }
+            EngineStep::Wait(_) => {}
+            step => panic!("unexpected unknown-frame action: {step:?}"),
+        }
+    }
+    assert!(cleared && attempted_safe_exit);
 }
 
 #[test]

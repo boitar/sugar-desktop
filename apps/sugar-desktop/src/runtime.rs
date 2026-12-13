@@ -1,9 +1,14 @@
+mod collection;
 mod diagnostics;
 mod incidents;
 mod io;
 mod model;
+mod plan;
+#[cfg(test)]
+mod plan_tests;
 mod route_diagnostics;
 mod smoke;
+mod statistics;
 mod watchdog;
 
 use std::{
@@ -20,6 +25,7 @@ use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_core::{
     GoalLedger, RunMode, Watchdog,
+    combat::{CombatConfig, TaskMode},
     round::{Round, RoundConfig},
     settings::{SettingsCatalog, SugarSettings},
 };
@@ -30,7 +36,8 @@ use sugar_driver::{
 use sugar_ocr_onnx::{LocalOcr, ModelConfig};
 use sugar_runner::{
     Control, Diagnosis, FrameTiming, LiveObserver, OBSERVATION_TIMEOUT, Observer, RunConfiguration,
-    RunState, RunStatus, Runner, StartError, TimingClock, TimingEvent, start_configured,
+    RunState, RunStatus, Runner, SceneContinuity, StartError, TimingClock, TimingEvent,
+    start_configured,
 };
 use sugar_vision::{Config, RgbaFrame};
 use tokio::{
@@ -40,11 +47,14 @@ use tokio::{
 
 use self::io::{EventSink, render_preview, save_capture};
 pub use self::io::{Preview, SavedDiagnostic};
+use self::statistics::StatisticsStore;
+use crate::platform::{RunLimit, StopBasis};
 pub(crate) use incidents::Store as IncidentStore;
 pub use model::{
     ConnectRequest, ConnectionMode, ControlAction, ControlRequest, DeviceSource, InstanceRow,
     RuntimeEvent, RuntimeSnapshot, WatchdogPolicy,
 };
+pub(crate) use plan::preview as preview_plan;
 pub(crate) use smoke::run as run_portable_smoke;
 use watchdog::RestartGame;
 
@@ -57,6 +67,7 @@ pub struct RuntimeManager {
     review_mode: bool,
     session: Mutex<Option<Session>>,
     events: EventSink,
+    statistics: Option<Arc<StatisticsStore>>,
 }
 
 struct Session {
@@ -71,7 +82,7 @@ struct Session {
 struct StartSettings {
     assets: Arc<Assets>,
     active: SugarSettings,
-    complete_rounds: u16,
+    limit: RunLimit,
 }
 
 struct Display {
@@ -99,20 +110,26 @@ struct Prepared {
     rules: RoundConfig,
     goals: GoalLedger,
     settings: SugarSettings,
+    requested_limit: RunLimit,
     resource_sha256: String,
 }
 
 enum SessionRecovery {
     Pause,
-    RestartRound,
+    RestartRound(Option<RestartGame>),
     RestartGame(RestartGame),
 }
 
 impl RuntimeManager {
-    pub fn new(logs: PathBuf, platform: Arc<crate::platform::PlatformStore>) -> Self {
+    pub fn new(
+        logs: PathBuf,
+        platform: Arc<crate::platform::PlatformStore>,
+        statistics_path: PathBuf,
+    ) -> Self {
         let mut runtime =
             Self::for_mode(logs, std::env::var_os("SUGAR_DESKTOP_ACCEPTANCE").is_some());
         runtime.events = runtime.events.with_incidents(platform);
+        runtime.statistics = Some(Arc::new(StatisticsStore::open(statistics_path)));
         runtime
     }
 
@@ -121,6 +138,7 @@ impl RuntimeManager {
             events: EventSink::new(logs),
             review_mode,
             session: Mutex::new(None),
+            statistics: None,
         }
     }
 
@@ -131,6 +149,22 @@ impl RuntimeManager {
 
     pub fn subscribe(&self) -> broadcast::Receiver<RuntimeEvent> {
         self.events.subscribe()
+    }
+
+    pub async fn export_logs(&self, diagnostics: PathBuf) -> Result<PathBuf, String> {
+        self.events.export_logs(diagnostics).await
+    }
+
+    pub fn collection_enabled(&self) -> bool {
+        self.events.collection_enabled()
+    }
+
+    pub fn set_collection_enabled(&self, enabled: bool) {
+        self.events.set_collection_enabled(enabled);
+    }
+
+    pub async fn clear_logs(&self) -> Result<usize, String> {
+        self.events.clear_logs().await
     }
 
     pub async fn list_instances(&self) -> Result<Vec<InstanceRow>, String> {
@@ -151,7 +185,7 @@ impl RuntimeManager {
         settings: SugarSettings,
         models: Option<ModelConfig>,
         watchdog: WatchdogPolicy,
-        complete_rounds: u16,
+        limit: RunLimit,
     ) -> Result<RuntimeSnapshot, String> {
         let access = requested_access(&request, self.review_mode)?;
         let mut active = self.session.lock().await;
@@ -161,7 +195,7 @@ impl RuntimeManager {
 
         let route_navigation = request.route_navigation.unwrap_or(true);
         let mut prepared =
-            tokio::task::spawn_blocking(move || prepare(assets, settings, models, complete_rounds))
+            tokio::task::spawn_blocking(move || prepare(assets, settings, models, limit))
                 .await
                 .map_err(|error| error.to_string())??;
         prepared.rules.disable_route_survey = !route_navigation;
@@ -183,13 +217,16 @@ impl RuntimeManager {
                         .map_err(display_driver_error)?,
                     id,
                 )?;
+                let serial = instance.adb_serial();
+                if mode == ConnectionMode::InputEnabled && serial.is_none() {
+                    return Err("当前 MuMu 实例没有可用的 ADB 端口，无法核实游戏前台。请检查模拟器的 ADB 设置。".into());
+                }
                 let mut driver =
                     MuMuIpcDriver::connect(&installation, &instance, access, DRIVER_TIMEOUT)
                         .await
                         .map_err(display_driver_error)?;
-                let serial = instance.adb_serial();
                 let adb = bundled_mumu_adb(&installation, adb);
-                if mode == ConnectionMode::InputEnabled && serial.is_some() {
+                if mode == ConnectionMode::InputEnabled {
                     driver = driver.with_adb(&adb).map_err(display_driver_error)?;
                 }
                 let watchdog = if formal || serial.is_some() {
@@ -238,7 +275,7 @@ impl RuntimeManager {
         let start_settings = (mode == ConnectionMode::InputEnabled).then(|| StartSettings {
             assets: prepared.observer.shared_assets(),
             active: prepared.settings.clone(),
-            complete_rounds: prepared.rules.entry.complete_rounds,
+            limit: prepared.requested_limit,
         });
         let clock = TimingClock::new();
         let session_id = format!(
@@ -263,6 +300,12 @@ impl RuntimeManager {
             engine_mode: Some(format!("{:?}", prepared.engine.mode)),
             capture_cadence: Some(format!("{:?}", prepared.engine.performance)),
             delay_multiplier: Some(prepared.engine.delay_multiplier),
+            statistics: self
+                .statistics
+                .as_ref()
+                .map_or_else(sugar_runner::StatisticsSnapshot::default, |store| {
+                    store.snapshot()
+                }),
             ..RuntimeSnapshot::default()
         };
         snapshot.use_diagnosis(&diagnosis, Some(elapsed_ms(started)));
@@ -274,6 +317,11 @@ impl RuntimeManager {
             },
             json!({
                 "mode": mode,
+                "recoveryPolicy": match &recovery {
+                    SessionRecovery::Pause => "pause",
+                    SessionRecovery::RestartRound(_) => "restartRound",
+                    SessionRecovery::RestartGame(_) => "restartGame",
+                },
                 "routeNavigation": !prepared.rules.disable_route_survey,
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "appCommit": option_env!("SUGAR_APP_COMMIT"),
@@ -314,7 +362,7 @@ impl RuntimeManager {
                     ..
                 } = prepared;
                 let mut round = Round::new(engine, rules, goals, 0);
-                if matches!(recovery, SessionRecovery::RestartRound) {
+                if matches!(recovery, SessionRecovery::RestartRound(_)) {
                     round.enable_round_restart_on_stall();
                 }
                 let (runner, channels) = Runner::new(driver, observer, round);
@@ -322,10 +370,15 @@ impl RuntimeManager {
                     .with_timing_clock(clock)
                     .with_route_diagnostics()
                     .with_player_diagnostics();
-                if let SessionRecovery::RestartGame(restart) = recovery {
+                if let Some(store) = &self.statistics {
+                    runner = runner.with_statistics_history(&store.snapshot());
+                }
+                if let SessionRecovery::RestartGame(restart)
+                | SessionRecovery::RestartRound(Some(restart)) = recovery
+                {
                     let events = events.clone();
-                    runner = runner.with_formal_recovery(move |intent| {
-                        restart.restart(intent.reason, events.clone())
+                    runner = runner.with_formal_recovery(move |intent, closed| {
+                        restart.restart(intent.reason, events.clone(), closed)
                     });
                 }
                 let monitor = tokio::spawn(monitor_runner(
@@ -333,6 +386,8 @@ impl RuntimeManager {
                     channels.events,
                     display.clone(),
                     events.clone(),
+                    self.statistics.clone(),
+                    Some(channels.control.downgrade()),
                 ));
                 Worker::Runner {
                     control: channels.control,
@@ -353,12 +408,41 @@ impl RuntimeManager {
     }
 
     pub async fn snapshot(&self) -> RuntimeSnapshot {
-        self.session
+        let mut snapshot = self
+            .session
             .lock()
             .await
             .as_ref()
             .map(|session| lock(&session.display).snapshot.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| RuntimeSnapshot {
+                statistics: self
+                    .statistics
+                    .as_ref()
+                    .map_or_else(sugar_runner::StatisticsSnapshot::default, |store| {
+                        store.snapshot()
+                    }),
+                ..RuntimeSnapshot::default()
+            });
+        snapshot.collection_enabled = self.collection_enabled();
+        snapshot
+    }
+
+    pub async fn statistics_page(
+        &self,
+        offset: usize,
+        latest_only: bool,
+        compare_offset: usize,
+    ) -> Value {
+        let mut page = serde_json::to_value(self.snapshot().await.statistics.comparison_page(
+            offset,
+            latest_only,
+            compare_offset,
+        ))
+        .expect("statistics page only contains JSON values");
+        if let Some(error) = self.statistics.as_ref().and_then(|store| store.error()) {
+            page["archiveError"] = Value::String(error);
+        }
+        page
     }
 
     pub async fn preview(&self) -> Result<Option<Preview>, String> {
@@ -477,7 +561,7 @@ impl RuntimeManager {
     pub async fn control(
         &self,
         request: ControlRequest,
-        local: Option<Arc<crate::settings::LocalSettings>>,
+        local: Option<(Arc<crate::settings::LocalSettings>, RunLimit)>,
     ) -> Result<(), String> {
         let mut active = self.session.lock().await;
         let session = active.as_mut().ok_or("尚未连接设备。")?;
@@ -491,30 +575,37 @@ impl RuntimeManager {
             return Err("当前连接没有运行控制。".into());
         };
         let command = plan_control(&status.borrow(), &request)?;
+        let battle = request.battle;
         let mut applied_settings = None;
         let mut applied_run = Value::Null;
         if matches!(command, Control::Start)
-            && let (Some(local), Some(saved)) = (local, session.start_settings.as_ref())
+            && let Some(saved) = session.start_settings.as_ref()
         {
             let assets = Arc::clone(&saved.assets);
             let old = saved.active.clone();
-            let complete_rounds = saved.complete_rounds;
-            applied_settings = tokio::task::spawn_blocking(move || {
-                let latest = local.active(&assets)?;
-                if latest == old {
-                    return Ok(None);
-                }
-                let config = compile_run(&assets, &latest, complete_rounds)?;
-                Ok::<_, String>(Some((latest, Arc::new(config))))
+            let previous_limit = saved.limit;
+            // An idle connection has not validated any task, even when its
+            // settings match Start. Never infer the task from the last report.
+            let settings = tokio::task::spawn_blocking(move || {
+                let (latest, limit) = match local {
+                    Some((local, limit)) => (local.active(&assets)?, limit),
+                    None => (old, previous_limit),
+                };
+                let profile = compile_profile(&assets, &latest)?;
+                let config = configure_task(profile, battle, limit)?;
+                Ok::<_, String>((latest, limit, Arc::new(config)))
             })
             .await
             .map_err(|error| error.to_string())??;
+            applied_settings = Some(settings);
+        } else if matches!(command, Control::Start) && battle != Default::default() {
+            return Err("当前连接缺少战斗配置，请重新连接。".into());
         }
         if matches!(command, Control::StopRun) {
             stop_runner(control, status, true).await?;
             let stopped = status.borrow().clone();
             lock(&session.display).snapshot.use_runner(&stopped);
-        } else if let Some((settings, config)) = applied_settings {
+        } else if let Some((settings, limit, config)) = applied_settings {
             start_configured(control, Arc::clone(&config), CONTROL_TIMEOUT)
                 .await
                 .map_err(|error| match error {
@@ -524,6 +615,9 @@ impl RuntimeManager {
                 })?;
             if let Some(saved) = session.start_settings.as_mut() {
                 saved.active = settings;
+                // Stand-alone combat clears its own farm goals and limits.
+                // Keep the user's requested stop condition for the next farm run.
+                saved.limit = limit;
             }
             let mut display = lock(&session.display);
             display.snapshot.use_runner(&status.borrow());
@@ -534,6 +628,8 @@ impl RuntimeManager {
                 "chapter": format!("{:?}", config.rules.entry.chapter),
                 "targetMap": format!("{:?}", config.rules.codex.target),
                 "season": config.vision.season,
+                "qualifiedLimit": config.rules.entry.qualified_saves,
+                "consecutiveLimit": config.rules.entry.complete_rounds,
             });
         } else {
             control
@@ -546,6 +642,7 @@ impl RuntimeManager {
             request.action.label(),
             json!({
                 "command": format!("{:?}", request.action),
+                "battle": matches!(request.action, ControlAction::Start).then_some(battle),
                 "appliedRunSettings": applied_run,
             }),
         );
@@ -592,13 +689,15 @@ impl RuntimeManager {
         let Some(session) = active.as_mut() else {
             return Ok(());
         };
-        if let Worker::Runner {
+        let stop_result = if let Worker::Runner {
             control, status, ..
         } = &mut session.worker
             && !control.is_closed()
         {
-            stop_runner(control, status, false).await?;
-        }
+            stop_runner(control, status, false).await
+        } else {
+            Ok(())
+        };
         let mut session = active.take().expect("an attached session was checked");
         let result = match &mut session.worker {
             Worker::Preview { shutdown, task } => {
@@ -610,9 +709,14 @@ impl RuntimeManager {
             Worker::Runner {
                 runner, monitor, ..
             } => {
-                let runner = finish_task(runner).await;
-                let monitor = finish_task(monitor).await;
-                runner.and(monitor)
+                if stop_result.is_err() {
+                    runner.abort();
+                    monitor.abort();
+                    stop_result
+                } else {
+                    let (runner, monitor) = tokio::join!(finish_task(runner), finish_task(monitor));
+                    runner.and(monitor)
+                }
             }
         };
         session
@@ -682,7 +786,9 @@ fn restart_for(
     }
     match policy {
         WatchdogPolicy::Pause => Ok(SessionRecovery::Pause),
-        WatchdogPolicy::RestartRound => Ok(SessionRecovery::RestartRound),
+        WatchdogPolicy::RestartRound => Ok(SessionRecovery::RestartRound(
+            serial.map(|serial| RestartGame::new(adb, serial)),
+        )),
         WatchdogPolicy::AdbRestart => {
             let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
             Ok(SessionRecovery::RestartGame(RestartGame::new(adb, serial)))
@@ -705,7 +811,7 @@ fn prepare(
     assets: PathBuf,
     settings: SugarSettings,
     models: Option<ModelConfig>,
-    complete_rounds: u16,
+    limit: RunLimit,
 ) -> Result<Prepared, String> {
     let bytes = std::fs::read(&assets)
         .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?;
@@ -716,8 +822,9 @@ fn prepare(
     let provider = models.as_ref().map(LocalOcr::load).unwrap_or_default();
     let mut observer = LiveObserver::from_assets(data, Config::default(), provider, None)
         .map_err(|error| format!("无法加载运行资源 {} {error}", assets.display()))?
+        .with_combat_guide(sugar_vision::CombatGuide::load(assets.parent()))
         .with_route_survey();
-    let mut compiled = compile_run(observer.assets(), &settings, complete_rounds)?;
+    let mut compiled = compile_profile(observer.assets(), &settings)?;
     observer.set_vision_config(compiled.vision);
     observer.prepare(&mut compiled.rules);
     Ok(Prepared {
@@ -726,20 +833,55 @@ fn prepare(
         rules: compiled.rules,
         goals: compiled.goals,
         settings,
+        requested_limit: limit,
         resource_sha256,
     })
 }
 
-fn compile_run(
-    assets: &Assets,
-    settings: &SugarSettings,
-    complete_rounds: u16,
+fn configure_task(
+    mut profile: RunConfiguration,
+    battle: CombatConfig,
+    limit: RunLimit,
 ) -> Result<RunConfiguration, String> {
+    profile.set_combat(battle)?;
+    if battle.mode == TaskMode::Farm {
+        limit.apply(&mut profile.rules, &profile.goals)?;
+    }
+    Ok(profile)
+}
+
+impl RunLimit {
+    fn apply(self, rules: &mut RoundConfig, goals: &GoalLedger) -> Result<(), String> {
+        use sugar_core::entry::LimitProblem;
+        let mut entry = rules.entry;
+        (entry.complete_rounds, entry.qualified_saves) = match self.basis {
+            StopBasis::QualifiedSaves => (0, self.count),
+            StopBasis::Consecutive => (self.count, 0),
+        };
+        match entry.limit_problem(goals) {
+            Some(LimitProblem::NeedsFullFlow) => {
+                return Err(
+                    "计数停止需要完整通关。请调整运行终点，或在设置里把停止数量设为 0。".into(),
+                );
+            }
+            Some(LimitProblem::NeedsRequiredGoal) => {
+                return Err(
+                    "按达标存档停止需要至少一个必达目标。请调整运行参数，或在设置里改用连续通关。"
+                        .into(),
+                );
+            }
+            None => rules.entry = entry,
+        }
+        Ok(())
+    }
+}
+
+fn compile_profile(assets: &Assets, settings: &SugarSettings) -> Result<RunConfiguration, String> {
     let catalog = SettingsCatalog::new(assets).map_err(|error| error.to_string())?;
     let mut compiled = settings
         .compile(&catalog, false)
         .map_err(|error| error.to_string())?;
-    compiled.round.entry.complete_rounds = complete_rounds;
+    let goals = GoalLedger::new(compiled.goals);
     let vision = Config {
         locale: Some(compiled.locale.code().into()),
         season: compiled.effective_season.map(i64::from),
@@ -753,7 +895,7 @@ fn compile_run(
     Ok(RunConfiguration {
         engine: compiled.engine,
         rules: compiled.round,
-        goals: GoalLedger::new(compiled.goals),
+        goals,
         vision,
     })
 }
@@ -808,6 +950,8 @@ async fn preview_only<D: DeviceDriver>(
     let mut interval = tokio::time::interval(PREVIEW_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sequence = 1;
+    let mut samples = collection::Sampler::default();
+    let mut scenes = SceneContinuity::default();
     loop {
         let captured = tokio::select! {
             biased;
@@ -820,15 +964,17 @@ async fn preview_only<D: DeviceDriver>(
             } => result,
         };
         let (capture_due, capture_started, capture) = captured;
+        let captured_at = Instant::now();
         let timing = FrameTiming::capture(
             clock,
             capture_due,
             capture_started.into(),
-            Instant::now().into(),
+            captured_at.into(),
         );
         let frame = match capture {
             Ok(frame) => frame,
             Err(error) => {
+                samples.interrupted();
                 set_error(&display, &events, display_driver_error(error));
                 continue;
             }
@@ -839,9 +985,11 @@ async fn preview_only<D: DeviceDriver>(
             result = observe(prepared, frame, sequence, clock, timing) => result,
         };
         match observed {
-            Ok((state, frame, diagnosis)) => {
+            Ok((state, frame, mut diagnosis)) => {
                 prepared = state;
                 sequence += 1;
+                scenes.annotate(&mut diagnosis, captured_at);
+                let sample = samples.observe(events.collection_enabled(), &diagnosis, &frame);
                 let mut display = lock(&display);
                 if let Some(timing) = &diagnosis.timing {
                     display
@@ -852,6 +1000,11 @@ async fn preview_only<D: DeviceDriver>(
                     .snapshot
                     .use_diagnosis(&diagnosis, Some(elapsed_ms(capture_started)));
                 display.image = Some(frame);
+                if let Some(sample) = sample {
+                    let timeline = display.history.for_incident(sample.evidence.timing());
+                    drop(display);
+                    events.archive_sample(sample, timeline);
+                }
             }
             Err(error) => {
                 set_error(&display, &events, error);
@@ -877,22 +1030,95 @@ async fn monitor_runner(
     mut messages: broadcast::Receiver<sugar_runner::RunEvent>,
     display: Arc<StdMutex<Display>>,
     events: EventSink,
+    statistics_store: Option<Arc<StatisticsStore>>,
+    control: Option<mpsc::WeakSender<Control>>,
 ) {
     let mut events_open = true;
     let mut status_open = true;
-    while events_open || status_open {
+    let mut samples = collection::Sampler::default();
+    let mut collection_changes = events.collection_changes();
+    let mut refresh = collection::IdleRefresh::new(control);
+    let mut observed = statistics_store.as_ref().map(|store| store.snapshot());
+    let mut retry = statistics_store
+        .as_ref()
+        .filter(|store| store.pending())
+        .map(|_| tokio::time::Instant::now());
+    // Poll the single disk writer alongside the feeds. While it runs, stage
+    // only the newest snapshot and drain that last change on disconnect.
+    let mut writer: Option<JoinHandle<Result<(), String>>> = None;
+    let mut flush = false;
+    let mut final_attempt = false;
+    while events_open || status_open || writer.is_some() {
+        let idle_collection =
+            status_open && events.collection_enabled() && refresh.active(statuses.borrow().state);
         tokio::select! {
+            _ = collection_changes.changed(), if status_open => samples.interrupted(),
+            _ = refresh.wait(), if idle_collection => {
+                if events.collection_enabled() && !statuses.has_changed().unwrap_or(true) {
+                    refresh.request(&statuses.borrow());
+                }
+            }
+            _ = async {
+                if let Some(deadline) = retry {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if retry.is_some() && writer.is_none() => flush = true,
+            saved = async { writer.as_mut().unwrap().await }, if writer.is_some() => {
+                writer = None;
+                if let Err(error) = saved.map_err(|e| e.to_string()).and_then(|result| result) {
+                    if retry.is_none() {
+                        events.emit(RuntimeEvent::new("error", error, json!({"stage": "statisticsArchive"})));
+                    }
+                    let pending = statistics_store.as_ref().is_some_and(|store| store.pending());
+                    retry = (status_open && pending)
+                        .then(|| tokio::time::Instant::now() + Duration::from_secs(2));
+                    // A write started before disconnect can fail after both feeds close.
+                    // Give the latest snapshot one final attempt, without a retry timer.
+                    flush = !status_open && pending && !final_attempt;
+                } else {
+                    retry = None;
+                    flush = statistics_store.as_ref().is_some_and(|store| store.pending());
+                }
+            }
             result = statuses.changed(), if status_open => {
                 match result {
                     Ok(()) => {
-                        let state = statuses.borrow_and_update();
-                        let mut display = lock(&display);
-                        display.snapshot.use_runner(&state);
-                        if let Some(image) = state.latest_image.as_ref() {
-                            display.image = Some(image.clone());
+                        let (archive, sample) = {
+                            let state = statuses.borrow_and_update();
+                            refresh.observed(&state);
+                            let sample = match (&state.diagnosis, &state.latest_image) {
+                                (Some(diagnosis), Some(image)) => {
+                                    samples.observe(events.collection_enabled(), diagnosis, image)
+                                }
+                                _ => {
+                                    samples.interrupted();
+                                    None
+                                }
+                            };
+                            let mut display = lock(&display);
+                            display.snapshot.use_runner(&state);
+                            if let Some(image) = state.latest_image.as_ref() {
+                                display.image = Some(image.clone());
+                            }
+                            let archive = observed.as_ref()
+                                .filter(|saved| !saved.same_archive(&state.statistics))
+                                .map(|_| state.statistics.clone());
+                            (archive, sample)
+                        };
+                        if let Some(sample) = sample {
+                            let timeline = lock(&display).history.for_incident(sample.evidence.timing());
+                            events.archive_sample(sample, timeline);
+                        }
+                        if let (Some(snapshot), Some(store)) = (archive, &statistics_store) {
+                            observed = Some(snapshot.clone());
+                            store.stage(snapshot);
+                            flush = retry.is_none() || writer.is_some();
                         }
                     }
-                    Err(_) => status_open = false,
+                    Err(_) => {
+                        status_open = false;
+                        flush |= retry.is_some() && writer.is_none();
+                    }
                 }
             }
             result = messages.recv(), if events_open => match result {
@@ -911,13 +1137,34 @@ async fn monitor_runner(
                     events.archive_incident(evidence, timeline);
                 }
                 Ok(message) => {
-                    if let sugar_runner::RunEvent::Decision(step, event, route) = &message {
-                        lock(&display).snapshot.decision = Some(model::RuntimeDecision::from_step(
+                    if matches!(message, sugar_runner::RunEvent::CaptureFailed(_)
+                        | sugar_runner::RunEvent::ObservationFailed(_))
+                    {
+                        refresh.finished();
+                        samples.interrupted();
+                    }
+                    if let sugar_runner::RunEvent::Decision(step, event, route, diagnosis) = &message {
+                        let mut decision = model::RuntimeDecision::from_step(
                             step,
                             event.as_deref(),
                             route.as_deref(),
-                        ));
+                        );
+                        decision.domain = diagnosis.as_ref().and_then(|frame| {
+                            frame.last_decision.as_ref().filter(|last| {
+                                last.sequence == frame.frame.sequence && last.step == *step
+                            }).map(|last| last.domain.label())
+                        });
+                        if let Some(reason) = model::gateway_reason(diagnosis.as_deref()) {
+                            decision.text = reason.to_owned().into();
+                        } else if let Some((_, detail)) = model::mask_action(step,diagnosis.as_deref()) {
+                            decision.text = detail.into();
+                        }
+                        lock(&display).snapshot.decision = Some(decision);
                     }
+                    let recovery_ticket = match &message {
+                        sugar_runner::RunEvent::RecoveryFinished { ticket, .. } => Some(ticket.0),
+                        _ => None,
+                    };
                     if let Some(event) = RuntimeEvent::from_runner(message).map(|event| events.stamp(event)) {
                         {
                             let mut display = lock(&display);
@@ -925,6 +1172,9 @@ async fn monitor_runner(
                                 display.snapshot.error = Some(event.detail.clone());
                             }
                             display.history.event(&event);
+                        }
+                        if let Some(ticket) = recovery_ticket {
+                            events.archive_recovery_result(ticket, event.clone());
                         }
                         events.emit(event);
                     }
@@ -935,6 +1185,15 @@ async fn monitor_runner(
                 }
                 Err(broadcast::error::RecvError::Closed) => events_open = false,
             }
+        }
+        if flush
+            && writer.is_none()
+            && let Some(store) = &statistics_store
+        {
+            let store = store.clone();
+            final_attempt = !status_open;
+            writer = Some(tokio::task::spawn_blocking(move || store.flush()));
+            flush = false;
         }
     }
 }
@@ -973,11 +1232,19 @@ async fn stop_runner(
         (Control::Stop, RunState::Stopped)
     };
     if status.borrow().state != target {
-        control
-            .send(command)
-            .await
-            .map_err(|_| "运行会话已关闭。")?;
-        await_status(status, |view| view.state == target).await?;
+        tokio::time::timeout(CONTROL_TIMEOUT, async {
+            control
+                .send(command)
+                .await
+                .map_err(|_| "运行会话已关闭。")?;
+            status
+                .wait_for(|view| view.state == target)
+                .await
+                .map(|_| ())
+                .map_err(|_| "运行会话已关闭。")
+        })
+        .await
+        .map_err(|_| "等待运行状态变更超时。")??;
     }
     Ok(())
 }

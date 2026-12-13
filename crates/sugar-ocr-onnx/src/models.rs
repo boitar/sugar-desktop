@@ -12,6 +12,10 @@ pub const DETECTOR_FILE: &str = "det.onnx";
 pub const RECOGNIZER_FILE: &str = "rec.onnx";
 pub const DICTIONARY_FILE: &str = "ppocr_keys_v1.txt";
 pub const RUNTIME_FILE: &str = "onnxruntime.dll";
+/// Exact recognizer measured with variable-width CN text lines. Other models
+/// keep their existing provider preference, even when their names match.
+pub const CN_TINY_R3_SHA256: &str =
+    "7795d64f7af361bf7ee6eda44b4cb3bd2b340275978079fe2eae2f78429e86ff";
 
 const MODEL_LIMIT: u64 = 128 * 1024 * 1024;
 const DICTIONARY_LIMIT: u64 = 4 * 1024 * 1024;
@@ -60,6 +64,11 @@ impl ModelConfig {
     pub fn prefer_directml(mut self) -> Self {
         self.prefer_directml = true;
         self
+    }
+
+    pub(crate) fn uses_cn_tiny_r3(&self) -> bool {
+        let hash: sha2::digest::Output<Sha256> = self.recognizer.sha256.into();
+        format!("{hash:x}") == CN_TINY_R3_SHA256
     }
 
     #[cfg(windows)]

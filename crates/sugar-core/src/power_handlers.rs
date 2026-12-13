@@ -3,6 +3,7 @@ use crate::{
     ActionSpec, ActionTag, Completion, GoalActor, GoalFact, GoalKind, GoalLedger, GoalName,
     LogicalPoint, MaskSlot, MemoryIdentity, PageId, ReceiptEvidence, RuleContext, RuleDecision,
     TransactionId,
+    mask_portrait::{MaskPortrait, MaskRoster, aligned_pair},
     reward_flow::{RewardPlan, RewardProof, RewardReadback},
 };
 use std::collections::BTreeMap;
@@ -10,6 +11,7 @@ use std::collections::BTreeMap;
 const CONFIRM: LogicalPoint = LogicalPoint::new(1130, 669);
 const SKIP: LogicalPoint = LogicalPoint::new(975, 669);
 const LEAVE: LogicalPoint = LogicalPoint::new(1160, 669);
+const MEMORY_CENTERS: [u16; 3] = [324, 646, 968];
 const ESCAPE: LogicalPoint = LogicalPoint::new(1220, 41);
 const BUSINESS: &[PageId] = &[
     PageId::Story,
@@ -188,9 +190,28 @@ impl CounterShape {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaskPortraits {
+    Three([MaskPortrait; 3]),
+    PartialThree([Option<MaskPortrait>; 3]),
+    Two([MaskPortrait; 2]),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MaskLayout {
+    #[default]
+    Unknown,
+    Two,
+    Three,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MaskEvidence {
+    pub layout: MaskLayout,
+    pub portraits: Option<MaskPortraits>,
     pub body_name: Option<GoalName>,
+    /// Full left card read on the engraving screen with a verified actor.
+    pub equipped_body_name: Option<GoalName>,
     pub two_card_bodies: Option<[(u16, Option<GoalName>); 2]>,
     pub body_receipt_name: Option<GoalName>,
     pub body_choice: Option<LogicalPoint>,
@@ -204,9 +225,20 @@ pub struct MaskEvidence {
     pub mark_receipt_supported: [bool; 2],
     pub refresh_available: Option<bool>,
     pub refresh_counter: Option<MaskCounter>,
+    /// Display only. The engraving refresh proof still uses the original shape.
+    pub engraving_refresh_remaining: Option<u8>,
     pub escape_menu_collapsed: Option<bool>,
     pub mark_receipt: Option<MaskMarkReceipt>,
     pub mark_receipts: [Option<MaskMarkReceipt>; 2],
+}
+
+/// Three options use party order. With only two options the missing character
+/// is not necessarily the last one, so screen position alone is insufficient.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActorMask<'a> {
+    Unresolved,
+    Absent,
+    Visible(LogicalPoint, Option<&'a GoalName>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -237,6 +269,7 @@ pub struct MemoryAssignment {
     pub actor: GoalActor,
     pub fact: GoalFact,
     pub title: Option<GoalName>,
+    pub preset: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -247,9 +280,17 @@ struct Choice {
     sequence: u64,
     retried: bool,
     plain_fallback: bool,
-    offered: bool,
+    state: ChoiceState,
     fact: Option<GoalFact>,
     title: Option<GoalName>,
+    memory_preset: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChoiceState {
+    Selected,
+    Submitted,
+    AwaitingMask(TransactionId),
 }
 
 #[derive(Clone, Debug)]
@@ -306,6 +347,12 @@ enum Wait {
     EscapeMenu,
 }
 
+#[derive(Clone, Debug)]
+struct WorkshopAttempt {
+    at: u64,
+    count: u8,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PowerState {
     current: Option<PageId>,
@@ -318,17 +365,97 @@ pub struct PowerState {
     memory_exhausted: bool,
     process_not_before: u64,
     process_disabled_since: Option<u64>,
-    workshop_attempt: Option<(u64, u8)>,
+    workshop_attempt: Option<WorkshopAttempt>,
     workshop_replacement_seen: bool,
     workshop_finished: bool,
     mask_refresh: Option<MaskRefresh>,
     mask_actor_selected: bool,
     mask_held: Option<GoalActor>,
+    mask_portraits: MaskRoster,
+    mask_reason: Option<(u64, &'static str)>,
     mark_claim: Option<MarkClaim>,
     unread_mark: Option<(u64, u64)>,
 }
 
 impl PowerState {
+    pub fn mask_reason(&self, sequence: u64) -> Option<&'static str> {
+        self.mask_reason
+            .filter(|(seq, _)| *seq == sequence)
+            .map(|(_, reason)| reason)
+    }
+
+    // A downstream fallback must not replace the original reason for passing on an offer.
+    fn explain_mask(&mut self, ctx: &RuleContext, reason: &'static str) {
+        if self.mask_reason(ctx.frame.sequence).is_none() {
+            self.mask_reason = Some((ctx.frame.sequence, reason));
+        }
+    }
+
+    fn mask_skip(&mut self, ctx: &RuleContext, reason: &'static str) -> RewardPlan {
+        self.explain_mask(ctx, reason);
+        skip(SKIP)
+    }
+
+    pub fn actor_mask<'a>(&self, mask: &'a MaskEvidence, actor: GoalActor) -> ActorMask<'a> {
+        let index = actor_index(actor);
+        if mask.layout == MaskLayout::Three {
+            let point = mask
+                .body_choice
+                .unwrap_or_else(|| LogicalPoint::new([298, 668, 1038][index], 335));
+            return ActorMask::Visible(point, mask.body_name.as_ref());
+        }
+        let (MaskLayout::Two, Some(choices)) = (mask.layout, &mask.two_card_bodies) else {
+            return ActorMask::Unresolved;
+        };
+        let (Some(anchors), Some(MaskPortraits::Two(pair))) =
+            (self.mask_portraits.anchors(), &mask.portraits)
+        else {
+            return ActorMask::Unresolved;
+        };
+        let Some(owners) = aligned_pair(&anchors, pair) else {
+            return ActorMask::Unresolved;
+        };
+        let Some(slot) = owners.iter().position(|&owner| owner == index) else {
+            return ActorMask::Absent;
+        };
+        let (x, name) = &choices[slot];
+        ActorMask::Visible(LogicalPoint::new(*x, 335), name.as_ref())
+    }
+
+    /// A selected character's equipped card is independent evidence even when
+    /// the brief award notification was missed. An empty slot alone proves nothing.
+    pub(crate) fn equipped_mask(
+        cfg: &PowerConfig,
+        view: &PowerEvidence,
+        ledger: &mut GoalLedger,
+        sequence: u64,
+    ) -> Option<Result<bool, crate::GoalError>> {
+        let mask = &view.mask;
+        let actor = cfg.actor?;
+        let name = mask.equipped_body_name.as_ref()?;
+        let slots = mask.slots?;
+        if !cfg.mask_enabled
+            || cfg.collect_masks
+            || view.blocked
+            || view.escaping
+            || actor != ledger.actor()
+            || mask.stage != Some(MaskStage::Offer)
+            || mask.selected_actor != Some(actor)
+            || ledger.mask() == Some(name)
+            || ledger.mask().is_none() && !ledger.wants(GoalKind::Mask, Some(name))
+        {
+            return None;
+        }
+        ledger.forget_empty_mask_slots(slots.map(|slot| slot.is_some()));
+        Some(ledger.receive(crate::GoalReceipt {
+            // A wearer can return to the original mask after a replacement.
+            id: format!("equipped-mask:{}:{sequence}", ledger.round()).into(),
+            actor: Some(actor),
+            confirmed: true,
+            fact: GoalFact::Mask(name.clone()),
+        }))
+    }
+
     pub fn take_memory_assignment(&mut self) -> Option<MemoryAssignment> {
         self.assignment.take()
     }
@@ -346,6 +473,16 @@ impl PowerState {
     }
 
     pub fn ack(&mut self, receipt: ReceiptEvidence) {
+        // A notice is an interrupt, so observe() may never see a departure from
+        // the mask board. Retire only its own choice, also on expiry/cancel.
+        if receipt.action == ActionTag::MaskConfirm
+            && self.choice.as_ref().is_some_and(|choice| {
+                choice.state == ChoiceState::AwaitingMask(receipt.transaction)
+            })
+        {
+            self.choice = None;
+            self.mask_refresh = None;
+        }
         if receipt.action == ActionTag::MaskEngravingConfirm
             && self
                 .mark_claim
@@ -357,6 +494,30 @@ impl PowerState {
     }
 
     pub fn readback(&self, frame: crate::FrameSnapshot, view: &PowerEvidence) -> RewardReadback {
+        if frame.page == PageId::MaskEngraving
+            && frame.is_complete()
+            && !frame.flags.network_retry
+            && !view.blocked
+            && !view.escaping
+            && view.mask.stage == Some(MaskStage::Offer)
+            && view.mask.slots.is_some()
+            && view.mask.equipped_body_name.is_none()
+        {
+            return RewardReadback {
+                unread_equipped_mask_actor: view.mask.selected_actor,
+                ..view.readback.clone()
+            };
+        }
+        if frame.page == PageId::Notice
+            && frame.is_complete()
+            && !frame.flags.network_retry
+            && let Some(name) = &view.mask.body_receipt_name
+        {
+            return RewardReadback {
+                fact: Some(GoalFact::Mask(name.clone())),
+                ..RewardReadback::default()
+            };
+        }
         if let Some(claim) = &self.mark_claim {
             let verified = frame.page == PageId::Notice
                 && frame.is_complete()
@@ -398,10 +559,19 @@ impl PowerState {
         }
         if page != PageId::MemoryOffer {
             self.memory_refresh = None;
+            self.memory_exhausted = false;
             self.blocked_refresh = [false; 3];
         }
         if page == PageId::MemoryReplacement {
             self.workshop_replacement_seen = true;
+        }
+        if !matches!(
+            page,
+            PageId::Workshop | PageId::MemoryReplacement | PageId::MemoryUpgrade
+        ) {
+            self.workshop_attempt = None;
+            self.workshop_replacement_seen = false;
+            self.process_disabled_since = None;
         }
         if page != PageId::MaskEngraving {
             self.mark_claim = None;
@@ -434,6 +604,22 @@ impl PowerState {
         if !owns {
             return None;
         }
+        if page == PageId::MaskOffer {
+            self.mask_portraits.enter(ledger.round());
+            if !cfg.collect_masks && ledger.mask().is_some() && !view.escaping {
+                self.choice = None;
+                return Some(self.mask_skip(ctx, "本轮无需再领面具"));
+            }
+            if !view.blocked && !view.escaping && view.mask.layout == MaskLayout::Three {
+                match view.mask.portraits {
+                    Some(MaskPortraits::Three(faces)) => {
+                        self.mask_portraits.observe(faces.map(Some))
+                    }
+                    Some(MaskPortraits::PartialThree(faces)) => self.mask_portraits.observe(faces),
+                    _ => {}
+                }
+            }
+        }
         if view.escaping && page != PageId::MemoryOffer {
             self.choice = None;
         }
@@ -449,7 +635,7 @@ impl PowerState {
                 LogicalPoint::new(640, 669),
                 Completion::Advanced,
             ),
-            PageId::PromiseOffer => tap(ActionTag::Navigate, CONFIRM, Completion::Advanced),
+            PageId::PromiseOffer => tap(ActionTag::PromiseConfirm, CONFIRM, Completion::Advanced),
             PageId::MaskOffer => self.mask_offer(ctx, cfg, view, ledger),
             PageId::MaskEngraving => self.mask_mark(ctx, cfg, view, ledger, tx),
             _ => unreachable!(),
@@ -594,7 +780,15 @@ impl PowerState {
             }
         };
         if let Some((index, fact)) = picked {
-            return self.memory_select(ctx, index, fact, view.candidates[index].title.clone());
+            let candidate = &view.candidates[index];
+            let plan = self.memory_select(ctx, index, fact, candidate.title.clone());
+            if let Some(choice) = &mut self.choice {
+                choice.memory_preset = candidate.recommended == Some(true);
+            }
+            return plan;
+        }
+        if goal.is_none() && ledger.item(GoalKind::Memory).is_some() {
+            return self.plain_memory(ctx, view);
         }
         let mut unread = false;
         if !cfg.collecting {
@@ -603,8 +797,12 @@ impl PowerState {
                     continue;
                 }
                 match (candidate.refresh_available, candidate.counter) {
-                    (Some(false), _) => {}
-                    (Some(true), Some(before)) => {
+                    // 动画也会使刷新按钮变灰，次数或零次模板才能证明耗尽。
+                    (Some(false), _)
+                        if candidate
+                            .refresh_remaining
+                            .map_or(candidate.refresh_exhausted, |n| n == 0) => {}
+                    (Some(true), Some(before)) if candidate.refresh_remaining != Some(0) => {
                         self.waits.remove(&Wait::Refresh);
                         self.memory_refresh = Some(MemoryRefresh {
                             slot: index,
@@ -653,7 +851,7 @@ impl PowerState {
         title: Option<GoalName>,
     ) -> RewardPlan {
         let point = LogicalPoint::new(
-            [324, 646, 968][index],
+            MEMORY_CENTERS[index],
             if ctx.frame.page == PageId::MemoryOffer {
                 311
             } else {
@@ -713,10 +911,13 @@ impl PowerState {
         }
         let candidate = &view.candidates[refresh.slot];
         let matched_title = candidate.title.is_some() && refresh.original_title == candidate.title;
-        let changed_title = refresh.resumed
-            && refresh.original_title.is_some()
-            && candidate.title.is_some()
-            && !matched_title;
+        let changed_title = candidate.title.is_some()
+            && !matched_title
+            && if refresh.resumed {
+                refresh.original_title.is_some()
+            } else {
+                view.cards_ready == Some(true)
+            };
         if candidate
             .counter
             .is_some_and(|counter| counter.changed_from(refresh.before))
@@ -774,7 +975,6 @@ impl PowerState {
         }
         let Some(process_allowed) = view.workshop_process else {
             if self.wait(ctx, Wait::WorkshopProcess, true, 2_500, cfg.debug) {
-                self.workshop_finished = true;
                 return skip(LEAVE);
             }
             return idle();
@@ -784,7 +984,7 @@ impl PowerState {
             self.process_disabled_since = None;
             self.process_not_before = ctx.now_ms.saturating_add(1_000);
             return tap(
-                ActionTag::Navigate,
+                ActionTag::WorkshopProcess,
                 LogicalPoint::new(1090, 573),
                 Completion::SamePage,
             );
@@ -795,30 +995,40 @@ impl PowerState {
         }
         if self
             .workshop_attempt
-            .is_some_and(|(at, _)| ctx.now_ms.saturating_sub(at) < 3_000)
+            .as_ref()
+            .is_some_and(|attempt| ctx.now_ms.saturating_sub(attempt.at) < 3_000)
         {
             return idle();
         }
         if !self.workshop_replacement_seen
-            && self.workshop_attempt.is_none_or(|(_, attempt)| attempt < 2)
+            && self
+                .workshop_attempt
+                .as_ref()
+                .is_none_or(|attempt| attempt.count < 2)
         {
             if view.workshop_change == Some(true) {
-                let attempt = self.workshop_attempt.map_or(1, |(_, count)| count + 1);
-                self.workshop_attempt = Some((ctx.now_ms, attempt));
+                self.workshop_attempt = Some(WorkshopAttempt {
+                    at: ctx.now_ms,
+                    count: self
+                        .workshop_attempt
+                        .as_ref()
+                        .map_or(1, |prior| prior.count + 1),
+                });
                 return tap(
-                    ActionTag::Navigate,
+                    ActionTag::WorkshopChange,
                     LogicalPoint::new(190, 573),
                     Completion::Page(PageId::MemoryReplacement),
                 );
             }
-            if view.workshop_change.is_none()
-                && self.workshop_attempt.is_none()
-                && !self.wait(ctx, Wait::WorkshopChange, true, 2_500, cfg.debug)
-            {
-                return idle();
+            if view.workshop_change.is_none() && self.workshop_attempt.is_none() {
+                return if self.wait(ctx, Wait::WorkshopChange, true, 2_500, cfg.debug) {
+                    skip(LEAVE)
+                } else {
+                    idle()
+                };
             }
         }
-        self.workshop_finished = true;
+        self.workshop_finished = view.workshop_change == Some(false);
         skip(LEAVE)
     }
 
@@ -832,13 +1042,22 @@ impl PowerState {
         let goal = ledger.wants(GoalKind::Mask, None);
         if !(cfg.mask_enabled || cfg.collect_masks) || view.escaping || !(goal || cfg.collect_masks)
         {
-            return skip(SKIP);
+            return self.mask_skip(
+                ctx,
+                if view.escaping {
+                    "准备离开本局"
+                } else if !cfg.mask_enabled {
+                    "未开启面具目标"
+                } else {
+                    "本轮无需再领面具"
+                },
+            );
         }
         let Some(actor) = cfg.actor else {
             return idle();
         };
         if !cfg.collect_masks && self.mask_held == Some(actor) {
-            return skip(SKIP);
+            return self.mask_skip(ctx, "该角色已有面具");
         }
         if self
             .mask_refresh
@@ -848,7 +1067,24 @@ impl PowerState {
             return idle();
         }
         let mask = &view.mask;
-        let name = mask.body_name.as_ref();
+        let (point, name) = match self.actor_mask(mask, actor) {
+            ActorMask::Visible(point, name) => (point, name),
+            ActorMask::Absent => return self.mask_skip(ctx, "两张面具均不属于目标角色"),
+            ActorMask::Unresolved => {
+                let reason = if mask.layout == MaskLayout::Unknown {
+                    "面具卡位未看清，保留刷新次数"
+                } else if self.mask_portraits.anchors().is_none() {
+                    "缺少本轮三人头像参照"
+                } else if mask.portraits.is_none() {
+                    "两张面具的头像未看清"
+                } else {
+                    "头像与本轮队伍无法一一对应"
+                };
+                self.explain_mask(ctx, reason);
+                return self.mask_wait(ctx, cfg, Wait::MaskActor);
+            }
+        };
+        self.waits.remove(&Wait::MaskActor);
         if self.mask_refresh.is_none() && name.is_none() {
             if !self.wait(ctx, Wait::MaskName, true, 2_500, cfg.debug) {
                 return idle();
@@ -857,13 +1093,10 @@ impl PowerState {
                 || mask.refresh_available != Some(true)
                 || !matches!(mask.refresh_counter, Some(MaskCounter::Count(1..=3)))
             {
-                return skip(SKIP);
+                return self.mask_skip(ctx, "面具效果未读清，无法继续刷新");
             }
         }
         self.waits.remove(&Wait::MaskName);
-        let point = mask
-            .body_choice
-            .unwrap_or_else(|| LogicalPoint::new([298, 668, 1038][actor_index(actor)], 335));
         if let Some(name) = name
             && ledger.wants(GoalKind::Mask, Some(name))
             && (!cfg.collect_masks || mask.refresh_available.is_some())
@@ -892,7 +1125,7 @@ impl PowerState {
     ) -> RewardPlan {
         let mark = &view.mask;
         if !(cfg.mask_mark_enabled || cfg.collect_masks) {
-            return skip(SKIP);
+            return self.mask_skip(ctx, "未开启面具刻印目标");
         }
         if view.escaping {
             return match mark.escape_menu_collapsed {
@@ -901,7 +1134,7 @@ impl PowerState {
                     ESCAPE,
                     Completion::Page(PageId::Escape),
                 ),
-                Some(false) => skip(SKIP),
+                Some(false) => self.mask_skip(ctx, "准备离开本局"),
                 None => self.mask_wait(ctx, cfg, Wait::EscapeMenu),
             };
         }
@@ -910,20 +1143,27 @@ impl PowerState {
             && (!ledger.wants(GoalKind::MaskEngraving, None)
                 || body_pending && ledger.mask().is_some())
         {
-            return skip(SKIP);
+            return self.mask_skip(
+                ctx,
+                if body_pending {
+                    "尚未取得目标面具"
+                } else {
+                    "本轮无需再领面具刻印"
+                },
+            );
         }
         let Some(actor) = cfg.actor else {
             return idle();
         };
         match mark.stage {
-            Some(MaskStage::Replacement) => return skip(SKIP),
+            Some(MaskStage::Replacement) => return self.mask_skip(ctx, "保留已有刻印"),
             Some(MaskStage::Actor) => {
                 return match mark.actor_button {
                     Some(MaskActorButton::Present(point)) if !self.mask_actor_selected => {
                         self.mask_actor_selected = true;
                         tap(ActionTag::SelectCard, point, Completion::Advanced)
                     }
-                    Some(MaskActorButton::Absent) => skip(SKIP),
+                    Some(MaskActorButton::Absent) => self.mask_skip(ctx, "目标角色不在刻印候选中"),
                     _ => self.mask_wait(ctx, cfg, Wait::MaskActor),
                 };
             }
@@ -932,6 +1172,16 @@ impl PowerState {
         }
         if mark.selected_actor != Some(actor) {
             return self.mask_wait(ctx, cfg, Wait::MaskActor);
+        }
+        // A mark belongs to the worn mask, not merely to the wearer.
+        if !cfg.collect_masks
+            && let Some(worn) = mark.equipped_body_name.as_ref()
+            && ledger.mask().map_or_else(
+                || body_pending && !ledger.wants(GoalKind::Mask, Some(worn)),
+                |credited| credited != worn,
+            )
+        {
+            return self.mask_skip(ctx, "穿戴的面具与目标不符");
         }
         self.waits.remove(&Wait::MaskActor);
         if self
@@ -947,12 +1197,12 @@ impl PowerState {
             };
             self.mask_held = Some(actor);
             if slots.iter().all(Option::is_some) {
-                return skip(SKIP);
+                return self.mask_skip(ctx, "面具刻印槽已满");
             }
         }
         if let Some(claim) = &self.mark_claim {
             return if ctx.now_ms.saturating_sub(claim.issued_at) >= 3_000 {
-                skip(SKIP)
+                self.mask_skip(ctx, "刻印到账未核实，不重复提交")
             } else {
                 idle()
             };
@@ -971,7 +1221,7 @@ impl PowerState {
                     Some(MaskCounter::Count(1..=3) | MaskCounter::Shape(_))
                 )
             {
-                return skip(SKIP);
+                return self.mask_skip(ctx, "刻印效果未读清，无法继续刷新");
             }
         }
         self.waits.remove(&Wait::MaskName);
@@ -993,7 +1243,7 @@ impl PowerState {
                 return self.mask_wait(ctx, cfg, Wait::MaskSlots);
             };
             let Some(index) = slots.iter().position(Option::is_none) else {
-                return skip(SKIP);
+                return self.mask_skip(ctx, "面具刻印槽已满");
             };
             let Some(family) = mark.mark_family else {
                 return self.mask_wait(ctx, cfg, Wait::MaskSlots);
@@ -1029,11 +1279,22 @@ impl PowerState {
                 )
                 .with_actor(actor);
             }
+            self.explain_mask(ctx, "该刻印无法核对到账");
         }
         self.mask_refresh(ctx, cfg, mark, name.cloned(), true)
     }
 
     fn mask_wait(&mut self, ctx: &RuleContext, cfg: &PowerConfig, key: Wait) -> RewardPlan {
+        self.explain_mask(
+            ctx,
+            match key {
+                Wait::MaskActor => "尚未核实目标角色",
+                Wait::MaskButton => "刷新按钮未看清",
+                Wait::MaskStage => "刻印页面未看清",
+                Wait::MaskSlots => "刻印槽位或光暗属性未看清",
+                _ => "退出按钮未看清",
+            },
+        );
         if self.wait(ctx, key, true, 2_500, cfg.debug && key != Wait::MaskActor) {
             skip(SKIP)
         } else {
@@ -1130,17 +1391,35 @@ impl PowerState {
                     refresh.sent_at = ctx.now_ms;
                     refresh.sequence = ctx.frame.sequence;
                     refresh.seen = None;
-                    return tap(ActionTag::Navigate, point, Completion::SamePage);
+                    self.explain_mask(ctx, "刷新次数未变，补点一次");
+                    return tap(ActionTag::MaskRefresh, point, Completion::SamePage);
                 }
-                return skip(SKIP);
+                return self.mask_skip(ctx, "未核实刷新结果，停止重复刷新");
             }
         }
         match view.refresh_available {
             None => self.mask_wait(ctx, cfg, Wait::MaskButton),
-            Some(false) => skip(SKIP),
+            Some(false) => self.mask_skip(
+                ctx,
+                if specific.is_some() {
+                    "未命中目标，无法继续刷新"
+                } else {
+                    "未核实效果，无法继续刷新"
+                },
+            ),
             Some(true) => {
                 self.waits.remove(&Wait::MaskButton);
                 self.unread_mark = None;
+                self.explain_mask(
+                    ctx,
+                    if cfg.collect_masks {
+                        "采集下一组候选"
+                    } else if specific.is_some() {
+                        "未命中目标"
+                    } else {
+                        "未读清具体效果"
+                    },
+                );
                 self.mask_refresh = Some(MaskRefresh {
                     sent_at: ctx.now_ms,
                     sequence: ctx.frame.sequence,
@@ -1149,7 +1428,7 @@ impl PowerState {
                     seen: None,
                     retried: false,
                 });
-                tap(ActionTag::Navigate, point, Completion::SamePage)
+                tap(ActionTag::MaskRefresh, point, Completion::SamePage)
             }
         }
     }
@@ -1171,9 +1450,10 @@ impl PowerState {
             sequence: ctx.frame.sequence,
             retried: false,
             plain_fallback: false,
-            offered: false,
+            state: ChoiceState::Selected,
             fact,
             title,
+            memory_preset: false,
         });
         tap(ActionTag::SelectCard, point, Completion::SamePage)
     }
@@ -1185,6 +1465,10 @@ impl PowerState {
         view: &PowerEvidence,
         tx: Option<TransactionId>,
     ) -> RewardPlan {
+        let visible_mask = cfg
+            .actor
+            .filter(|_| ctx.frame.page == PageId::MaskOffer)
+            .map(|actor| self.actor_mask(&view.mask, actor));
         let choice = self.choice.as_mut().expect("a card choice is active");
         let age = ctx.now_ms.saturating_sub(choice.opened);
         if choice.page != ctx.frame.page
@@ -1194,6 +1478,21 @@ impl PowerState {
         {
             return idle();
         }
+        // Re-evaluate ownership before either a retry or confirmation, including
+        // when a transient three-card frame replaced a two-card layout.
+        if choice.page == PageId::MaskOffer && choice.state == ChoiceState::Selected {
+            let expected = matches!(visible_mask, Some(ActorMask::Visible(point, name))
+                if point == choice.point
+                    && !matches!((&choice.fact, name),
+                        (Some(GoalFact::Mask(want)), Some(current)) if current != want));
+            if !expected {
+                if age >= 3_000 {
+                    self.choice = None;
+                    return self.mask_skip(ctx, "角色或面具与选中时不一致");
+                }
+                return idle();
+            }
+        }
         let readiness = match view.confirmation_ready {
             Some(true) => view
                 .selected_center
@@ -1202,7 +1501,7 @@ impl PowerState {
             value => value,
         };
         if readiness != Some(true) {
-            if !choice.offered
+            if choice.state == ChoiceState::Selected
                 && !choice.retried
                 && (readiness == Some(false) && age >= 1_200
                     || readiness.is_none() && !cfg.debug && age >= 2_500)
@@ -1212,10 +1511,10 @@ impl PowerState {
                 choice.retried = true;
                 return tap(ActionTag::SelectCard, choice.point, Completion::SamePage);
             }
-            if !choice.offered && age >= 3_000 {
+            if choice.state == ChoiceState::Selected && age >= 3_000 {
                 if choice.page != PageId::MemoryOffer {
                     self.choice = None;
-                    return skip(SKIP);
+                    return self.mask_skip(ctx, "未核实面具选中状态");
                 }
                 if !choice.plain_fallback && view.cards_ready == Some(true) {
                     choice.point =
@@ -1231,28 +1530,42 @@ impl PowerState {
             }
             return idle();
         }
+        if choice.page == PageId::MemoryOffer
+            && let Some(index) = MEMORY_CENTERS.iter().position(|x| *x == choice.point.0[0])
+            && let Some(seen) = &view.candidates[index].title
+        {
+            // A preset icon cannot transfer a claim across a changed card.
+            if choice
+                .title
+                .as_ref()
+                .is_some_and(|original| original != seen)
+            {
+                choice.fact = None;
+            }
+            choice.title = Some(seen.clone());
+        }
         match choice.page {
-            PageId::MaskOffer if !choice.offered => {
-                let plan = if let Some(fact) = &choice.fact {
+            PageId::MaskOffer if choice.state == ChoiceState::Selected => {
+                if let Some(fact) = &choice.fact {
                     let (Some(tx), Some(actor)) = (tx, cfg.actor) else {
                         return idle();
                     };
+                    choice.state = ChoiceState::AwaitingMask(tx);
                     tracked(
                         ActionTag::MaskConfirm,
                         tx,
                         Some(fact.clone()),
-                        RewardProof::Pages(BUSINESS),
+                        RewardProof::MaskBody,
                     )
                     .with_actor(actor)
                 } else {
+                    choice.state = ChoiceState::Submitted;
                     tap(
                         ActionTag::SimpleRewardConfirm,
                         CONFIRM,
                         Completion::OneOf(BUSINESS),
                     )
-                };
-                choice.offered = true;
-                plan
+                }
             }
             PageId::MaskOffer => idle(),
             PageId::MemoryOffer => {
@@ -1261,9 +1574,10 @@ impl PowerState {
                         actor,
                         fact: fact.clone(),
                         title: choice.title.clone(),
+                        preset: choice.memory_preset,
                     });
                 }
-                choice.offered = true;
+                choice.state = ChoiceState::Submitted;
                 tap(
                     ActionTag::MemoryConfirm,
                     CONFIRM,
@@ -1271,7 +1585,7 @@ impl PowerState {
                 )
             }
             PageId::MemoryReplacement => {
-                choice.offered = true;
+                choice.state = ChoiceState::Submitted;
                 tap(
                     ActionTag::MemoryConfirm,
                     CONFIRM,
@@ -1301,7 +1615,7 @@ fn mask_counter_changed(before: MaskCounter, after: MaskCounter) -> bool {
 
 fn memory_refresh_tap(index: usize) -> RewardPlan {
     tap(
-        ActionTag::Navigate,
+        ActionTag::MemoryRefresh,
         LogicalPoint::new([317, 639, 961][index], 593),
         Completion::SamePage,
     )
@@ -1313,11 +1627,18 @@ fn tracked(
     fact: Option<GoalFact>,
     proof: RewardProof,
 ) -> RewardPlan {
-    RewardPlan::tracked(
+    let assignment = match &fact {
+        Some(GoalFact::Mask(_)) => Some(GoalKind::Mask),
+        Some(GoalFact::MaskEngraving { .. }) => Some(GoalKind::MaskEngraving),
+        _ => None,
+    };
+    let mut plan = RewardPlan::tracked(
         ActionSpec::transaction(tag, CONFIRM, tx).expect("valid season transaction"),
         fact,
         proof,
-    )
+    );
+    plan.commit.assignment = assignment.map(|kind| (kind, tx));
+    plan
 }
 
 fn skip(point: LogicalPoint) -> RewardPlan {

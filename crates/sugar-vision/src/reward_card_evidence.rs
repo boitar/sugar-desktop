@@ -290,6 +290,20 @@ impl Recognizer<'_> {
                 out.confirm_ready = flash::confirm(pixels);
                 if page == CharacterFlash {
                     out.actor_selected = std::array::from_fn(|i| flash_actor(pixels, i as i32));
+                    // Compare the matching corner stars, not the character art.
+                    // Whole-screen fading cannot prove an individual slot is exhausted.
+                    let stars = [313, 640, 967].map(|x| {
+                        let left = pixels.absolute(x - 129, 189)?[1];
+                        let right = pixels.absolute(x + 128, 189)?[1];
+                        Some((left, right))
+                    });
+                    if stars.iter().flatten().any(|&(l, r)| l >= 150 && r >= 120) {
+                        out.flash_actor_dimmed = stars.map(|s| {
+                            s.is_some_and(|(l, r)| {
+                                (75..=115).contains(&l) && (65..=110).contains(&r)
+                            })
+                        });
+                    }
                 }
             }
             FlashList | Removal => {
@@ -342,13 +356,17 @@ impl Recognizer<'_> {
                 };
                 let top = if divine { 137 } else { 171 };
                 out.flash_visible = xs.map(|x| flash_art(pixels, x - 30, top));
+                out.flash_badges = [222, 546, 870].map(|x| flash::effect_badge(pixels, x));
                 out.flash_blank_candidate = out.flash_visible == [Some(false); 3];
                 out.skip_ready = skip_ready(pixels, false);
-                out.meditation_skip_ready = skip_ready(pixels, true);
+                out.flash_right_skip_ready = skip_ready(pixels, true);
                 if let Some(pin) = pin_points(private) {
                     let visible = out.flash_visible.contains(&Some(true));
                     let count = if divine { 6 } else { 3 };
                     for i in 0..count {
+                        if !divine && out.flash_visible[i] != Some(true) {
+                            continue;
+                        }
                         let y = if !divine {
                             174
                         } else if i < 3 {
@@ -367,10 +385,22 @@ impl Recognizer<'_> {
                     }
                 }
             }
-            Confirmation => {
-                out.flash_unique_warning =
-                    self.rule_mask(pixels, "flashUniqueWarningLive", 130, true);
-                if memory_limit(pixels) {
+            Confirmation | NetworkDialog if page == Confirmation || subtype <= 2 => {
+                let footer_shift = if page == Confirmation {
+                    0
+                } else {
+                    [29, 42, 60][usize::from(subtype)]
+                };
+                let shifts: &[_] = if footer_shift == 0 {
+                    &[0]
+                } else {
+                    &[0, footer_shift]
+                };
+                out.flash_unique_warning = shifts
+                    .iter()
+                    .copied()
+                    .any(|dy| self.rule_mask_at_y(pixels, "flashUniqueWarningLive", 130, dy));
+                if shifts.iter().copied().any(|dy| memory_limit(pixels, dy)) {
                     out.readback.removal_modal = Some(RemovalModal::MemoryLimit);
                 } else if let Some(Asset::Objects(objects)) = assets.entries.get("object_data.json")
                 {
@@ -381,9 +411,17 @@ impl Recognizer<'_> {
                     } else {
                         &skip
                     };
-                    out.readback.removal_modal = if footer_glyph(pixels, &partial, &partial) {
+                    out.readback.removal_modal = if shifts
+                        .iter()
+                        .copied()
+                        .any(|dy| footer_glyph_at_y(pixels, &partial, &partial, dy))
+                    {
                         Some(RemovalModal::Partial)
-                    } else if footer_glyph(pixels, &skip, skip_glyph) {
+                    } else if shifts
+                        .iter()
+                        .copied()
+                        .any(|dy| footer_glyph_at_y(pixels, &skip, skip_glyph, dy))
+                    {
                         Some(RemovalModal::Skip)
                     } else {
                         None
@@ -395,7 +433,13 @@ impl Recognizer<'_> {
                     let glyph = value_map(&objects.removal_complete);
                     out.readback.removal_complete = locale == Some("zh-TW")
                         && footer_glyph(pixels, &glyph, &glyph["traditional"])
-                        || footer_glyph(pixels, &glyph, &glyph);
+                        || footer_glyph(pixels, &glyph, &glyph)
+                        // The white flash brightens antialiased edges and particles below
+                        // the text. Resample the title only, retaining the full shape test.
+                        || locale != Some("zh-TW")
+                            && Glyph::sample(pixels, rect(550, 67, 190, 29), |c| bright(c, 225))
+                                .zip(Glyph::from_json(&glyph))
+                                .is_some_and(|(sample, model)| matches_shape(&sample, &model, 0.0));
                 }
                 if page == Notice
                     && !matches!(
@@ -470,18 +514,19 @@ fn flash_actor(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
 fn flash_art(pixels: Pixels<'_>, left: i32, top: i32) -> Option<bool> {
     let crop = pixels.crop(rect(left, top, 270, 78))?;
     let mut colored = 0;
+    let mut white = 0;
     for y in (0..78).step_by(8) {
         for x in (0..270).step_by(8) {
             let color = crop.rgb(x, y);
             let max = color.into_iter().max()?;
             let min = color.into_iter().min()?;
-            colored += u8::from(max >= 50 && max - min >= 30);
-            if colored >= 8 {
-                return Some(true);
-            }
+            colored += usize::from(max >= 50 && max - min >= 30);
+            white += usize::from(min >= 220);
         }
     }
-    Some(false)
+    // During the reveal the gold border is already colored, but the title is white.
+    // Keep this distinct from a genuinely empty slot (which can allow a skip).
+    (white < 170).then_some(colored >= 8)
 }
 
 fn skip_ready(pixels: Pixels<'_>, right: bool) -> Option<bool> {
@@ -840,6 +885,10 @@ fn matches_shape(sample: &Glyph, model: &Glyph, threshold: f64) -> bool {
 }
 
 fn footer_glyph(pixels: Pixels<'_>, spec: &Value, model: &Value) -> bool {
+    footer_glyph_at_y(pixels, spec, model, 0)
+}
+
+fn footer_glyph_at_y(pixels: Pixels<'_>, spec: &Value, model: &Value, dy: i32) -> bool {
     let Some([x, y, w, h]) = spec
         .get("box")
         .and_then(|value| serde_json::from_value::<[i32; 4]>(value.clone()).ok())
@@ -851,7 +900,7 @@ fn footer_glyph(pixels: Pixels<'_>, spec: &Value, model: &Value) -> bool {
     else {
         return false;
     };
-    let Some(sample) = white_title(pixels, rect(x, y, w, h)) else {
+    let Some(sample) = white_title(pixels, rect(x, y + dy, w, h)) else {
         return false;
     };
     Glyph::from_json(model).is_some_and(|model| matches_shape(&sample, &model, 0.0))
@@ -889,7 +938,7 @@ fn copy_notice(pixels: Pixels<'_>, assets: &Assets, locale: Option<&str>) -> boo
         })
 }
 
-fn memory_limit(pixels: Pixels<'_>) -> bool {
+fn memory_limit(pixels: Pixels<'_>, dy: i32) -> bool {
     const FIRST: &[(i32, i32, bool)] = &[
         (635, 287, true),
         (641, 280, false),
@@ -927,7 +976,7 @@ fn memory_limit(pixels: Pixels<'_>) -> bool {
     [FIRST, SECOND].into_iter().all(|line| {
         let mut misses = 0;
         for &(x, y, on) in line {
-            let Some(color) = pixels.absolute(x, y) else {
+            let Some(color) = pixels.absolute(x, y + dy) else {
                 return false;
             };
             misses += u8::from(bright(color, 220) != on);
@@ -963,31 +1012,29 @@ pub(crate) fn taboo_title(
         .map(|pair| format!("禁忌:{}", pair[1].trim_start_matches(':')))
         .collect::<Vec<_>>();
     words.extend(joined);
-    let labels = [
-        ("铭刻恶意", "刻印的惡意", "刻印的惡意"),
-        ("暴怒之像", "憤怒的肖像", "憤怒的肖像"),
-        ("暴虐欢愉", "暴力的歡愉", "暴力的歡愉"),
-        ("虚无指引", "虛無的引導", "虛無的引導"),
-        ("即弃之我", "一次性自我", "一次性自我"),
-        ("自由之召", "自由的召喚", "自由的手勢"),
-        ("永生饥渴", "永生的飢餓", "永恆的飢餓"),
+    let traditional = [
+        ("刻印的惡意", "刻印的惡意"),
+        ("憤怒的肖像", "憤怒的肖像"),
+        ("暴力的歡愉", "暴力的歡愉"),
+        ("虛無的引導", "虛無的引導"),
+        ("一次性自我", "一次性自我"),
+        ("自由的召喚", "自由的手勢"),
+        ("永生的飢餓", "永恆的飢餓"),
     ];
-    let mut matched = labels
+    let mut matched = sugar_core::season_s1::TABOO_TITLES_CN
         .into_iter()
-        .enumerate()
-        .filter(|(_, (cn, tw, tw_sealed))| {
+        .zip(traditional)
+        .filter(|((_, cn), (tw, tw_sealed))| {
             let (title, short) = if locale == Some("zh-TW") {
                 (*tw, *tw_sealed)
             } else {
-                (*cn, *cn)
+                let cn = cn.trim_start_matches("禁忌：");
+                (cn, cn)
             };
             words
                 .iter()
                 .any(|name| name.strip_prefix("禁忌:") == Some(title) || sealed && name == short)
         });
-    let (index, _) = matched.next()?;
-    matched
-        .next()
-        .is_none()
-        .then(|| GoalName::from(format!("card_ta_{:05}", index + 1)))
+    let ((key, _), _) = matched.next()?;
+    matched.next().is_none().then(|| GoalName::from(key))
 }

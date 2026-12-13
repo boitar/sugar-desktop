@@ -1,0 +1,75 @@
+/* The console keeps the same four regions before, during and after a run. */
+:root {
+  --plan-ink: #244a63;
+  --plan-green: #235d49;
+  --plan-tint: #e4eee6;
+  --plan-amber: #87542b;
+  --radius: 12px;
+}
+.surface { box-shadow: none; }
+button, input, textarea, select { caret-color: var(--primary); }
+.metrics dd { font-family: var(--font); }
+.plan-link.action, .plan-limit-link {
+  border: 0; min-height: 26px; background: transparent; padding: 0;
+  color: var(--plan-ink); font-weight: 580; font-size: 14px;
+}
+.plan-link.action:hover, .plan-limit-link:hover {
+  color: var(--primary-hover); background: transparent;
+  text-decoration: underline; text-underline-offset: 4px;
+}
+.plan-limit-link { text-align: start; }
+.is-planning .decision-panel > :is(.decision-value, .decision-action, .decision-review) { display: none; }
+.is-planning .decision-panel { display: flex; flex-direction: column; }
+.is-planning #decision-title, .is-planning #status-title { font-weight: 630; color: var(--text); }
+.is-planning .page-observation { margin-block: auto; }
+.is-planning .metrics { margin-top: 0; }
+.round-plan { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.is-planning .round-plan { display: flex; flex-direction: column; flex: 1; margin-top: 0; padding-top: 17px; border: 0; }
+.plan-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+#plan-focus { font-size: 16px; font-weight: 650; line-height: 1.4; color: var(--plan-ink); text-wrap: balance; }
+.is-planning #plan-focus { font-size: clamp(20px, 2vw, 24px); }
+#plan-context { font-size: 13px; color: var(--muted); }
+#plan-next { margin-top: 7px; }
+#plan-reason { margin: 3px 0 12px; }
+#plan-upgrades { color: var(--plan-green); margin-bottom: 12px; font-size: 14px; }
+.plan-conditions { display: grid; gap: 6px; margin-top: auto; font-size: 14px; }
+.plan-conditions div { display: grid; grid-template-columns: 3em minmax(0,1fr); align-items: baseline; gap: 7px; }
+.is-planning .plan-conditions { border-top: 1px solid var(--line); padding-block: 12px 1px; }
+.plan-conditions dt, .goal-category { color: var(--muted); }
+.route-and-goals:has(.route-chart[hidden]) { grid-template-rows: auto minmax(0, 1fr); }
+.route-and-goals:has(.route-panel[hidden]) { grid-template-rows: minmax(0, 1fr); }
+.route-panel:has(.route-chart[hidden]) { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px; }
+.route-panel:has(.route-chart[hidden]) .route-empty { padding: 2px; font-size: 13px; }
+.goal-summary { color: var(--plan-ink); font-size: 14px; font-weight: 580; }
+.goals li:not(.plain) { display: grid; grid-template-columns: auto 4em minmax(0,1fr) auto; align-items: baseline; min-height: 36px; padding-block: 7px; }
+.goal-priority { color: var(--muted); background: var(--control); border-radius: 4px; padding: 1px 5px; font-size: 13px; white-space: nowrap; }
+.goal-priority.required { background: var(--accent-surface); color: var(--plan-ink); }
+.goal-category { font-size: 13px; }
+.goal-label { overflow-wrap: anywhere; }
+.goal-owned { display: block; margin-top: 2px; color: var(--plan-green); font-size: 13px; }
+.goal-values { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 14px; }
+.goal-done { color: var(--plan-green); gap: 4px; }
+.goal-done::before { margin: 0; }
+.limit-fields { display: flex; align-items: center; min-width: 0; gap: 8px; }
+.limit-fields select { width: auto; }
+.limit-fields #complete-rounds { font-family: var(--font); width: 86px; }
+.profile-preview { padding: 9px 0 5px; border-top: 1px solid var(--line); margin-top: 9px; }
+.profile-preview .goals { max-height: none; }
+.profile-preview strong { color: var(--plan-ink); font-size: 15px; }
+.profile-preview p { margin-block: 4px; }
+.profile-row .action[aria-expanded="true"] { color: var(--primary); background: var(--accent-surface); }
+@media (max-height: 680px) {
+  .is-planning .round-plan { padding-top: 9px; }
+  .is-planning .plan-conditions { padding-top: 8px; }
+  .console-page { padding-block: 10px; gap: 9px; }
+  .console-activity { min-height: 210px; flex-basis: 210px; }
+  .goals li:not(.plain) { min-height: 30px; padding-block: 5px; }
+}
+@media (max-width: 900px) {
+  .goals li:not(.plain) { gap: 6px; grid-template-columns: auto 4em minmax(0,1fr) auto; }
+  .plan-heading { gap: 2px 8px; }
+}
+@media (max-width: 640px) {
+  .goals li:not(.plain) { grid-template-columns: auto minmax(0,1fr) auto; }
+  .goal-category { display: none; }
+}

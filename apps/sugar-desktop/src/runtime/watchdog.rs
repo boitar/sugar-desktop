@@ -6,13 +6,17 @@ use std::{
 use sugar_core::Recovery;
 use sugar_driver::{AdbDriver, TimedDriver};
 use sugar_runner::{CN_GAME_PACKAGE, RecoveryFuture};
-use tokio::process::Command;
+use tokio::{process::Command, sync::oneshot};
 
 use super::{io::EventSink, model::RuntimeEvent};
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(4);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const REFRESH_TIMEOUT: Duration = Duration::from_secs(3);
+const START_TIMEOUT: Duration = Duration::from_secs(10);
+const VERIFY_START_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Created only for an explicitly armed run with the ADB restart policy and a selected serial.
+/// A game restart is tied to the selected serial and the recovery policy of the active run.
 #[derive(Clone)]
 pub(super) struct RestartGame {
     adb: PathBuf,
@@ -24,7 +28,12 @@ impl RestartGame {
         Self { adb, serial }
     }
 
-    pub fn restart(&self, reason: Recovery, events: EventSink) -> RecoveryFuture {
+    pub fn restart(
+        &self,
+        reason: Recovery,
+        events: EventSink,
+        closed: oneshot::Sender<()>,
+    ) -> RecoveryFuture {
         let target = self.clone();
         Box::pin(async move {
             if !matches!(
@@ -33,7 +42,11 @@ impl RestartGame {
             ) {
                 return false;
             }
-            match target.restart_checked().await {
+            let result = match AdbSession::new(&target) {
+                Ok(mut device) => restart_checked(&mut device, &events, closed).await,
+                Err(error) => Err(error),
+            };
+            match result {
                 Ok(()) => true,
                 Err(error) => {
                     events.emit(RuntimeEvent::new(
@@ -46,21 +59,190 @@ impl RestartGame {
             }
         })
     }
+}
 
-    async fn restart_checked(&self) -> Result<(), String> {
-        let probe = AdbDriver::read_only(&self.adb, self.serial.clone())
+trait RecoveryDevice {
+    async fn foreground(&mut self) -> Result<Option<String>, String>;
+    async fn shell(&mut self, arguments: &[&str]) -> Result<String, String>;
+}
+
+struct AdbSession<'a> {
+    target: &'a RestartGame,
+    probe: TimedDriver<AdbDriver>,
+}
+
+impl<'a> AdbSession<'a> {
+    fn new(target: &'a RestartGame) -> Result<Self, String> {
+        let probe = AdbDriver::read_only(&target.adb, target.serial.clone())
             .map_err(|error| format!("{error:?}"))?
             .with_loopback_reconnect();
-        let mut probe = TimedDriver::new(probe, COMMAND_TIMEOUT);
-        let foreground = probe
+        Ok(Self {
+            target,
+            probe: TimedDriver::new(probe, super::DRIVER_TIMEOUT),
+        })
+    }
+}
+
+impl RecoveryDevice for AdbSession<'_> {
+    async fn foreground(&mut self) -> Result<Option<String>, String> {
+        self.probe
             .foreground_package()
             .await
-            .map_err(|error| format!("{error:?}"))?
-            .ok_or("无法确认当前前台应用")?;
-        let resolved = adb_shell(
-            &self.adb,
-            &self.serial,
-            &[
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    async fn shell(&mut self, arguments: &[&str]) -> Result<String, String> {
+        adb_shell(&self.target.adb, &self.target.serial, arguments).await
+    }
+}
+
+async fn phase<T>(
+    events: &EventSink,
+    name: &'static str,
+    label: &'static str,
+    budget: Duration,
+    work: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let since = tokio::time::Instant::now();
+    let (status, result) = match tokio::time::timeout(budget, work).await {
+        Ok(Ok(value)) => ("ok", Ok(value)),
+        Ok(Err(error)) => ("failed", Err(error)),
+        Err(_) => ("timeout", Err("超时".to_owned())),
+    };
+    let detail = match &result {
+        Ok(_) => format!("{label}完成"),
+        Err(error) => format!("{label}未确认 · {error}"),
+    };
+    events.emit(RuntimeEvent::new(
+        "watchdog",
+        detail,
+        serde_json::json!({
+            "stage":"recovery", "phase":name, "status":status,
+            "elapsedMs":since.elapsed().as_millis(), "budgetMs":budget.as_millis()
+        }),
+    ));
+    result.map_err(|error| format!("{label} · {error}"))
+}
+
+async fn restart_checked(
+    device: &mut impl RecoveryDevice,
+    events: &EventSink,
+    closed: oneshot::Sender<()>,
+) -> Result<(), String> {
+    let (activity, plan) = phase(
+        events,
+        "preflight",
+        "核对前台和游戏入口",
+        PREFLIGHT_TIMEOUT,
+        prepare_restart(device),
+    )
+    .await?;
+    if plan == RestartPlan::RestartGame {
+        // A missing adb reply does not mean the game is still running. Never
+        // send another stop to resolve uncertainty; inspect the new foreground.
+        let stopped = phase(
+            events,
+            "stop",
+            "停止游戏",
+            STOP_TIMEOUT,
+            device.shell(&["am", "force-stop", CN_GAME_PACKAGE]),
+        )
+        .await;
+        // Keep proof of a completed stop even if the launch future is cancelled.
+        let mut closed = Some(closed);
+        let label = if stopped.is_ok() {
+            if let Some(signal) = closed.take() {
+                let _ = signal.send(());
+            }
+            "核对停止后的前台"
+        } else {
+            "停止回报不明，复查前台"
+        };
+        phase(
+            events,
+            "checkAfterStop",
+            label,
+            REFRESH_TIMEOUT,
+            wait_for_desktop(device),
+        )
+        .await?;
+        // A lost stop reply can also be resolved by the verified game -> home transition.
+        if let Some(signal) = closed {
+            let _ = signal.send(());
+        }
+    }
+    let started = phase(events, "start", "启动游戏", START_TIMEOUT, async {
+        let output = device
+            .shell(&["am", "start", "-W", "-n", &activity])
+            .await?;
+        start_acknowledged(&output)
+            .then_some(())
+            .ok_or_else(|| "未收到启动成功回报".to_owned())
+    })
+    .await;
+    if started.is_err() {
+        // Unity may already be visible despite a late or lost am start -W reply.
+        phase(
+            events,
+            "checkAfterStart",
+            "复查游戏是否已回到前台",
+            VERIFY_START_TIMEOUT,
+            async {
+                while device.foreground().await?.as_deref() != Some(CN_GAME_PACKAGE) {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn prepare_restart(
+    device: &mut impl RecoveryDevice,
+) -> Result<(String, RestartPlan), String> {
+    let foreground = device.foreground().await?.ok_or("无法确认当前前台应用")?;
+    let resolved = device
+        .shell(&[
+            "cmd",
+            "package",
+            "resolve-activity",
+            "--brief",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            CN_GAME_PACKAGE,
+        ])
+        .await?;
+    let activity = launcher(CN_GAME_PACKAGE, &resolved).ok_or("无法核实国服启动入口")?;
+    let plan = verify_foreground(device, &foreground).await?;
+    Ok((activity.to_owned(), plan))
+}
+
+async fn wait_for_desktop(device: &mut impl RecoveryDevice) -> Result<(), String> {
+    loop {
+        match device.foreground().await?.as_deref() {
+            // Android can report the old window or a null focus during teardown.
+            None | Some(CN_GAME_PACKAGE) => tokio::time::sleep(Duration::from_millis(150)).await,
+            Some(package) => {
+                return match verify_foreground(device, package).await? {
+                    RestartPlan::OpenGame => Ok(()),
+                    RestartPlan::RestartGame => Err("游戏仍在前台".into()),
+                };
+            }
+        }
+    }
+}
+
+async fn verify_foreground(
+    device: &mut impl RecoveryDevice,
+    foreground: &str,
+) -> Result<RestartPlan, String> {
+    let home = if plan_restart(foreground, None).is_none() {
+        let resolved = device
+            .shell(&[
                 "cmd",
                 "package",
                 "resolve-activity",
@@ -68,62 +250,22 @@ impl RestartGame {
                 "-a",
                 "android.intent.action.MAIN",
                 "-c",
-                "android.intent.category.LAUNCHER",
-                CN_GAME_PACKAGE,
-            ],
-        )
-        .await?;
-        let activity = launcher(CN_GAME_PACKAGE, &resolved).ok_or("无法核实国服启动入口")?;
-        let home = if plan_restart(&foreground, None).is_none() {
-            let resolved = adb_shell(
-                &self.adb,
-                &self.serial,
-                &[
-                    "cmd",
-                    "package",
-                    "resolve-activity",
-                    "--brief",
-                    "-a",
-                    "android.intent.action.MAIN",
-                    "-c",
-                    "android.intent.category.HOME",
-                ],
-            )
+                "android.intent.category.HOME",
+            ])
             .await?;
-            component(&resolved).and_then(|activity| {
-                activity
-                    .split_once('/')
-                    .map(|(package, _)| package.to_owned())
-            })
-        } else {
-            None
-        };
-        if probe.foreground_package().await.ok().flatten().as_deref() != Some(&foreground) {
-            return Err("前台已变化，等待重新核对".into());
-        }
-        match plan_restart(&foreground, home.as_deref()) {
-            Some(RestartPlan::RestartGame) => {
-                adb_shell(
-                    &self.adb,
-                    &self.serial,
-                    &["am", "force-stop", CN_GAME_PACKAGE],
-                )
-                .await?;
-            }
-            Some(RestartPlan::OpenGame) => {}
-            None => return Err("前台有其他应用，等待可恢复的画面".into()),
-        }
-        let started = adb_shell(
-            &self.adb,
-            &self.serial,
-            &["am", "start", "-W", "-n", activity],
-        )
-        .await?;
-        if !start_acknowledged(&started) {
-            return Err("游戏启动未获确认".into());
-        }
-        Ok(())
+        component(&resolved).and_then(|activity| {
+            activity
+                .split_once('/')
+                .map(|(package, _)| package.to_owned())
+        })
+    } else {
+        None
+    };
+    if device.foreground().await?.as_deref() != Some(foreground) {
+        return Err("前台已变化，等待重新核对".into());
     }
+    plan_restart(foreground, home.as_deref())
+        .ok_or_else(|| "前台有其他应用，等待可恢复的画面".into())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -135,7 +277,8 @@ enum RestartPlan {
 fn plan_restart(foreground: &str, home: Option<&str>) -> Option<RestartPlan> {
     if foreground == CN_GAME_PACKAGE {
         Some(RestartPlan::RestartGame)
-    } else if matches!(foreground, "android" | "com.android.systemui") || home == Some(foreground) {
+    } else if !matches!(foreground, "android" | "com.android.systemui") && home == Some(foreground)
+    {
         Some(RestartPlan::OpenGame)
     } else {
         None
@@ -185,20 +328,35 @@ async fn adb_shell(adb: &Path, serial: &str, arguments: &[&str]) -> Result<Strin
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
-        .await
-        .map_err(|_| "ADB 恢复命令超时".to_owned())?
-        .map_err(|error| error.to_string())?;
+    let output = command.output().await.map_err(|error| error.to_string())?;
     if output.status.success() {
-        String::from_utf8(output.stdout).map_err(|error| error.to_string())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
         Err("ADB 恢复命令失败".into())
     }
 }
 
 #[cfg(test)]
+mod replay;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_wait_has_its_own_budget_within_the_runner_deadline() {
+        assert_eq!(START_TIMEOUT, Duration::from_secs(10));
+        let stages = PREFLIGHT_TIMEOUT
+            + STOP_TIMEOUT
+            + REFRESH_TIMEOUT
+            + START_TIMEOUT
+            + VERIFY_START_TIMEOUT;
+        assert!(stages < sugar_runner::HOST_RECOVERY_TIMEOUT);
+        assert!(
+            sugar_runner::HOST_RECOVERY_TIMEOUT + super::super::DRIVER_TIMEOUT
+                < Duration::from_millis(sugar_core::RECOVERY_TIMEOUT_MS)
+        );
+    }
 
     #[test]
     fn launcher_requires_the_same_package_and_safe_component() {
@@ -225,10 +383,7 @@ mod tests {
             plan_restart("com.example.home", Some("com.example.home")),
             Some(RestartPlan::OpenGame)
         );
-        assert_eq!(
-            plan_restart("com.android.systemui", None),
-            Some(RestartPlan::OpenGame)
-        );
+        assert_eq!(plan_restart("com.android.systemui", None), None);
         assert_eq!(
             plan_restart("com.example.other", Some("com.example.home")),
             None

@@ -1,6 +1,6 @@
 use crate::{OcrLine, OcrProbe, OcrProvider, OcrResult, Pixels, Rect};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use sugar_core::{CrystalSpend, LogicalPoint, rules_common::ModalMeaning};
+use sugar_core::{CrystalSpend, LogicalPoint, modal::ModalMeaning};
 
 pub(crate) const DIALOG: Rect = Rect {
     x: 270,
@@ -13,17 +13,9 @@ pub(crate) struct DialogText {
     pub crystal: Option<CrystalSpend>,
     pub cancel: Option<LogicalPoint>,
     pub confirm: Option<LogicalPoint>,
-    pub ocr_non_crystal_verified: bool,
     pub meaning: Option<ModalMeaning>,
     pub body_fingerprint: Option<u64>,
     pub mentions_premium_currency: bool,
-    pub credit_refresh: bool,
-    pub free_shop_refresh: Option<LogicalPoint>,
-    pub free_card_skip_confirm: Option<LogicalPoint>,
-    pub free_equipment_refine_confirm: Option<LogicalPoint>,
-    pub memory_skip_confirm: Option<LogicalPoint>,
-    pub reward_memory_limit_confirm: Option<LogicalPoint>,
-    pub settlement_skip_validation_confirm: Option<LogicalPoint>,
 }
 
 pub(crate) fn read(pixels: Pixels<'_>, provider: &dyn OcrProvider) -> Option<Vec<OcrLine>> {
@@ -38,7 +30,6 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         .iter()
         .map(|line| line.text.chars().filter(|ch| !ch.is_whitespace()).collect())
         .collect();
-    let body = texts.concat();
     let mut labels = lines
         .iter()
         .zip(&texts)
@@ -80,21 +71,29 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
     let risky = mentions_premium_currency
         || has_unverified_cost(&dialog_body)
         || unlocated().any(has_unverified_cost);
-    let readable = dialog_body
-        .replace("不再显示", "")
-        .replace("不再提示", "")
-        .chars()
+    let readable = lines
+        .iter()
+        .zip(&texts)
+        .filter(|(line, text)| {
+            in_dialog_body(line)
+                && !["不再显示", "不再提示", "不再提醒"]
+                    .iter()
+                    .any(|hint| text.contains(hint))
+                && !matches!(text.as_str(), "取消" | "确认" | "确定" | "关闭" | "返回")
+        })
+        .flat_map(|(_, text)| text.chars())
         .filter(|ch| ('\u{3400}'..='\u{9fff}').contains(ch))
         .take(4)
         .count()
         == 4;
-    let ocr_non_crystal_verified = !crystal && !risky && readable;
     let credit_refresh = !crystal
         && !mentions_premium_currency
         && dialog_body.contains("信用点")
         && (dialog_body.contains("更新商品") || dialog_body.contains("刷新"));
-    let meaning = readable.then(|| {
-        if credit_refresh {
+    let fallback_meaning = (readable || risky || crystal).then(|| {
+        if crystal || mentions_premium_currency {
+            ModalMeaning::Risky
+        } else if credit_refresh {
             ModalMeaning::PaidShopRefresh
         } else if ["再次观测", "重新观测"]
             .iter()
@@ -117,21 +116,12 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             } else {
                 ModalMeaning::Removal
             }
+        } else if risky {
+            ModalMeaning::Risky
         } else {
             ModalMeaning::Ordinary
         }
     });
-    let free_card_skip_confirm = if !crystal
-        && !risky
-        && !body.contains("信用点")
-        && body.contains("跳过后将无法获得奖励")
-        && body.contains("确定要跳过吗")
-        && cancel.is_some_and(|point| point.0[0] < 640)
-    {
-        confirm.filter(|point| point.0[1] <= 485)
-    } else {
-        None
-    };
     let normalized_body: String = dialog_body
         .chars()
         .filter(|ch| !matches!(ch, '?' | '？' | '.' | '。' | ',' | '，'))
@@ -160,51 +150,59 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
             });
         buttons.next().filter(|_| buttons.next().is_none())
     });
-    let memory_skip_confirm = cancel.zip(confirm).and_then(|(left, right)| {
-        (!crystal
-            && normalized_body == "即使未选择卡牌也会消耗加工机会是否继续"
-            && left.0[0] < 640
+    let aligned_footer = cancel.zip(confirm).and_then(|(left, right)| {
+        (left.0[0] < 640
             && (425..=485).contains(&right.0[1])
             && left.0[1].abs_diff(right.0[1]) <= 12)
             .then_some(right)
     });
-    let reward_memory_limit_confirm = cancel.zip(confirm).and_then(|(left, right)| {
-        let body: String = lines
-            .iter()
-            .zip(&texts)
-            .filter(|(line, text)| in_dialog_body(line) && !memory_limit_points(text))
-            .flat_map(|(_, text)| text.chars())
-            .filter(|ch| !matches!(ch, '.' | '。' | ',' | '，'))
-            .collect();
-        let body = body.strip_suffix("模糊的记忆").unwrap_or(&body);
-        (!crystal
-            && body == "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
-            && left.0[0] < 640
-            && (425..=485).contains(&right.0[1])
-            && left.0[1].abs_diff(right.0[1]) <= 12)
-            .then_some(right)
-    });
-    let settlement_skip_validation_confirm = cancel.zip(confirm).and_then(|(left, right)| {
-        let body = normalized_body
-            .strip_suffix("下次登录前不再显示")
-            .unwrap_or(&normalized_body);
-        (!crystal
-            && body == "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
-            && left.0[0] < 640
-            && (425..=485).contains(&right.0[1])
-            && left.0[1].abs_diff(right.0[1]) <= 12)
-            .then_some(right)
-    });
-    let free_shop_refresh = cancel.zip(confirm).and_then(|(left, right)| {
-        (!crystal
-            && !risky
-            && matches!(
-                normalized_body.as_str(),
-                "是否要刷新商品" | "是否要更新商品"
-            )
-            && left.0[0] < 640
-            && left.0[1].abs_diff(right.0[1]) <= 12)
-            .then_some(right)
+    let exact_match = if crystal || mentions_premium_currency {
+        None
+    } else if let Some(point) = free_equipment_refine_confirm {
+        Some((ModalMeaning::FreeEquipmentRefine, point))
+    } else {
+        aligned_footer.and_then(|point| {
+            if normalized_body == "即使未选择卡牌也会消耗加工机会是否继续" {
+                return Some((ModalMeaning::MemorySkip, point));
+            }
+            let body: String = lines
+                .iter()
+                .zip(&texts)
+                .filter(|(line, text)| in_dialog_body(line) && !memory_limit_points(text))
+                .flat_map(|(_, text)| text.chars())
+                .filter(|ch| !matches!(ch, '.' | '。' | ',' | '，'))
+                .collect();
+            if body.strip_suffix("模糊的记忆").unwrap_or(&body)
+                == "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
+            {
+                return Some((ModalMeaning::RewardMemoryLimit, point));
+            }
+            if normalized_body
+                .strip_suffix("下次登录前不再显示")
+                .unwrap_or(&normalized_body)
+                == "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
+            {
+                return Some((ModalMeaning::SettlementSkipValidation, point));
+            }
+            if !risky
+                && matches!(
+                    normalized_body.as_str(),
+                    "是否要刷新商品" | "是否要更新商品"
+                )
+            {
+                return Some((ModalMeaning::FreeShopRefresh, point));
+            }
+            if !risky
+                && !dialog_body.contains("信用点")
+                && normalized_body == "跳过后将无法获得奖励确定要跳过吗"
+            {
+                return Some((ModalMeaning::FreeCardSkip, point));
+            }
+            None
+        })
+    };
+    let (meaning, confirm) = exact_match.map_or((fallback_meaning, confirm), |(kind, point)| {
+        (Some(kind), Some(point))
     });
     DialogText {
         crystal: crystal.then(|| {
@@ -214,20 +212,9 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         }),
         cancel,
         confirm,
-        ocr_non_crystal_verified,
         meaning,
         body_fingerprint,
         mentions_premium_currency,
-        credit_refresh: !crystal
-            && !mentions_premium_currency
-            && body.contains("信用点")
-            && (body.contains("更新商品") || body.contains("刷新")),
-        free_shop_refresh,
-        free_card_skip_confirm,
-        free_equipment_refine_confirm,
-        memory_skip_confirm,
-        reward_memory_limit_confirm,
-        settlement_skip_validation_confirm,
     }
 }
 
@@ -300,6 +287,8 @@ fn has_unverified_cost(text: &str) -> bool {
         "购买",
         "兑换",
         "充值",
+        "充能",
+        "扣款",
         "补充",
         "不足",
         "不够",
@@ -340,6 +329,36 @@ mod tests {
         }
     }
 
+    fn confirm_as(lines: &[OcrLine], meaning: ModalMeaning) -> Option<LogicalPoint> {
+        let result = classify(lines);
+        result.confirm.filter(|_| result.meaning == Some(meaning))
+    }
+
+    #[test]
+    fn ocr_fallback_requires_real_body_text_and_distinguishes_cost_and_recharge() {
+        let footer = [
+            line("下次登录前不再显示", Some([275., 230., 495., 251.])),
+            line("取消", Some([150., 295., 200., 320.])),
+            line("确认", Some([550., 295., 603., 320.])),
+        ];
+        let body = Some([230., 146., 520., 174.]);
+        assert_eq!(classify(&footer).meaning, None);
+        for (text, expected, crystal) in [
+            ("确定继续此次操作吗？", ModalMeaning::Ordinary, false),
+            ("确认付费购买道具。", ModalMeaning::Risky, false),
+            ("将消耗水晶。", ModalMeaning::Risky, false),
+            ("要补充充能次数吗？", ModalMeaning::Risky, false),
+            ("时之发条充能", ModalMeaning::Risky, true),
+        ] {
+            let mut lines = footer.to_vec();
+            lines.push(line(text, body));
+            let read = classify(&lines);
+            assert_eq!(read.meaning, Some(expected), "{text}");
+            assert_eq!(read.crystal.is_some(), crystal, "{text}");
+            assert_eq!(read.confirm, Some(LogicalPoint::new(847, 454)));
+        }
+    }
+
     #[test]
     fn refine_confirmation_requires_exact_body_and_aligned_footer() {
         let lines = [
@@ -348,12 +367,8 @@ mod tests {
             line("取消", Some([147., 292., 204., 326.])),
             line("以信用点接收", Some([433., 294., 576., 324.])),
         ];
-        let text = classify(&lines);
-        assert_eq!(
-            text.free_equipment_refine_confirm,
-            Some(LogicalPoint::new(775, 455))
-        );
-        assert!(!text.ocr_non_crystal_verified);
+        let confirm = |lines: &[OcrLine]| confirm_as(lines, ModalMeaning::FreeEquipmentRefine);
+        assert_eq!(confirm(&lines), Some(LogicalPoint::new(775, 455)));
         for altered in [
             line("提炼需要消耗信用点。", lines[1].rect),
             line("提炼需要消耗水晶。", lines[1].rect),
@@ -361,12 +376,12 @@ mod tests {
         ] {
             let mut example = lines.clone();
             example[1] = altered;
-            assert_eq!(classify(&example).free_equipment_refine_confirm, None);
+            assert_eq!(confirm(&example), None);
         }
-        assert_eq!(classify(&lines[..3]).free_equipment_refine_confirm, None);
+        assert_eq!(confirm(&lines[..3]), None);
         let mut misplaced = lines;
         misplaced[3].rect = Some([433., 318., 576., 348.]);
-        assert_eq!(classify(&misplaced).free_equipment_refine_confirm, None);
+        assert_eq!(confirm(&misplaced), None);
     }
 
     #[test]
@@ -386,7 +401,7 @@ mod tests {
             line("取消", Some([153., 295., 197., 322.])),
             line("确认", Some([559., 294., 607., 324.])),
         ];
-        let confirm = |lines: &[OcrLine]| classify(lines).reward_memory_limit_confirm;
+        let confirm = |lines: &[OcrLine]| confirm_as(lines, ModalMeaning::RewardMemoryLimit);
         assert_eq!(confirm(&lines), Some(LogicalPoint::new(853, 455)));
         let mut paid = lines.clone();
         paid[3].text = "花费100水晶".into();
@@ -410,7 +425,7 @@ mod tests {
             line("取消", Some([148., 292., 203., 326.])),
             line("确认", Some([555., 293., 610., 327.])),
         ];
-        let skip = |lines: &[OcrLine]| classify(lines).settlement_skip_validation_confirm;
+        let skip = |lines: &[OcrLine]| confirm_as(lines, ModalMeaning::SettlementSkipValidation);
         assert_eq!(skip(&lines), Some(LogicalPoint::new(853, 456)));
         assert_eq!(skip(&lines[..4]), None);
         for altered in [
@@ -451,7 +466,7 @@ mod tests {
             result.crystal,
             Some(CrystalSpend::Cancel(LogicalPoint::new(436, 521)))
         );
-        assert!(!result.credit_refresh);
+        assert_ne!(result.meaning, Some(ModalMeaning::PaidShopRefresh));
         for footer in [
             vec![line("确认", Some([150., 362., 182., 388.]))],
             vec![line("取消", Some([550., 362., 582., 388.]))],
@@ -485,7 +500,8 @@ mod tests {
         ];
         let dialog = classify(&lines);
         assert_eq!(dialog.crystal, None);
-        assert_eq!(dialog.free_shop_refresh, Some(LogicalPoint::new(852, 456)));
+        assert_eq!(dialog.meaning, Some(ModalMeaning::FreeShopRefresh));
+        assert_eq!(dialog.confirm, Some(LogicalPoint::new(852, 456)));
     }
 
     #[test]
@@ -503,23 +519,23 @@ mod tests {
     #[test]
     fn only_the_free_skip_text_with_both_footer_buttons_can_confirm() {
         let mut lines = vec![
-            line("跳过后将无法获得奖励。", None),
-            line("确定要跳过吗？", None),
+            line("跳过后将无法获得奖励。", Some([247., 140., 490., 164.])),
+            line("确定要跳过吗？", Some([294., 169., 443., 194.])),
             line("取消", Some([150., 296., 200., 323.])),
             line("确认", Some([558., 296., 606., 323.])),
         ];
         assert_eq!(
-            classify(&lines).free_card_skip_confirm,
+            confirm_as(&lines, ModalMeaning::FreeCardSkip),
             Some(LogicalPoint::new(852, 456))
         );
         lines.push(line("需要消耗 50 水晶", None));
-        assert_eq!(classify(&lines).free_card_skip_confirm, None);
+        assert_eq!(confirm_as(&lines, ModalMeaning::FreeCardSkip), None);
         lines.pop();
         lines.push(line("确认", Some([565., 296., 611., 323.])));
-        assert_eq!(classify(&lines).free_card_skip_confirm, None);
+        assert_eq!(confirm_as(&lines, ModalMeaning::FreeCardSkip), None);
         lines.truncate(4);
         lines[1] = line("确定要更新商品吗？", None);
-        assert_eq!(classify(&lines).free_card_skip_confirm, None);
+        assert_eq!(confirm_as(&lines, ModalMeaning::FreeCardSkip), None);
     }
 
     #[test]
@@ -536,9 +552,9 @@ mod tests {
         };
         let free = assess(&[
             line("移除卡牌", Some([611., 26., 714., 58.])),
-            in_body("是否要更新商品？"),
+            in_body("确定继续进行游戏吗？"),
         ]);
-        assert!(free.ocr_non_crystal_verified);
+        assert_eq!(free.meaning, Some(ModalMeaning::Ordinary));
         assert_eq!(free.confirm, Some(LogicalPoint::new(852, 456)));
         for body in [
             "是否要消耗信用点更新商品？",
@@ -549,7 +565,11 @@ mod tests {
             "水晶不足，是否补充？",
             "沙漏余额不足，是否购买？",
         ] {
-            assert!(!assess(&[in_body(body)]).ocr_non_crystal_verified, "{body}");
+            assert_ne!(
+                assess(&[in_body(body)]).meaning,
+                Some(ModalMeaning::Ordinary),
+                "{body}"
+            );
         }
         for text in [
             Vec::new(),
@@ -558,194 +578,97 @@ mod tests {
             vec![line("是否继续挑战？", Some([90., 335., 220., 359.]))],
             vec![in_body("是否继续？"), line("扣除20", None)],
         ] {
-            assert!(!assess(&text).ocr_non_crystal_verified);
+            assert_ne!(assess(&text).meaning, Some(ModalMeaning::Ordinary));
         }
     }
 
     #[test]
-    fn verified_free_reward_skip_confirms_across_source_pages() {
+    fn free_skip_without_a_script_trigger_cancels() {
         use sugar_core::{
-            ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, EventQuotas,
-            FrameSnapshot, GoalActor, GoalConfig, GoalLedger, GoalSection, InputCommand, PageId,
+            ActionTag, EngineConfig, EngineStep, EventQuotas, FrameSnapshot, GoalActor, GoalConfig,
+            GoalLedger, GoalSection, InputCommand, PageId,
             round::{Round, RoundConfig, RoundObservation},
         };
+
         let lines = [
             line("跳过后将无法获得奖励。", Some([247., 140., 490., 164.])),
             line("确定要跳过吗？", Some([294., 169., 443., 194.])),
             line("取消", Some([150., 296., 200., 323.])),
             line("确认", Some([558., 296., 606., 323.])),
         ];
-        let free = classify(&lines);
-        assert!(free.ocr_non_crystal_verified);
-        for source in [
-            PageId::EquipmentRecipient,
-            PageId::EquipmentOffer,
-            PageId::CardOffer,
-            PageId::FlashList,
-            PageId::CopyList,
-            PageId::CardRecipient,
-            PageId::MemoryOffer,
-            PageId::MaskOffer,
-            PageId::Safety,
-            PageId::Escape,
-        ] {
-            let mut round = Round::new(
-                EngineConfig::default(),
-                RoundConfig::default(),
-                GoalLedger::new(GoalConfig {
-                    actor: GoalActor::Top,
-                    section: GoalSection::FullFlow,
-                    opening_chapter: false,
-                    linked_s3: false,
-                    quotas: EventQuotas::default(),
-                    targets: Vec::new(),
-                }),
-                0,
-            );
-            let mut view = RoundObservation::default();
-            round.on_frame(100, FrameSnapshot::known(1, source), &view);
-            if let EngineStep::Act(intent) = round
-                .on_frame(250, FrameSnapshot::known(2, source), &view)
-                .engine
-            {
-                round.control(
-                    251,
-                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
-                );
-            }
-            view.common.modal.safe_cancel = free.cancel;
-            view.common.modal.ocr_confirm = free.confirm;
-            view.common.modal.ocr_non_crystal_verified = free.ocr_non_crystal_verified;
-            round.on_frame(1_000, FrameSnapshot::known(3, PageId::Confirmation), &view);
-            let step = round.on_frame(1_250, FrameSnapshot::known(4, PageId::Confirmation), &view);
-            let EngineStep::Act(intent) = step.engine else {
-                panic!("{source:?}: {:?}", step.engine);
-            };
-            assert_eq!(intent.action, ActionTag::DismissModal, "{source:?}");
-            assert_eq!(
-                intent.input,
-                InputCommand::Tap(LogicalPoint::new(852, 456)),
-                "{source:?}",
-            );
-            assert_eq!(intent.transaction, None);
-        }
+        let text = classify(&lines);
+        assert_eq!(text.meaning, Some(ModalMeaning::FreeCardSkip));
+        let mut round = Round::new(
+            EngineConfig::default(),
+            RoundConfig::default(),
+            GoalLedger::new(GoalConfig {
+                actor: GoalActor::Top,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: false,
+                quotas: EventQuotas::default(),
+                targets: Vec::new(),
+            }),
+            0,
+        );
+        let mut view = RoundObservation::default();
+        view.common.modal.ocr_meaning = text.meaning;
+        view.common.modal.ocr_confirm = text.confirm;
+        view.common.modal.safe_cancel = text.cancel;
+        round.on_frame(1_000, FrameSnapshot::known(1, PageId::Confirmation), &view);
+        let step = round.on_frame(1_250, FrameSnapshot::known(2, PageId::Confirmation), &view);
+        let EngineStep::Act(intent) = step.engine else {
+            panic!("missing conservative cancel: {:?}", step.engine);
+        };
+        assert_eq!(intent.action, ActionTag::DismissModal);
+        assert_eq!(intent.input, InputCommand::Tap(text.cancel.unwrap()));
+        assert_eq!(intent.transaction, None);
     }
 
     #[test]
-    fn modal_source_and_body_distinguish_removal_skip_new_free_prompt_and_paid_prompt() {
-        use sugar_core::{
-            ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, EventQuotas,
-            FrameSnapshot, GoalActor, GoalConfig, GoalLedger, GoalSection, InputCommand, PageId,
-            reward_cards::{RemovalRequest, RemovalSource},
-            reward_flow::RemovalModal,
-            round::{Round, RoundConfig, RoundObservation},
-        };
-
-        for (source, body, expected) in [
-            (PageId::CardOffer, "确定放弃这次挑选并继续探索吗？", 852),
-            (PageId::Conversion, "确定放弃这次转换并继续探索吗？", 852),
-            (PageId::CardOffer, "确定要跳过移除卡牌吗？", 445),
-            (PageId::CardOffer, "确定消耗100信用点更新商品吗？", 445),
-            (PageId::Removal, "确定要跳过移除卡牌吗？", 843),
+    fn shared_cancel_and_confirm_layout_does_not_conflate_different_bodies() {
+        for (body, meaning) in [
+            ("确定放弃这次挑选并继续探索吗？", ModalMeaning::Ordinary),
+            ("确定放弃这次转换并继续探索吗？", ModalMeaning::Ordinary),
+            ("确定要跳过移除卡牌吗？", ModalMeaning::RemovalSkip),
+            (
+                "确定消耗100信用点更新商品吗？",
+                ModalMeaning::PaidShopRefresh,
+            ),
         ] {
-            let mut round = Round::new(
-                EngineConfig::default(),
-                RoundConfig::default(),
-                GoalLedger::new(GoalConfig {
-                    actor: GoalActor::Top,
-                    section: GoalSection::FullFlow,
-                    opening_chapter: false,
-                    linked_s3: false,
-                    quotas: EventQuotas::default(),
-                    targets: Vec::new(),
-                }),
-                0,
-            );
-            let mut view = RoundObservation::default();
-            view.cards.removal_request = Some(RemovalRequest {
-                source: RemovalSource::Page,
-                required: Some(2),
-            });
-            view.cards.skip_ready = Some(true);
-            round.config.cards.enabled = source == PageId::Removal;
-            let action = (0..=5_000)
-                .step_by(250)
-                .enumerate()
-                .find_map(|(index, time)| {
-                    let sequence = index as u64 + 1;
-                    let step = round.on_frame(time, FrameSnapshot::known(sequence, source), &view);
-                    if let EngineStep::Act(intent) = step.engine {
-                        round.control(
-                            time + 1,
-                            EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
-                        );
-                        Some((time, sequence, intent.action))
-                    } else {
-                        None
-                    }
-                })
-                .expect("origin must actually dispatch a skip");
-            assert_eq!(
-                action.2,
-                if source == PageId::Removal {
-                    ActionTag::RemovalSafeSkip
-                } else {
-                    ActionTag::SkipReward
-                },
-            );
-
-            let text = classify(&[
+            let result = classify(&[
                 line(body, Some([220., 140., 540., 164.])),
                 line("取消", Some([150., 296., 200., 323.])),
                 line("确认", Some([558., 296., 606., 323.])),
                 line("移除卡牌", Some([80., 360., 225., 390.])),
             ]);
-            assert!(text.free_card_skip_confirm.is_none());
-            view = RoundObservation::default();
-            // Deliberately feed the same old glyph hit for both visually similar prompts.
-            view.cards.readback.removal_modal = Some(RemovalModal::Skip);
-            view.common.modal.hide_checked = Some(false);
-            view.common.modal.safe_cancel = text.cancel;
-            view.common.modal.ocr_confirm = text.confirm;
-            view.common.modal.ocr_meaning = text.meaning;
-            view.common.modal.ocr_non_crystal_verified = text.ocr_non_crystal_verified;
-            round.on_frame(
-                action.0 + 950,
-                FrameSnapshot::known(action.1 + 1, PageId::Confirmation),
-                &view,
-            );
-            let step = round.on_frame(
-                action.0 + 1_200,
-                FrameSnapshot::known(action.1 + 2, PageId::Confirmation),
-                &view,
-            );
-            let EngineStep::Act(intent) = step.engine else {
-                panic!("{source:?} {body}: {:?}", step.engine);
-            };
-            assert_eq!(intent.action, ActionTag::DismissModal, "{source:?} {body}");
-            assert!(
-                matches!(intent.input, InputCommand::Tap(point) if point.0[0] == expected),
-                "{source:?} {body}: {:?}",
-                intent.input
-            );
-            assert!(intent.transaction.is_none(), "{body}");
+            assert_eq!(result.meaning, Some(meaning), "{body}");
         }
     }
 
     #[test]
     fn localized_shop_and_item_labels_do_not_become_premium_prompts() {
-        let shop = classify(&[line("消耗 100 信用点刷新商店", None)]);
-        assert!(shop.credit_refresh);
+        let in_body = |text| line(text, Some([210., 140., 540., 168.]));
+        let shop = classify(&[in_body("消耗 100 信用点刷新商店")]);
+        assert_eq!(shop.meaning, Some(ModalMeaning::PaidShopRefresh));
         assert_eq!(shop.crystal, None);
         assert_eq!(classify(&[line("购买迷雾水晶球", None)]).crystal, None);
-        assert!(classify(&[line("确定要消耗信用点更新商品吗？", None)]).credit_refresh);
+        assert_eq!(
+            classify(&[in_body("确定要消耗信用点更新商品吗？")]).meaning,
+            Some(ModalMeaning::PaidShopRefresh)
+        );
         for body in [
-            "是否要更新商品？",
-            "刷新商店",
-            "信用点不足",
-            "消耗水晶兑换信用点并刷新商店",
+            line("确定要消耗信用点更新商品吗？", None),
+            in_body("是否要更新商品？"),
+            in_body("刷新商店"),
+            in_body("信用点不足"),
+            in_body("消耗水晶兑换信用点并刷新商店"),
         ] {
-            assert!(!classify(&[line(body, None)]).credit_refresh, "{body}");
+            assert_ne!(
+                classify(std::slice::from_ref(&body)).meaning,
+                Some(ModalMeaning::PaidShopRefresh),
+                "{body:?}"
+            );
         }
     }
 }

@@ -14,7 +14,9 @@ fn source_for(tag: ActionTag) -> PageId {
     match tag {
         ActionTag::Reconnect => PageId::NetworkDialog,
         ActionTag::DismissModal | ActionTag::PopupPreference => PageId::Confirmation,
-        ActionTag::CloseNotice | ActionTag::DesireReceiptClose => PageId::Notice,
+        ActionTag::CloseNotice | ActionTag::CloseInterrupt | ActionTag::DesireReceiptClose => {
+            PageId::Notice
+        }
         ActionTag::CloseAnnouncement => PageId::Announcement,
         ActionTag::CloseCardDetail => PageId::CardDetail,
         ActionTag::FlashEffectChoose
@@ -155,24 +157,34 @@ fn three_fast_navigation_retries_then_backoff_and_original_watchdog() {
 }
 
 #[test]
-fn startup_wakes_once_at_three_seconds_without_waiting_for_the_watchdog() {
+fn startup_retries_a_hidden_home_without_waiting_for_the_watchdog() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     let unknown = |seq| frame(seq, PageId::Unknown, Some(seq));
     assert_eq!(
         engine.on_frame(2_999, unknown(1), |_| RuleDecision::Idle),
         EngineStep::Wait(WaitReason::Unknown)
     );
-    assert!(matches!(
-        engine.on_frame(3_000, unknown(2), |_| RuleDecision::Idle),
-        EngineStep::Act(ActionIntent {
+    for (sequence, now, report) in [
+        (2, 3_000, DeliveryReport::NotSent),
+        (3, 6_000, DeliveryReport::Sent),
+        (4, 9_000, DeliveryReport::Sent),
+    ] {
+        let step = engine.on_frame(now, unknown(sequence), |_| RuleDecision::Idle);
+        let EngineStep::Act(ActionIntent {
+            attempt,
             action: ActionTag::UnknownSafeTap,
             input: InputCommand::Tap(point),
             transaction: None,
             ..
-        }) if point == LogicalPoint::new(640, 30)
-    ));
+        }) = step
+        else {
+            panic!("startup at {now} ms: {step:?}");
+        };
+        assert_eq!(point, LogicalPoint::new(640, 30));
+        engine.step(now + 1, EngineEvent::Delivery(attempt, report));
+    }
     assert_eq!(
-        engine.on_frame(6_000, unknown(3), |_| RuleDecision::Idle),
+        engine.on_frame(12_000, unknown(5), |_| RuleDecision::Idle),
         EngineStep::Wait(WaitReason::Unknown)
     );
 }
@@ -244,6 +256,94 @@ fn static_unknown_recovers_after_input_releases_even_if_a_result_is_pending() {
         }
         assert_eq!(milestones, [(11, 0), (16, 1), (26, 1), (36, 3), (51, 2)]);
         assert_eq!(engine.active_receipt_count(), 0);
+    }
+}
+
+#[test]
+fn late_recovery_requires_consecutive_playable_frames_and_cancels_next_stop() {
+    let mut engine = Engine::new(EngineConfig::default(), 0);
+    let EngineStep::Recover(RecoveryIntent {
+        ticket: Some(ticket),
+        ..
+    }) = engine.on_frame(180_001, frame(1, PageId::Unknown, None), |_| {
+        RuleDecision::Idle
+    })
+    else {
+        panic!("expected host recovery")
+    };
+    let due = 207_001;
+    let waiting = EngineStep::Wait(WaitReason::BackoffUntil(due));
+    assert_eq!(
+        engine.step(192_001, EngineEvent::RecoveryFinished(ticket, false)),
+        waiting
+    );
+    for (index, page) in [
+        PageId::Login,
+        PageId::Unknown,
+        PageId::Login,
+        PageId::Loading,
+        PageId::Loading,
+        PageId::Notice,
+        PageId::Notice,
+        PageId::Login,
+        PageId::Home,
+        PageId::Home,
+        PageId::Home,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut view = frame(index as u64 + 2, page, None);
+        view.flags.overlay_incomplete = index == 9;
+        assert_eq!(
+            engine.on_frame(193_000 + 200 * index as u64, view, |_| panic!(
+                "unverified frame"
+            )),
+            waiting
+        );
+    }
+    for (seq, at) in [(13, 195_200), (14, due), (15, due + 500)] {
+        assert_eq!(
+            engine.on_frame(at, frame(seq, PageId::Home, None), |_| RuleDecision::Idle),
+            EngineStep::Wait(WaitReason::Idle)
+        );
+    }
+}
+
+#[test]
+fn delayed_host_recovery_waits_for_the_full_budget_then_rejects_late_reports() {
+    let start = 180_001;
+    for reply in [true, false] {
+        let mut engine = Engine::new(EngineConfig::default(), 0);
+        let stalled = |seq| frame(seq, PageId::Unknown, None);
+        let EngineStep::Recover(RecoveryIntent {
+            ticket: Some(ticket),
+            ..
+        }) = engine.on_frame(start, stalled(1), |_| RuleDecision::Idle)
+        else {
+            panic!("expected watchdog recovery")
+        };
+        assert_eq!(
+            engine.on_frame(start + 20_000, stalled(2), |_| panic!("recovery in flight")),
+            EngineStep::Wait(WaitReason::Recovering)
+        );
+        let report = EngineEvent::RecoveryFinished(ticket, true);
+        if reply {
+            assert_eq!(
+                engine.step(start + 24_000, report),
+                EngineStep::Wait(WaitReason::Confirming)
+            );
+        } else {
+            let expires = start + RECOVERY_TIMEOUT_MS;
+            assert_eq!(
+                engine.on_frame(expires, stalled(3), |_| panic!("missing report")),
+                EngineStep::Wait(WaitReason::BackoffUntil(expires + 15_000))
+            );
+            assert_eq!(
+                engine.step(expires + 1, report),
+                EngineStep::Wait(WaitReason::StaleInput)
+            );
+        }
     }
 }
 

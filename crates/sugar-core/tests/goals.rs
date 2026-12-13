@@ -96,6 +96,8 @@ fn counted_card_and_quota_receipts_are_confirmed_and_globally_deduplicated() {
         '0'
     });
     assert_eq!(accepted, "01001100101");
+    let name = "梦之边境".into();
+    assert_eq!(ledger.target_receipt_count(GoalKind::Card, &name), 2);
     assert!(!ledger.need_opening());
     assert_eq!(ledger.status(), GoalStatus::Collected);
     assert!(!ledger.ready_to_stop());
@@ -116,6 +118,7 @@ fn counted_card_and_quota_receipts_are_confirmed_and_globally_deduplicated() {
     assert_eq!(next.checkpoint(), 0.0);
     assert_eq!(next.quota_remaining(), EventQuotas { remove: 3, copy: 1 });
     assert!(!next.has_receipt(&"card-1".into()));
+    assert_eq!(next.target_receipt_count(GoalKind::Card, &name), 0);
     println!(
         "m3-goals quota {accepted}|{}|{}|{}|{}|{}",
         ledger.quota_remaining().remove,
@@ -124,6 +127,136 @@ fn counted_card_and_quota_receipts_are_confirmed_and_globally_deduplicated() {
         u8::from(ledger.ready_to_stop()),
         next.round(),
     );
+}
+
+#[test]
+fn worn_slot_is_current_but_receipts_are_historical() {
+    let slot = GearSlot::Weapon;
+    let kind = GoalKind::Gear(slot);
+    for linked in [false, true] {
+        let mut cfg = config(vec![
+            GoalTarget::gear_priorities(
+                slot,
+                true,
+                vec![choice("幻影匕首", None), choice("符文图样之锤", None)],
+            )
+            .unwrap(),
+        ]);
+        cfg.linked_s3 = linked;
+        let mut ledger = GoalLedger::new(cfg);
+        let wear = |id: &str, name: &str| {
+            receipt(
+                id,
+                GoalFact::WornEquipment {
+                    slot,
+                    name: name.into(),
+                    quality: Some(GearQuality::Rare),
+                    unknown: false,
+                },
+            )
+        };
+        let first = wear("a", "幻影匕首");
+        assert!(ledger.receive(first.clone()).unwrap());
+        assert_eq!(ledger.status(), GoalStatus::Collected);
+        assert!(ledger.gear_targets(slot).is_empty());
+        assert!(ledger.receive(wear("b", "符文图样之锤")).unwrap());
+        assert_eq!(
+            ledger.progress_rows()[0].owned.as_deref(),
+            Some("符文图样之锤")
+        );
+        assert!(ledger.gear_targets(slot).is_empty());
+        assert!(!ledger.receive(first).unwrap());
+        assert!(ledger.receive(wear("c", "临时装备")).unwrap());
+        assert_eq!(ledger.status(), GoalStatus::Running);
+        assert_eq!(ledger.progress_rows()[0].remaining, Some(1));
+        assert!(ledger.gear_targets(slot).is_empty());
+        assert_eq!(ledger.target_receipt_count(kind, &"幻影匕首".into()), 1);
+        assert_eq!(ledger.target_receipt_count(kind, &"符文图样之锤".into()), 1);
+        assert!(!ledger.receive(wear("d", "幻影匕首")).unwrap());
+        assert_eq!(ledger.status(), GoalStatus::Running);
+    }
+}
+
+#[test]
+fn another_actor_cannot_replace_the_tracked_slot() {
+    let slot = GearSlot::Weapon;
+    let mut ledger = GoalLedger::new(config(vec![
+        GoalTarget::gear_priorities(slot, true, vec![choice("幻影匕首", None)]).unwrap(),
+    ]));
+    ledger
+        .receive(receipt("a", gear(slot, "幻影匕首")))
+        .unwrap();
+    let mut other = receipt(
+        "b",
+        GoalFact::WornEquipment {
+            slot,
+            name: "临时装备".into(),
+            quality: None,
+            unknown: false,
+        },
+    );
+    other.actor = Some(GoalActor::Top);
+    assert!(!ledger.receive(other).unwrap());
+    assert_eq!(ledger.worn_gear(slot).unwrap().name.as_str(), "幻影匕首");
+}
+
+#[test]
+fn replacing_a_mythic_restores_the_other_slots_in_original_order() {
+    use GearSlot::{Accessory, Armor, Weapon};
+    let mythic = Some(GearQuality::Mythic);
+    for linked in [false, true] {
+        let mut cfg = config(vec![
+            GoalTarget::gear_priorities(
+                Weapon,
+                true,
+                vec![choice("乱世之触", mythic), choice("幻影匕首", None)],
+            )
+            .unwrap(),
+            GoalTarget::gear_priorities(
+                Armor,
+                true,
+                vec![choice("怪异之壳", mythic), choice("忏悔之盾", None)],
+            )
+            .unwrap(),
+            GoalTarget::gear_priorities(Accessory, true, vec![choice("灾难之像", mythic)]).unwrap(),
+        ]);
+        cfg.linked_s3 = linked;
+        let mut ledger = GoalLedger::new(cfg);
+        ledger
+            .receive(receipt("shield", gear(Armor, "忏悔之盾")))
+            .unwrap();
+        ledger
+            .receive(receipt("mythic", gear(Weapon, "乱世之触")))
+            .unwrap();
+        assert_eq!(ledger.status(), GoalStatus::Collected);
+        assert!(ledger.item(GoalKind::Gear(Accessory)).is_none());
+        let conflicting = GoalFact::WornEquipment {
+            slot: Armor,
+            name: "怪异之壳".into(),
+            quality: mythic,
+            unknown: false,
+        };
+        assert!(!ledger.receive(receipt("conflict", conflicting)).unwrap());
+        assert_eq!(ledger.worn_gear(Armor).unwrap().name.as_str(), "忏悔之盾");
+        let worn = GoalFact::WornEquipment {
+            slot: Weapon,
+            name: "幻影匕首".into(),
+            quality: Some(GearQuality::Rare),
+            unknown: false,
+        };
+        ledger.receive(receipt("replace", worn)).unwrap();
+        assert!(ledger.cancelled_mythics(Armor).is_empty());
+        assert_eq!(
+            ledger.item(GoalKind::Gear(Armor)).unwrap().label(),
+            "怪异之壳 / 忏悔之盾"
+        );
+        assert_eq!(ledger.item(GoalKind::Gear(Armor)).unwrap().remaining(), 0);
+        assert_eq!(ledger.status(), GoalStatus::Running);
+        assert_eq!(
+            ledger.gear_targets(Accessory),
+            vec![&GoalName::from("灾难之像")]
+        );
+    }
 }
 
 #[test]
@@ -189,6 +322,13 @@ fn priorities_wait_for_all_slots_and_cancel_other_mythics_only_on_receipt() {
         ledger.item(GoalKind::Gear(Armor)).unwrap().label(),
         "忏悔之盾"
     );
+    let active = ledger.progress_rows();
+    let row = active
+        .iter()
+        .find(|row| row.kind == GoalKind::Gear(Armor))
+        .unwrap();
+    assert_eq!(row.label, "忏悔之盾");
+    assert_eq!(row.remaining, Some(0));
     assert_eq!(
         ledger.worn_gear(Weapon).unwrap().name.as_str(),
         "核心拆解机"
@@ -215,6 +355,24 @@ fn priorities_wait_for_all_slots_and_cancel_other_mythics_only_on_receipt() {
         ledger.item(GoalKind::Gear(Armor)).unwrap().label(),
         ledger.cancelled_mythics(Armor)[0].as_str(),
     );
+}
+
+#[test]
+fn incompatible_mythic_only_goal_is_retired_in_plan_and_comes_back_next_round() {
+    use GearSlot::{Armor, Weapon};
+    let mythic = Some(GearQuality::Mythic);
+    let mut ledger = GoalLedger::new(config(vec![
+        GoalTarget::gear_priorities(Weapon, true, vec![choice("核心拆解机", mythic)]).unwrap(),
+        GoalTarget::gear_priorities(Armor, true, vec![choice("怪异之壳", mythic)]).unwrap(),
+    ]));
+    assert!(
+        ledger
+            .receive(receipt("weapon", gear(Weapon, "核心拆解机")))
+            .unwrap()
+    );
+    assert_eq!(ledger.status(), GoalStatus::Collected);
+    assert_eq!(ledger.progress_rows().len(), 1);
+    assert_eq!(ledger.restarted().progress_rows().len(), 2);
 }
 
 #[test]
@@ -247,6 +405,44 @@ fn legacy_marks_only_consume_one_receipt_per_slot_and_preserve_in_place_gear() {
     );
     assert_eq!(ledger.item(GoalKind::Engraving).unwrap().remaining(), 0);
     assert_eq!(ledger.slot_engraving(Armor).unwrap().as_str(), "生成增伤");
+}
+
+#[test]
+fn identical_gear_marks_count_current_slots_and_reopen_on_verified_overwrite() {
+    use GearSlot::{Armor, Weapon};
+    let name = "生成增伤";
+    let mut cfg = config(vec![
+        GoalTarget::strict_marks(
+            MarkKind::Equipment,
+            "装备刻印",
+            vec![name.into(), name.into()],
+            vec![],
+        )
+        .unwrap(),
+    ]);
+    cfg.linked_s3 = true;
+    let mut ledger = GoalLedger::new(cfg);
+    for (id, slot, mark, remaining) in [
+        ("one", Weapon, name, 1),
+        ("echo", Weapon, name, 1),
+        ("two", Armor, name, 0),
+        ("replace", Weapon, "其他刻印", 1),
+        ("replace", Weapon, name, 1),
+        ("restore", Weapon, name, 0),
+    ] {
+        ledger
+            .receive(receipt(id, engraving(slot, mark, true)))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .item(GoalKind::Engraving)
+                .unwrap()
+                .required_remaining(),
+            remaining
+        );
+        assert_eq!(ledger.progress_rows()[0].remaining, Some(remaining));
+        assert_eq!(ledger.required_pending(), remaining > 0);
+    }
 }
 
 #[test]
@@ -389,6 +585,9 @@ fn memory_identity_and_taboo_actor_use_independent_evidence() {
     let invalid = ledger
         .receive(receipt("memory", memory("无效记忆")))
         .unwrap();
+    let mut wrong = receipt("other-actor", memory("强制"));
+    wrong.actor = Some(GoalActor::Bottom);
+    assert!(!ledger.receive(wrong).unwrap());
     let valid = ledger.receive(receipt("memory", memory("强制"))).unwrap();
     assert!(!invalid);
     assert!(valid);
@@ -412,6 +611,66 @@ fn memory_identity_and_taboo_actor_use_independent_evidence() {
         u8::from(wrong_actor),
         u8::from(correct_actor),
     );
+}
+
+#[test]
+fn e05_unresolved_mask_does_not_override_a_known_missing_card_or_a_wrong_recipient() {
+    let mut cfg = config(vec![
+        collect(GoalKind::Card, "拦截", 1, true),
+        collect(GoalKind::Mask, "面具", 1, true),
+    ]);
+    cfg.linked_s3 = true;
+    let mut ledger = GoalLedger::new(cfg);
+    ledger.set_mask_progress_unknown(true);
+    assert_eq!(ledger.status(), GoalStatus::Running);
+    let mut card = receipt("card", GoalFact::Card("拦截".into()));
+    card.actor = Some(GoalActor::Bottom);
+    assert!(!ledger.receive(card.clone()).unwrap());
+    card.actor = Some(GoalActor::Middle);
+    assert!(ledger.receive(card).unwrap());
+    assert_eq!(ledger.status(), GoalStatus::Unverified);
+    assert!(
+        ledger
+            .receive(receipt("mask", GoalFact::Mask("面具".into())))
+            .unwrap()
+    );
+    assert_eq!(ledger.status(), GoalStatus::Collected);
+    ledger.set_mask_progress_unknown(true);
+    assert!(!ledger.required_complete());
+    assert_eq!(ledger.status(), GoalStatus::Unverified);
+}
+
+#[test]
+fn opening_destiny_weights_include_every_pending_named_card() {
+    let target = GoalTarget::cards(&[
+        ("沉思".into(), 1, false),
+        ("急救包".into(), 1, true),
+        ("装备包".into(), 1, true),
+        ("梦之边境".into(), 1, true),
+    ])
+    .unwrap();
+    let mut ledger = GoalLedger::new(config(vec![target]));
+    let scoring = DestinyScoring {
+        prices: [[0.0; 10], [9.0; 10]],
+        entries: Vec::new(),
+    };
+    let weights = |ledger: &GoalLedger| {
+        let values = scoring.weights(ledger);
+        [values[1], values[3], values[5]]
+    };
+    assert_eq!(weights(&ledger), [9.0, 9.0, 9.0]);
+    for (index, card, expected) in [
+        ("1", "梦之边境", [9.0, 9.0, 0.0]),
+        ("2", "急救包", [0.0, 9.0, 0.0]),
+        ("3", "装备包", [0.0, 0.0, 0.0]),
+    ] {
+        assert!(
+            ledger
+                .receive(receipt(index, GoalFact::Card(card.into())))
+                .unwrap()
+        );
+        assert_eq!(weights(&ledger), expected);
+    }
 }
 
 #[test]
@@ -576,4 +835,13 @@ fn empty_and_optional_goals_keep_their_distinct_completion_and_full_flow_rules()
             .unwrap()
     );
     assert_eq!(full.item(GoalKind::Desire).unwrap().remaining(), 0);
+}
+#[test]
+fn memory_goal_displays_card_title_without_changing_its_effect_identity() {
+    let goal = GoalTarget::memory("单独费用", true, MemoryIdentity::AnyOf(vec!["王国".into()]));
+    let ledger = GoalLedger::new(config(vec![goal]));
+    let memory = ledger.item(GoalKind::Memory).unwrap();
+    assert_eq!(memory.display_label(GoalKind::Memory), "记忆：王国");
+    assert_eq!(memory.label(), "单独费用");
+    assert!(ledger.wants(GoalKind::Memory, Some(&"单独费用".into())));
 }

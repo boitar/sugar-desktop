@@ -1,7 +1,7 @@
 //! Shelf scan, removal-service entry, and free or paid refresh confirmation.
 use crate::{
-    ActionSpec, ActionTag, BoardFingerprint, Completion, GoalLedger, GoalName, LogicalPoint,
-    PageId, PageVisit, ReceiptEvidence, RuleContext, RuleDecision, TransactionId,
+    ActionSpec, ActionTag, BoardFingerprint, Completion, GearSlot, GoalLedger, GoalName,
+    LogicalPoint, PageId, PageVisit, ReceiptEvidence, RuleContext, RuleDecision, TransactionId,
     power_handlers::MarkFamily, season_s3::engraving_family,
 };
 
@@ -14,8 +14,7 @@ const GOODS_POINTS: [LogicalPoint; 5] = [
 ];
 const LEAVE: LogicalPoint = LogicalPoint::new(1150, 674);
 const REMOVAL: LogicalPoint = LogicalPoint::new(890, 221);
-pub(crate) const REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
-const CONFIRM: LogicalPoint = LogicalPoint::new(843, 454);
+pub const REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
 const LOAD_MS: u64 = 2_000;
 const PREVIEW_WAIT_MS: u64 = 3_000;
 const FREE_REFRESH_ATTEMPTS: u8 = 2;
@@ -100,6 +99,7 @@ pub struct ShopChoice {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ShopEvidence {
     pub items: [ShopItem; 5],
+    pub gear_ranks: [Option<(GearSlot, usize)>; 5],
     pub stock: Option<BoardFingerprint>,
     pub shelf_art: Option<BoardFingerprint>,
     pub escaping: bool,
@@ -112,12 +112,13 @@ pub struct ShopEvidence {
     pub refresh_price: Option<RefreshPrice>,
     pub refresh_available: Option<bool>,
     pub free_remaining: Option<u8>,
-    pub free_refresh_confirm: Option<LogicalPoint>,
-    pub free_refresh_owned: bool,
-    // Recognition alone does not identify which action owns a generic confirmation.
-    pub refresh_dialog_candidate: bool,
-    // The caller supplies this only after recognizing the linked shop payment dialog.
-    pub refresh_confirmation: Option<TransactionId>,
+    pub refresh_modal: Option<ShopRefreshModal>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShopRefreshModal {
+    Free(LogicalPoint),
+    Paid(TransactionId),
 }
 
 impl ShopEvidence {
@@ -125,17 +126,17 @@ impl ShopEvidence {
         &mut self,
         names: &[Option<GoalName>; 5],
         ledger: &GoalLedger,
-        desire: Option<&GoalName>,
+        wants_desire: impl Fn(&GoalName) -> bool,
         equipment: &crate::reward_equipment::EquipmentConfig,
     ) {
-        use crate::{GearSlot, GoalKind};
+        use crate::{GoalKind, reward_equipment::canonical};
         let gear = GearSlot::ALL.map(|slot| ledger.gear_targets(slot));
         let pending_marks = ledger
             .item(GoalKind::Engraving)
             .filter(|item| item.remaining() > 0)
             .map_or(&[][..], |item| item.pending());
-        let canonical = |name: &GoalName| equipment.aliases.get(name).unwrap_or(name).clone();
-        for (item, name) in self.items.iter_mut().zip(names) {
+        for ((item, name), rank) in self.items.iter_mut().zip(names).zip(&mut self.gear_ranks) {
+            *rank = None;
             if let Some(family) = item.engraving_family
                 && !pending_marks.is_empty()
                 && pending_marks.iter().all(|target| {
@@ -144,20 +145,59 @@ impl ShopEvidence {
             {
                 item.engraving = Some(Match::No);
             }
-            let Some(name) = name else { continue };
-            let as_match = |yes| Some(if yes { Match::Yes } else { Match::No });
+            let as_match = |matched: Option<bool>, prior: Option<Match>| {
+                Some(matched.map_or(prior.unwrap_or(Match::Unread), |matched| {
+                    if matched { Match::Yes } else { Match::No }
+                }))
+            };
             match item.category {
                 Some(ShelfCategory::Card) => {
-                    item.card = as_match(ledger.wants(GoalKind::Card, Some(name)));
-                    item.desire = as_match(desire == Some(name));
+                    item.card = as_match(
+                        name.as_ref()
+                            .map(|name| ledger.wants(GoalKind::Card, Some(name))),
+                        item.card,
+                    );
+                    item.desire = as_match(name.as_ref().map(&wants_desire), item.desire);
                 }
                 Some(ShelfCategory::Gear) => {
-                    let name = canonical(name);
-                    item.gear = as_match(
-                        gear.iter()
-                            .flatten()
-                            .any(|target| canonical(target) == name),
-                    );
+                    let Some(name) = name.as_ref().map(|n| canonical(equipment, n)) else {
+                        item.gear = as_match(None, item.gear);
+                        continue;
+                    };
+                    let target =
+                        GearSlot::ALL
+                            .into_iter()
+                            .zip(&gear)
+                            .find_map(|(slot, targets)| {
+                                targets
+                                    .iter()
+                                    .position(|target| canonical(equipment, target) == name)
+                                    .map(|index| (slot, index))
+                            });
+                    // A reserved body still qualifies for the mark pass, even if
+                    // the shelf cannot identify its engraving yet.
+                    let body = target.is_some_and(|(slot, _)| {
+                        !equipment.s3_linked
+                            || !equipment.engraving_enabled
+                            || !ledger.mark_reserved(slot)
+                    });
+                    item.gear = as_match(Some(body), item.gear);
+                    // An accepted lower tier may be a valid mark carrier even
+                    // when the body is complete. Keep its configured position.
+                    *rank = equipment
+                        .listed_gear(ledger, name)
+                        .and_then(|(slot, tier, _)| {
+                            ledger
+                                .item(GoalKind::Gear(slot))?
+                                .has_priorities()
+                                .then_some((slot, tier))
+                        });
+                    if target.is_none()
+                        && !pending_marks.is_empty()
+                        && equipment.reject_mark_preview(ledger, name)
+                    {
+                        item.engraving = Some(Match::No);
+                    }
                 }
                 _ => {}
             }
@@ -169,7 +209,16 @@ impl ShopEvidence {
 struct Cursor {
     stage: u8,
     index: usize,
+    checked_ahead: [bool; 5],
     unaffordable: bool,
+}
+
+impl Cursor {
+    fn next_stage(&mut self) {
+        self.stage += 1;
+        self.index = 0;
+        self.checked_ahead = [false; 5];
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -255,11 +304,12 @@ struct RefreshConfirmation {
 pub struct RouteShop {
     cursor: Cursor,
     wrong_mark_items: [bool; 5],
-    attempted_purchases: [bool; 5],
+    handled_goods: [bool; 5],
     unread_previews: [bool; 5],
     unread_probe: Option<(Probe, u64)>,
     credit_retry: Option<u64>,
     credit_blocked: bool,
+    removal_credit_retry: Option<u64>,
     removal_attempts: u8,
     removal_done: bool,
     removal_requested: bool,
@@ -290,7 +340,7 @@ impl RouteShop {
 
     pub(crate) fn record_purchase_attempt(&mut self) {
         if let Some(choice) = self.choice {
-            self.attempted_purchases[choice.index] = true;
+            self.handled_goods[choice.index] = true;
         }
     }
 
@@ -304,6 +354,10 @@ impl RouteShop {
         self.removal_requested
     }
 
+    pub(crate) fn observe_removal_entry(&mut self) {
+        self.removal_done |= self.removal_requested;
+    }
+
     pub fn clear_removal_request(&mut self) {
         self.removal_requested = false;
     }
@@ -314,6 +368,10 @@ impl RouteShop {
 
     pub fn payment_pending(&self) -> bool {
         self.paid_refresh.is_some()
+    }
+
+    pub(crate) fn refresh_credits_before(&self) -> Option<u32> {
+        self.paid_refresh.and_then(|payment| payment.credits)
     }
 
     pub(crate) fn free_refresh_pending(&self) -> bool {
@@ -401,11 +459,12 @@ impl RouteShop {
         if !ctx.frame.is_complete() {
             return RuleDecision::Idle;
         }
-        if ctx.frame.page == PageId::Confirmation {
-            if view.free_refresh_owned {
-                return self.confirm_free_refresh(ctx, view);
-            }
-            return self.confirm_refresh(ctx, view);
+        if matches!(ctx.frame.page, PageId::Confirmation | PageId::NetworkDialog) {
+            return match view.refresh_modal {
+                Some(ShopRefreshModal::Free(point)) => self.confirm_free_refresh(ctx, point),
+                Some(ShopRefreshModal::Paid(id)) => self.confirm_refresh(ctx, view, id),
+                None => RuleDecision::Idle,
+            };
         }
         if ctx.frame.page != PageId::Shop {
             return RuleDecision::Idle;
@@ -443,14 +502,14 @@ impl RouteShop {
         if self.preview.is_none()
             && !cfg.gear_first
             && !view.blocked
-            && let Some(action) = self.removal(cfg, view)
+            && let Some(action) = self.removal(ctx, cfg, view)
         {
             return action;
         }
         let want_gear_or_card = cfg.gear_target || cfg.engraving_target || cfg.neutral_target;
         let browse = (want_gear_or_card || cfg.desire_target) && !self.goods_done;
         if !browse {
-            return self.depart_after_goods(cfg, view, true);
+            return self.depart_after_goods(ctx, cfg, view);
         }
         if let Some(decision) = self.retry_preview(ctx, view) {
             return decision;
@@ -463,7 +522,12 @@ impl RouteShop {
         self.refresh(ctx, cfg, view, want_gear_or_card)
     }
 
-    fn removal(&mut self, cfg: &ShopConfig, view: &ShopEvidence) -> Option<RuleDecision> {
+    fn removal(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &ShopConfig,
+        view: &ShopEvidence,
+    ) -> Option<RuleDecision> {
         if cfg.debug
             || !cfg.removal_allowed
             || self.removal_done
@@ -471,14 +535,24 @@ impl RouteShop {
         {
             return None;
         }
-        if view.removal_unavailable
-            || cfg
-                .removal_minimum
-                .filter(|minimum| *minimum > 0)
-                .is_some_and(|minimum| view.credits.is_none_or(|balance| balance < minimum))
-        {
+        if view.removal_unavailable {
             self.removal_done = true;
             return None;
+        }
+        if let Some(minimum) = cfg.removal_minimum.filter(|minimum| *minimum > 0) {
+            if view.credits.is_none()
+                && self
+                    .removal_credit_retry
+                    .is_none_or(|seq| seq == ctx.frame.sequence)
+            {
+                self.removal_credit_retry = Some(ctx.frame.sequence);
+                return Some(RuleDecision::Idle);
+            }
+            self.removal_credit_retry = None;
+            if view.credits.is_none_or(|balance| balance < minimum) {
+                self.removal_done = true;
+                return None;
+            }
         }
         self.removal_attempts += 1;
         self.removal_done = self.removal_attempts >= 2;
@@ -500,15 +574,14 @@ impl RouteShop {
 
     fn depart_after_goods(
         &mut self,
+        ctx: &RuleContext,
         cfg: &ShopConfig,
         view: &ShopEvidence,
-        allow_removal: bool,
     ) -> RuleDecision {
-        if allow_removal
-            && cfg.gear_first
+        if cfg.gear_first
             && !view.retry_at_exit
             && !view.blocked
-            && let Some(action) = self.removal(cfg, view)
+            && let Some(action) = self.removal(ctx, cfg, view)
         {
             return action;
         }
@@ -523,11 +596,14 @@ impl RouteShop {
     ) -> Option<RuleDecision> {
         let engraving_first = cfg.engraving_target && cfg.gear_target;
         if !engraving_first && self.cursor.stage == 0 {
-            self.cursor.stage = 1;
+            self.cursor.next_stage();
         }
         while self.cursor.stage < 3 {
             let index = self.cursor.index;
-            if self.wrong_mark_items[index] || self.attempted_purchases[index] {
+            if self.wrong_mark_items[index]
+                || self.handled_goods[index]
+                || self.cursor.checked_ahead[index]
+            {
                 self.next_item();
                 continue;
             }
@@ -569,6 +645,11 @@ impl RouteShop {
                     ShelfCategory::Other => unreachable!(),
                 };
                 if let Some((item, named)) = found {
+                    let index = if item == ShopItemKind::Gear {
+                        self.preferred_gear(view, index, engraving_pass || !cfg.gear_target)
+                    } else {
+                        index
+                    };
                     if !named && self.unread_previews[index] {
                         self.next_item();
                         continue;
@@ -597,6 +678,35 @@ impl RouteShop {
             self.next_item();
         }
         None
+    }
+
+    // Compare like-for-like mark hints. Detail still verifies the full effect.
+    fn preferred_gear(&self, view: &ShopEvidence, index: usize, marks: bool) -> usize {
+        let first = view.items[index];
+        (index + 1..view.items.len())
+            .filter_map(|i| {
+                let (other, priority) = view.gear_ranks[i]?;
+                let item = view.items[i];
+                let comparable = if marks {
+                    item.engraving == first.engraving
+                        && item.engraving_family == first.engraving_family
+                } else {
+                    item.gear == Some(Match::Yes)
+                };
+                let better = match view.gear_ranks[index] {
+                    Some((slot, rank)) => slot == other && priority < rank,
+                    None => marks && first.gear == Some(Match::No),
+                };
+                (comparable
+                    && better
+                    && item.margin == Some(ShelfMargin::Available)
+                    && !self.wrong_mark_items[i]
+                    && !self.cursor.checked_ahead[i]
+                    && !self.handled_goods[i])
+                    .then_some((priority, i))
+            })
+            .min()
+            .map_or(index, |(_, i)| i)
     }
 
     fn retry_preview(&mut self, ctx: &RuleContext, view: &ShopEvidence) -> Option<RuleDecision> {
@@ -639,14 +749,20 @@ impl RouteShop {
 
     fn finish_preview(&mut self) {
         self.preview = None;
+        if let Some(choice) = self.choice
+            && choice.index != self.cursor.index
+        {
+            // A mark preview does not consume the later body pass.
+            self.cursor.checked_ahead[choice.index] = true;
+            return;
+        }
         self.next_item();
     }
 
     fn next_item(&mut self) {
         self.cursor.index += 1;
         if self.cursor.index == GOODS_POINTS.len() {
-            self.cursor.stage += 1;
-            self.cursor.index = 0;
+            self.cursor.next_stage();
         }
     }
 
@@ -670,7 +786,7 @@ impl RouteShop {
         self.choice = None;
         self.choice_name = None;
         self.wrong_mark_items = [false; 5];
-        self.attempted_purchases = [false; 5];
+        self.handled_goods = [false; 5];
         self.unread_previews = [false; 5];
         self.credit_retry = None;
     }
@@ -701,7 +817,7 @@ impl RouteShop {
         if (!want_gear_or_card && !free)
             || (!free && self.cursor.unaffordable && !view.retry_at_exit)
         {
-            return self.depart_after_goods(cfg, view, true);
+            return self.depart_after_goods(ctx, cfg, view);
         }
         if !free
             && self
@@ -712,24 +828,25 @@ impl RouteShop {
         }
         if cfg.gear_complete
             && !cfg.neutral_target
+            && !cfg.engraving_target
             && !cfg.farming_needs_engraving
             && !(cfg.desire_target && free)
         {
-            return self.depart_after_goods(cfg, view, true);
+            return self.depart_after_goods(ctx, cfg, view);
         }
         let minimum = (!free)
             .then_some(cfg.refresh_minimum)
             .flatten()
             .filter(|minimum| *minimum > 0);
         if minimum.is_some() && self.credit_blocked {
-            return self.depart_after_goods(cfg, view, true);
+            return self.depart_after_goods(ctx, cfg, view);
         }
         let Some(available) = view.refresh_available else {
             return self.unread_shelf(ctx, cfg, view, Probe::RefreshButton);
         };
         self.clear_probe(Probe::RefreshButton);
         if !available || view.refresh_price.is_none() {
-            return self.depart_after_goods(cfg, view, true);
+            return self.depart_after_goods(ctx, cfg, view);
         }
         if let Some(minimum) = minimum {
             if self.credit_retry == Some(ctx.frame.sequence) {
@@ -743,18 +860,18 @@ impl RouteShop {
                 None => {
                     self.credit_blocked = true;
                     self.credit_retry = None;
-                    return self.depart_after_goods(cfg, view, true);
+                    return self.depart_after_goods(ctx, cfg, view);
                 }
                 Some(balance) if balance < minimum => {
                     self.credit_retry = None;
-                    return self.depart_after_goods(cfg, view, true);
+                    return self.depart_after_goods(ctx, cfg, view);
                 }
                 Some(_) => {}
             }
         }
         if free {
             self.begin_free_refresh(ctx, view, 1);
-            return offer(ActionTag::Navigate, REFRESH, Completion::SamePage);
+            return offer(ActionTag::ShopRefresh, REFRESH, Completion::SamePage);
         }
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
         self.paid_refresh = Some(PaidRefresh {
@@ -764,7 +881,7 @@ impl RouteShop {
             retry_at: self.refresh_at.saturating_add(1_000),
             confirmation: None,
         });
-        offer(ActionTag::Navigate, REFRESH, Completion::SamePage)
+        offer(ActionTag::ShopRefresh, REFRESH, Completion::SamePage)
     }
 
     fn begin_free_refresh(&mut self, ctx: &RuleContext, view: &ShopEvidence, attempts: u8) {
@@ -822,22 +939,20 @@ impl RouteShop {
         }
         let attempts = attempt.attempts;
         if attempts < FREE_REFRESH_ATTEMPTS
+            && (cfg.neutral_target || cfg.gear_target || cfg.engraving_target || cfg.desire_target)
             && view.refresh_price == Some(RefreshPrice::Free)
             && view.refresh_available == Some(true)
         {
             self.begin_free_refresh(ctx, view, attempts + 1);
-            return Some(offer(ActionTag::Navigate, REFRESH, Completion::SamePage));
+            return Some(offer(ActionTag::ShopRefresh, REFRESH, Completion::SamePage));
         }
         self.free_refresh = None;
         self.goods_done = true;
-        Some(self.depart_after_goods(cfg, view, false))
+        Some(self.depart(view))
     }
 
-    fn confirm_free_refresh(&mut self, ctx: &RuleContext, view: &ShopEvidence) -> RuleDecision {
+    fn confirm_free_refresh(&mut self, ctx: &RuleContext, confirm: LogicalPoint) -> RuleDecision {
         let Some(attempt) = self.free_refresh.as_mut() else {
-            return RuleDecision::Idle;
-        };
-        let Some(confirm) = view.free_refresh_confirm else {
             return RuleDecision::Idle;
         };
         if ctx.frame.sequence <= attempt.origin_sequence {
@@ -866,8 +981,14 @@ impl RouteShop {
         offer(ActionTag::DismissModal, confirm, Completion::Advanced)
     }
 
-    fn confirm_refresh(&mut self, ctx: &RuleContext, view: &ShopEvidence) -> RuleDecision {
-        let (Some(payment), Some(id)) = (self.paid_refresh.as_mut(), view.refresh_confirmation)
+    fn confirm_refresh(
+        &mut self,
+        ctx: &RuleContext,
+        view: &ShopEvidence,
+        id: TransactionId,
+    ) -> RuleDecision {
+        let (Some(payment), Some(point)) =
+            (self.paid_refresh.as_mut(), crate::modal::confirm_point(ctx))
         else {
             return RuleDecision::Idle;
         };
@@ -889,7 +1010,7 @@ impl RouteShop {
         });
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
         RuleDecision::Offer(
-            ActionSpec::transaction(ActionTag::ShopRefreshConfirm, CONFIRM, id)
+            ActionSpec::transaction(ActionTag::ShopRefreshConfirm, point, id)
                 .expect("valid paid shop refresh"),
         )
     }
@@ -907,7 +1028,7 @@ impl RouteShop {
             .map_or(ctx.now_ms, |(_, since)| since);
         self.unread_probe = Some((probe, since));
         if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 2_000 {
-            return self.depart_after_goods(cfg, view, false);
+            return self.depart(view);
         }
         RuleDecision::Idle
     }

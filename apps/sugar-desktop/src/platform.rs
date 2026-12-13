@@ -27,6 +27,20 @@ pub enum DesktopWatchdog {
     AdbRestart,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopBasis {
+    #[default]
+    Consecutive,
+    QualifiedSaves,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunLimit {
+    pub basis: StopBasis,
+    pub count: u16,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OcrHashes {
@@ -38,9 +52,11 @@ pub struct OcrHashes {
 
 impl OcrHashes {
     fn portable_default() -> Self {
+        // V5 Mobile detector, CN Tiny round-3 recognizer, and its paired dictionary.
+        // The 6,904 lines become 6,906 CTC classes after inserting blank and space.
         Self {
             detector: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d".into(),
-            recognizer: "7795d64f7af361bf7ee6eda44b4cb3bd2b340275978079fe2eae2f78429e86ff".into(),
+            recognizer: sugar_ocr_onnx::CN_TINY_R3_SHA256.into(),
             dictionary: "c5cbe34ef40c29c4df07ed012bf96569cb69a2d2a01a07027e9f13cb832bd9cd".into(),
             runtime: "c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39".into(),
         }
@@ -56,6 +72,7 @@ pub struct DesktopPreferences {
     pub ocr_directory: Option<PathBuf>,
     pub ocr_hashes: OcrHashes,
     pub watchdog: DesktopWatchdog,
+    pub stop_basis: StopBasis,
     pub complete_rounds: u16,
 }
 
@@ -68,12 +85,20 @@ impl Default for DesktopPreferences {
             ocr_directory: None,
             ocr_hashes: OcrHashes::default(),
             watchdog: DesktopWatchdog::default(),
+            stop_basis: StopBasis::default(),
             complete_rounds: 0,
         }
     }
 }
 
 impl DesktopPreferences {
+    pub fn run_limit(&self) -> RunLimit {
+        RunLimit {
+            basis: self.stop_basis,
+            count: self.complete_rounds,
+        }
+    }
+
     fn validate(mut self) -> Result<Self, String> {
         self.adb_path = self.adb_path.trim().to_owned();
         if self.adb_path.is_empty() {

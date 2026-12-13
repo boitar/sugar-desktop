@@ -1,6 +1,6 @@
 //! Detect repeatable runtime failures without taking new screenshots or changing decisions.
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fmt,
     hash::{DefaultHasher, Hash, Hasher},
     sync::Arc,
@@ -9,11 +9,12 @@ use std::{
 use serde_json::{Value, json};
 use sugar_core::{
     ActionTag, AttemptId, BoardFingerprint, DeliveryReport, EngineStep, GoalName, InputCommand,
-    LogicalPoint, PageId, PageLoopEvidence, PageVisit, PauseReason, Recovery, RecoveryIntent,
-    WaitReason, is_interrupt_page,
+    PageId, PageLoopEvidence, PageVisit, PauseReason, Recovery, RecoveryIntent, WaitReason,
+    is_interrupt_page,
+    notice::NoticeDecision,
     round::RoundObservation,
     route_events::{EventEvidence, EventIdentity, EventReviewIssue, EventTitle, SelectionProof},
-    route_shop::RefreshPrice,
+    route_shop::{REFRESH as SHOP_REFRESH, RefreshPrice},
     seasons::Season,
 };
 use sugar_vision::RgbaFrame;
@@ -25,8 +26,7 @@ const EVENT_GRACE_MS: u64 = 6_000;
 const EVENT_REPEAT_MS: u64 = 10_000;
 const EVENT_SAMPLE_STABLE_MS: u64 = 250;
 const MATCH_WINDOW_MS: u64 = 30_000;
-// The refresh action is a Navigate to this canonical shop control.
-const SHOP_REFRESH: LogicalPoint = LogicalPoint::new(150, 674);
+const FALLBACK_TRANSITION_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub struct IncidentFrame {
@@ -62,6 +62,8 @@ pub(crate) struct IncidentObservation<'a> {
     pub image: &'a RgbaFrame,
     pub diagnosis: &'a Arc<Diagnosis>,
     pub rules: &'a RoundObservation,
+    /// Set only by the decision that actually chose a fallback option.
+    pub fallback_ordinal: Option<usize>,
 }
 
 impl IncidentObservation<'_> {
@@ -82,6 +84,8 @@ pub(crate) struct IncidentTrace {
     sent: Option<FailedAction>,
     delivery_error: Option<FailedAction>,
     loop_frames: Vec<IncidentFrame>,
+    fallback: Option<SentFallback>,
+    recent: VecDeque<(String, u64)>,
 }
 
 struct StagedAction {
@@ -93,7 +97,90 @@ struct StagedAction {
     visit: PageVisit,
     postcondition: bool,
     action: ObservedAction,
+    fallback: Option<Fallback>,
     frame: IncidentFrame,
+}
+
+struct Fallback {
+    key: String,
+    reason: &'static str,
+    fields: Vec<String>,
+    ordinal: Option<usize>,
+}
+
+struct SentFallback {
+    cause: Fallback,
+    frame: IncidentFrame,
+    sent_ms: u64,
+    action: ActionTag,
+    attempt: AttemptId,
+}
+
+impl Fallback {
+    fn detect(view: &IncidentObservation<'_>, action: ActionTag) -> Option<Self> {
+        if !view.diagnosis.ocr_available {
+            return None;
+        }
+        let frame = view.diagnosis.frame;
+        match (frame.page, action) {
+            (PageId::Event, ActionTag::EventChoice) => {
+                let event = &view.rules.route.event;
+                if event.selected == SelectionProof::Selected
+                    || event.title_folded
+                    || event.title == EventTitle::Collapsed
+                {
+                    return None;
+                }
+                let review = event.text_review.as_ref()?;
+                let mut fields = Vec::new();
+                if review.title.is_none()
+                    && (event.name.is_none() || event.title == EventTitle::OcrAttempted)
+                {
+                    fields.push("事件标题".into());
+                }
+                for (i, name) in review.options.iter().enumerate() {
+                    if name.is_none() {
+                        fields.push(format!("选项{}", i + 1));
+                    }
+                }
+                if fields.is_empty() {
+                    review.issue?;
+                    fields.push("选项与事件目录的对应关系".into());
+                }
+                Some(Self {
+                    key: format!(
+                        "{:?}:ocrFallback:event:{:016x}",
+                        view.season,
+                        event_scene(event)
+                    ),
+                    reason: if view.fallback_ordinal.is_some() {
+                        "事件选项未完整核实，已按备用顺序推进"
+                    } else {
+                        "事件文字未读全，已用其他依据推进"
+                    },
+                    fields,
+                    ordinal: view.fallback_ordinal,
+                })
+            }
+            (PageId::Notice | PageId::ItemReceipt, ActionTag::CloseNotice)
+                if view.diagnosis.evidence.as_ref()?["noticeDecision"]["reason"]
+                    == NoticeDecision::CloseAfterReceiptTimeout.reason() =>
+            {
+                Some(Self {
+                    key: format!(
+                        "{:?}:ocrFallback:receipt:{}:{:?}",
+                        view.season,
+                        frame.page.raw(),
+                        frame.subtype
+                    ),
+                    reason: "到账回执超时，已关闭通知继续",
+                    fields: vec!["到账回执".into()],
+                    ordinal: None,
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 enum ObservedAction {
@@ -268,9 +355,17 @@ impl EventSamples {
             });
             return None;
         };
-        if sequence <= pending.sequence
-            || view.now_ms.saturating_sub(pending.at_ms) < EVENT_SAMPLE_STABLE_MS
+        // Give the engine's short OCR recheck a chance to resolve into one
+        // before/after record, instead of archiving the same board twice.
+        let stable_ms = if view.diagnosis.ocr_available
+            && event.identity != EventIdentity::Verified
+            && matches!(view.step, EngineStep::Wait(_) | EngineStep::Recover(_))
         {
+            EVENT_GRACE_MS
+        } else {
+            EVENT_SAMPLE_STABLE_MS
+        };
+        if sequence <= pending.sequence || view.now_ms.saturating_sub(pending.at_ms) < stable_ms {
             return None;
         }
         self.pending = None;
@@ -278,10 +373,11 @@ impl EventSamples {
         let (sample, title) = kind.label();
         Some(DiagnosticIncident {
             key: format!("{:?}:eventSample:{sample}:{scene:016x}", view.season),
-            title: title.into(),
+            title: format!("{title} · 仍在等待"),
             frames: vec![view.shot()],
             details: json!({
                 "kind": "eventSample",
+                "outcome": "waiting",
                 "sample": sample,
                 "title": event.name.as_ref().or_else(|| review.and_then(|read| read.title.as_ref())),
                 "stage": event.stage.as_ref().map(|stage| stage.as_str()),
@@ -304,7 +400,12 @@ struct FailedAction {
 
 impl IncidentTrace {
     pub(crate) fn clear(&mut self) {
-        *self = Self::default();
+        // Recovery and manual controls drop the images and in-flight actions.
+        // Keep only the bounded key cooldown while this runner is connected.
+        *self = Self {
+            recent: std::mem::take(&mut self.recent),
+            ..Self::default()
+        };
     }
 
     pub(crate) fn track_loop_frame(
@@ -365,6 +466,7 @@ impl IncidentTrace {
             title: "页面反复往返，已触发脱困".into(),
             details: json!({
                 "kind": "repeatedPageLoop",
+                "outcome": "blocked",
                 "priorSequences": evidence.prior_sequences,
                 "currentSequence": evidence.current_sequence,
                 "savedSequences": frames.iter().map(|frame| frame.diagnosis.frame.sequence).collect::<Vec<_>>(),
@@ -375,6 +477,41 @@ impl IncidentTrace {
 
     pub(crate) fn observe(&mut self, view: IncidentObservation<'_>) -> Option<DiagnosticIncident> {
         let frame = view.diagnosis.frame;
+        // Unknown frames never pass is_complete(). Only a real, ticketed recovery
+        // is evidence of a stall, not a recheck, countdown, or cache reset.
+        if let EngineStep::Recover(RecoveryIntent {
+            reason: reason @ (Recovery::Watchdog | Recovery::StaticUnknown),
+            ticket: Some(ticket),
+        }) = view.step
+        {
+            self.fallback = None;
+            // A prior OCR sample is not a recovery record. Deduplicate only
+            // against actual recoveries, never suppress the first ticket.
+            if frame.page == PageId::Login {
+                return None;
+            }
+            let key = format!(
+                "{:?}:recoveryRequested:{}:{:?}:{reason:?}",
+                view.season,
+                frame.page.raw(),
+                frame.subtype
+            );
+            return self
+                .first_report(&key, view.now_ms)
+                .then(|| DiagnosticIncident {
+                    key,
+                    title: "卡点已请求自动恢复".into(),
+                    frames: vec![view.shot()],
+                    details: json!({"kind":"recoveryRequested", "outcome":"blocked", "reason":format!("{reason:?}"),
+                    "ticket":ticket.0, "fromPageId":frame.page.raw(), "sequence":frame.sequence}),
+                });
+        }
+        // Engine::hold clears the active page. The decision still belongs to
+        // this exact capture, including when a debug hold was caused by an unread frame.
+        if matches!(view.step, EngineStep::HoldForUser(_)) {
+            self.fallback = None;
+            return self.observe_current(view);
+        }
         if !view.confirmed
             || !frame.is_complete()
             || frame.flags.network_retry
@@ -382,6 +519,58 @@ impl IncidentTrace {
         {
             return None;
         }
+        let advanced = self.advanced(&view);
+        self.observe_current(view).or(advanced)
+    }
+
+    fn first_report(&mut self, key: &str, now_ms: u64) -> bool {
+        self.recent
+            .retain(|(_, at)| now_ms.saturating_sub(*at) < MATCH_WINDOW_MS);
+        if self.recent.iter().any(|(old, _)| old == key) {
+            return false;
+        }
+        if self.recent.len() == 32 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((key.to_owned(), now_ms));
+        true
+    }
+
+    fn advanced(&mut self, view: &IncidentObservation<'_>) -> Option<DiagnosticIncident> {
+        let pending = self.fallback.as_ref()?;
+        let after = view.diagnosis.frame;
+        let before = pending.frame.diagnosis.frame;
+        let elapsed = view.now_ms.saturating_sub(pending.sent_ms);
+        if elapsed > FALLBACK_TRANSITION_MS || matches!(view.step, EngineStep::Collected(_)) {
+            self.fallback = None;
+            return None;
+        }
+        if before.page == after.page
+            || after.sequence <= before.sequence
+            || is_interrupt_page(after.page)
+        {
+            return None;
+        }
+        let pending = self.fallback.take()?;
+        if !self.first_report(&pending.cause.key, view.now_ms) {
+            return None;
+        }
+        Some(DiagnosticIncident {
+            key: pending.cause.key,
+            title: pending.cause.reason.into(),
+            frames: vec![pending.frame, view.shot()],
+            details: json!({
+                "kind":"ocrFallback", "outcome":"advanced", "reason":pending.cause.reason,
+                "unreadFields":pending.cause.fields, "selectedPosition":pending.cause.ordinal,
+                "action":format!("{:?}",pending.action), "attemptId":pending.attempt.0,
+                "deliveryReport":"Sent", "fromPageId":before.page.raw(), "toPageId":after.page.raw(),
+                "beforeSequence":before.sequence, "afterSequence":after.sequence, "elapsedMs":elapsed,
+            }),
+        })
+    }
+
+    fn observe_current(&mut self, view: IncidentObservation<'_>) -> Option<DiagnosticIncident> {
+        let frame = view.diagnosis.frame;
         if matches!(view.step, EngineStep::Collected(_)) {
             self.clear();
             return None;
@@ -389,7 +578,14 @@ impl IncidentTrace {
         if frame.page != PageId::Event {
             self.unread_event = None;
         }
+        let fallback = match view.step {
+            EngineStep::Act(intent) => Fallback::detect(&view, intent.action),
+            _ => None,
+        };
         let training = (frame.page == PageId::Event
+            && self.fallback.is_none()
+            && fallback.is_none()
+            && view.fallback_ordinal.is_none()
             && !matches!(view.step, EngineStep::HoldForUser(_)))
         .then(|| EventSample::read(&view.rules.route.event))
         .flatten();
@@ -422,9 +618,7 @@ impl IncidentTrace {
                 return sample;
             }
             let action = match (frame.page, intent.action, &intent.input) {
-                (PageId::Shop, ActionTag::Navigate, InputCommand::Tap(point))
-                    if *point == SHOP_REFRESH =>
-                {
+                (PageId::Shop, ActionTag::ShopRefresh, InputCommand::Tap(_)) => {
                     ObservedAction::ShopRefresh(ShopStock::read(&view))
                 }
                 (
@@ -465,13 +659,20 @@ impl IncidentTrace {
                 visit: intent.visit,
                 postcondition: view.postcondition,
                 action,
+                fallback,
                 frame: view.shot(),
             });
             return sample;
         }
         if let EngineStep::HoldForUser(reason) = view.step {
             let code = match reason {
-                PauseReason::User | PauseReason::RunComplete => return None,
+                PauseReason::User
+                | PauseReason::RunComplete
+                | PauseReason::QualifiedPlanUnavailable
+                | PauseReason::SortieComplete
+                | PauseReason::BattleComplete
+                | PauseReason::OctopusTargetFound
+                | PauseReason::S5QualifiedFinalShop => return None,
                 PauseReason::CrystalSpendGuard | PauseReason::CrystalSpendGuardBlocked => {
                     "crystalGuard"
                 }
@@ -480,17 +681,28 @@ impl IncidentTrace {
                 PauseReason::ActionNeedsUser => "actionNeedsUser",
                 PauseReason::RecoveryExhausted => "recoveryExhausted",
                 PauseReason::CounterExhausted => "counterExhausted",
+                PauseReason::BattleTakeover => "battleTakeover",
             };
+            let mut details = json!({
+                "kind":"pause", "outcome":"blocked", "reason":format!("{reason:?}"),
+                "pageId":frame.page.raw(), "subtype":frame.subtype, "sequence":frame.sequence
+            });
+            let mut key = format!(
+                "{:?}:{}:{:?}:pause:{code}",
+                view.season,
+                frame.page.raw(),
+                frame.subtype
+            );
+            if let Some(reason) = view.diagnosis.combat_reason() {
+                details["combatReason"] = json!(reason);
+                key.push(':');
+                key.push_str(reason);
+            }
             return Some(DiagnosticIncident {
-                key: format!(
-                    "{:?}:{}:{:?}:pause:{code}",
-                    view.season,
-                    frame.page.raw(),
-                    frame.subtype
-                ),
+                key,
                 title: "运行需要人工核实".into(),
                 frames: vec![view.shot()],
-                details: json!({ "reason": format!("{reason:?}") }),
+                details,
             });
         }
         if frame.page != PageId::Event {
@@ -510,24 +722,14 @@ impl IncidentTrace {
             self.unread_event = None;
             return None;
         }
-        let recovering = matches!(
+        if !matches!(
             view.step,
-            EngineStep::Recover(RecoveryIntent {
-                reason: Recovery::Watchdog | Recovery::StaticUnknown,
-                ticket: Some(_),
-                ..
-            })
-        );
-        if !recovering
-            && !matches!(
-                view.step,
-                EngineStep::Wait(WaitReason::Idle)
-                    | EngineStep::Recover(RecoveryIntent {
-                        reason: Recovery::RecheckFrame,
-                        ..
-                    })
-            )
-        {
+            EngineStep::Wait(WaitReason::Idle)
+                | EngineStep::Recover(RecoveryIntent {
+                    reason: Recovery::RecheckFrame,
+                    ..
+                })
+        ) {
             return None;
         }
         let scene = event_scene(event);
@@ -552,8 +754,8 @@ impl IncidentTrace {
         }
         let event = self.unread_event.as_mut().expect("event just initialized");
         event.samples = event.samples.saturating_add(1);
-        let ready = recovering
-            || event.samples >= 3 && view.now_ms.saturating_sub(event.first_ms) >= EVENT_GRACE_MS;
+        let ready =
+            event.samples >= 3 && view.now_ms.saturating_sub(event.first_ms) >= EVENT_GRACE_MS;
         if !ready
             || event
                 .last_report_ms
@@ -564,9 +766,9 @@ impl IncidentTrace {
         event.last_report_ms = Some(view.now_ms);
         Some(DiagnosticIncident {
             key: event.key.clone(),
-            title: "事件反复读不清".into(),
+            title: "事件反复读不清 · 仍在等待".into(),
             frames: vec![event.first.clone(), view.shot()],
-            details: json!({ "issue": issue.map(|issue| format!("{issue:?}")), "observedForMs": view.now_ms.saturating_sub(event.first_ms), "samples": event.samples }),
+            details: json!({ "kind":"eventUnread", "outcome":"waiting", "issue": issue.map(|issue| format!("{issue:?}")), "observedForMs": view.now_ms.saturating_sub(event.first_ms), "samples": event.samples }),
         })
     }
 
@@ -576,7 +778,7 @@ impl IncidentTrace {
         report: DeliveryReport,
         rejection: Option<&InputRejection>,
     ) -> Option<DiagnosticIncident> {
-        let action = self.staged.take().filter(|staged| staged.id == id)?;
+        let mut action = self.staged.take().filter(|staged| staged.id == id)?;
         if matches!(rejection, Some(InputRejection::ForeignForeground)) {
             self.clear();
             return None;
@@ -600,6 +802,33 @@ impl IncidentTrace {
             );
         }
         self.delivery_error = None;
+        if let Some(cause) = action.fallback.take() {
+            if self
+                .fallback
+                .as_ref()
+                .is_none_or(|old| old.cause.key != cause.key)
+            {
+                self.fallback = Some(SentFallback {
+                    cause,
+                    frame: action.frame.clone(),
+                    sent_ms: action.now_ms,
+                    action: action.tag,
+                    attempt: action.id,
+                });
+            }
+        } else if let Some(pending) = &mut self.fallback
+            && pending.frame.diagnosis.frame.page == action.frame.diagnosis.frame.page
+        {
+            if matches!(
+                action.tag,
+                ActionTag::EventFallbackConfirm | ActionTag::EventConfirm
+            ) {
+                pending.action = action.tag;
+                pending.attempt = action.id;
+            } else {
+                self.fallback = None;
+            }
+        }
         match &action.action {
             ObservedAction::ShopRefresh(stock) => {
                 let previous = self.shop.take();
@@ -628,7 +857,7 @@ impl IncidentTrace {
                             key: format!("{:?}:shop:refresh:{}", action.season, if cancelled {"cancelLoop"} else {"unchangedShelf"}),
                             title: if cancelled {"商店刷新反复取消"} else {"商店刷新后货架未变"}.into(),
                             frames,
-                            details: json!({ "unchangedRefreshes": misses, "modalCancelled": cancelled, "refreshPoint": SHOP_REFRESH.0 }),
+                            details: json!({ "outcome":"blocked", "unchangedRefreshes": misses, "modalCancelled": cancelled, "refreshPoint": SHOP_REFRESH.0 }),
                         }
                     })
                 });
@@ -673,7 +902,7 @@ impl IncidentTrace {
             key: format!("{season:?}:recoveryFailed:{reason:?}"),
             title: "自动恢复失败".into(),
             frames: frame.into_iter().collect(),
-            details: json!({"reason": format!("{reason:?}"), "retryScheduled": retry_scheduled, "lastRecognizedPageId": page}),
+            details: json!({"outcome":"blocked", "reason": format!("{reason:?}"), "retryScheduled": retry_scheduled, "lastRecognizedPageId": page}),
         }
     }
 }
@@ -699,7 +928,7 @@ fn repeated(
         key: key.clone(),
         title: title.into(),
         frames: vec![prior.frame, action.frame.clone()],
-        details: json!({ "attemptId": action.id.0, "action": format!("{:?}", action.tag), "deliveryReport": format!("{report:?}"), "reason": reason, "repeatedAttempts": count }),
+        details: json!({ "outcome":"blocked", "attemptId": action.id.0, "action": format!("{:?}", action.tag), "deliveryReport": format!("{report:?}"), "reason": reason, "repeatedAttempts": count }),
     });
     *previous = Some(FailedAction {
         key,

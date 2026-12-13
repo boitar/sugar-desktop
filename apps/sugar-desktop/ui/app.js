@@ -1,4 +1,9 @@
 import { bindDiagnosticRecords } from "./diagnostic-records.js";
+import { bindProfiles } from "./profiles.js";
+import { bindStatistics, showLastReview } from "./statistics.js";
+import { bindPlan, planTitle, renderGoals } from "./plan.js";
+import { bindBattle, clock } from "./battle.js";
+import { bindPreview } from "./battle-preview.js";
 
 const byId = (id) => document.getElementById(id);
 const tauri = window.__TAURI__;
@@ -25,11 +30,14 @@ const actionNames = {
   LoginEnter: "进入游戏", TeamEnter: "确认编队", TeamModeSwitch: "切换编队模式",
   SeasonEnter: "进入赛季", EnterSeason: "进入赛季", RouteSelect: "选择路线",
   EventChoice: "选择事件选项", EventTitleReveal: "展开事件标题",
-  EventFallbackConfirm: "确认当前事件选项", EventBadge: "选择事件奖励",
+  EventConfirm: "确认当前事件选项", EventFallbackConfirm: "确认当前事件选项", EventBadge: "选择事件奖励",
   BattleStart: "开始战斗", BattleCardChoice: "选择战斗卡牌", EnemyInfoClose: "关闭怪物简介",
+  BattleAuto: "切换游戏自律", BattleSpeed: "开启战斗加速", BattlePlay: "打出手牌", BattleEndTurn: "结束回合",
+  SortieOpen: "进入出击", SortieDifficulty: "选择出击难度", SortieStart: "开始出击", SortieContinue: "继续出击",
   StoryContinue: "继续剧情", OpenSafetyShop: "进入安全区商店", ShopOpen: "查看货架商品",
   LeaveShop: "离开商店", SafetySkip: "离开安全区", SafetyMeditation: "冥想",
   CloseNotice: "关闭提示", CloseAnnouncement: "关闭公告", CloseCardDetail: "关闭卡牌详情",
+  CloseInterrupt: "关闭游戏错误提示",
   DismissModal: "处理确认弹窗", PopupPreference: "设置不再显示",
   SelectCard: "选择卡牌", PresetListSelect: "选择预设卡牌",
   SkipReward: "跳过奖励", RefineFreeEquipment: "提炼装备", FreeRewardConfirm: "领取免费奖励",
@@ -47,7 +55,7 @@ const eventNames = {
   action: "动作", decision: "决策", delivery: "送达回报", paused: "暂停", pause: "暂停",
   error: "错误", captureFailed: "采帧失败", observationFailed: "识别失败",
   recovery: "恢复", watchdog: "恢复", release: "释放触点", status: "状态",
-  receipt: "回执", control: "控制", connection: "连接", diagnostic: "诊断",
+  receipt: "结果", control: "控制", connection: "连接", diagnostic: "诊断",
 };
 const eventTones = {
   action: "info", decision: "info", delivery: "info", release: "info",
@@ -65,12 +73,15 @@ let busy = false;
 let routeNavigation = localStorage.getItem(routePreference) !== "off";
 let refreshingDevices = false;
 let pendingPreview = false;
+let savingDiagnostic = false;
 let pendingSnapshot = false;
 let lastError = null;
 let latestAction = null;
 let followLog = true;
-const pages = ["console", "settings", "resources"];
+const pages = ["console", "battle", "settings", "statistics", "profiles", "resources"];
 let runControlsLoaded = false;
+let loadingRunControls = null;
+let profileRevision = 0;
 
 function errorText(error) {
   if (typeof error === "string") return error;
@@ -106,15 +117,20 @@ function resetPreview() {
 function changePage(page) {
   if (!pages.includes(page)) return;
   if (page !== "settings" && !byId("page-settings").hidden) {
-    void byId("settings-frame").contentWindow?.flushSugarSettings?.();
+    void Promise.resolve(flushParameters()).then(() => refreshPlan());
   }
   for (const name of pages) byId(`page-${name}`).hidden = name !== page;
   for (const nav of document.querySelectorAll(".navigation [data-page]")) {
     if (nav.dataset.page === page) nav.setAttribute("aria-current", "page");
     else nav.removeAttribute("aria-current");
   }
+  if (page === "console") renderStatus(snapshot);
   if (page === "settings" && !byId("settings-frame").hasAttribute("src")) {
     byId("settings-frame").src = "settings.html";
+  } else if (page === "profiles") {
+    void refreshProfiles();
+  } else if (page === "statistics") {
+    renderStatistics(true);
   } else if (page === "console" && followLog) {
     const scroll = byId("log-scroll");
     scroll.scrollTop = scroll.scrollHeight;
@@ -122,6 +138,7 @@ function changePage(page) {
     if (!preferences) void loadPreferences();
     if (!runControlsLoaded) void loadRunControls();
   }
+  controls();
 }
 
 function inputConnected() {
@@ -180,42 +197,18 @@ function controls() {
   byId("refresh-preview").hidden = !connection;
   byId("refresh-preview").disabled = !connection || !hasFrame || busy || pendingPreview;
   byId("save-diagnostics").hidden = !connection;
-  byId("save-diagnostics").disabled = !connection || !hasFrame || busy;
+  byId("save-diagnostics").disabled = !connection || !hasFrame || busy || savingDiagnostic;
   byId("route-navigation").disabled = busy;
   byId("save-resources").disabled = busy || !preferences;
   byId("reload-resources").disabled = busy;
+  battle.render({ snapshot, connected: !!connection, enabled: gameControls, busy });
 }
 
-function renderGoals(goals) {
-  const container = byId("goals");
-  if (!goals?.length) {
-    const empty = document.createElement("li");
-    empty.className = "plain";
-    empty.textContent = "暂无目标进度";
-    container.replaceChildren(empty);
-    return;
-  }
-  const rows = goals.map((item) => {
-    const row = document.createElement("li");
-    const label = document.createElement("span");
-    label.textContent = item.unavailable ? item.label + "（当前不可获取）" : item.label;
-    const summary = document.createElement("span");
-    summary.className = "goal-values";
-    const acquired = document.createElement("span");
-    const count = document.createElement("b");
-    count.textContent = item.acquired ?? "—";
-    acquired.append("已获取 ", count);
-    const remaining = document.createElement("span");
-    remaining.classList.toggle("goal-done", item.remaining === 0);
-    remaining.textContent = `剩余 ${item.remaining ?? "—"}`;
-    if (item.remaining === 0) remaining.title = "已达成";
-    summary.append(acquired, remaining);
-    row.append(label, summary);
-    return row;
-  });
-  const scrollTop = container.scrollTop;
-  container.replaceChildren(...rows);
-  container.scrollTop = scrollTop;
+function renderStatistics(force = false) {
+  const active = ["paused", "running"].includes(snapshot?.state);
+  byId("statistics-live").hidden = !active;
+  if (active) renderGoals(snapshot.goals, byId("statistics-goals"));
+  updateStatistics(snapshot, force);
 }
 
 function eventChoiceText(choice) {
@@ -227,17 +220,9 @@ function eventChoiceText(choice) {
 }
 
 function renderEventReview(review) {
-  const details = byId("decision-review");
-  details.hidden = !review;
-  if (!review) {
-    delete details.dataset.issue;
-    return;
-  }
+  byId("review-event").hidden = !review;
+  if (!review) return;
   const issue = review.issue || "";
-  if (details.dataset.issue !== issue) {
-    details.open = !!issue;
-    details.dataset.issue = issue;
-  }
   byId("review-title").textContent = review.title || "未读到";
   const options = byId("review-options");
   const labels = review.options.map((label) => label || "未读到");
@@ -257,15 +242,15 @@ function renderEventReview(review) {
 
 function sceneRows(scene) {
   if (!scene) return [];
-  const read = (value) => value || "未核实";
-  const flags = (value) => value == null ? "未核实" : value ? "可用" : "不可用";
+  const read = (value) => value || "未看清";
+  const flags = (value) => value == null ? "未看清" : value ? "可用" : "不可用";
   const indexed = (rows, name) =>
     rows.map((row, index) => [`第 ${index + 1} 项`, read(name(row))]);
   const affixes = (data) => {
-    if (!data) return "词条未核实";
+    if (!data) return "词条未看清";
     const tags = data.tags.map((tag) => `${tag.label || tag.family} ${tag.tier}`);
     if (data.unreadRows) tags.push(`${data.unreadRows} 行未读`);
-    if (!data.bottomClear) tags.push("下方未核实");
+    if (!data.bottomClear) tags.push("下方未看清");
     return tags.join(" · ") || "未见词条";
   };
   switch (scene.kind) {
@@ -274,7 +259,7 @@ function sceneRows(scene) {
       const rows = [];
       if (scene.credits != null) rows.push(["信用点", String(scene.credits)]);
       for (const shelf of scene.shelves) {
-        const label = shelf.name || (shelf.category ? `${typeNames[shelf.category] || "商品"}名未核实` : "未核实");
+        const label = shelf.name || (shelf.category ? `${typeNames[shelf.category] || "商品"}名未看清` : "未看清");
         const suffix = { Unaffordable: " · 信用点不足", Unavailable: " · 不可用" }[shelf.margin] || "";
         rows.push([`货架 ${shelf.position}`, label + suffix]);
       }
@@ -283,7 +268,7 @@ function sceneRows(scene) {
     }
     case "openingDestiny":
       return scene.slotsLeftToRight.map((slot, i) =>
-        [["左侧命运", "中间命运", "右侧命运"][i], slot.name || (slot.state === "empty" ? "空槽" : "名称未核实")]);
+        [["左侧命运", "中间命运", "右侧命运"][i], slot.name || (slot.state === "empty" ? "空槽" : "名称未看清")]);
     case "route": {
       const labels = { Battle: "战斗", Elite: "精英", Event: "事件", Safety: "安全区",
         Shop: "商店", BattleReward: "战斗奖励", EliteReward: "精英奖励", EventReward: "事件奖励" };
@@ -298,17 +283,33 @@ function sceneRows(scene) {
     case "deck":
       return [["选中卡牌", read(scene.selected)], ["确认按钮", flags(scene.confirmReady)]];
     case "equipment":
-      return indexed(scene.items, (item) => item.name && item.engraving ? `${item.name} · ${item.engraving}` : item.name);
+      return (scene.equipmentReason ? [['选择理由', scene.equipmentReason]] : []).concat(indexed(scene.items, (item) => item.name && item.engraving ? `${item.name} · ${item.engraving}` : item.name));
     case "cardRecipient":
-      return [["分配奖励", read(scene.name)], ["选中角色", scene.selected ? `第 ${scene.selected} 位` : "未核实"]];
+      return [["分配奖励", read(scene.name)], ["选中角色", scene.selected ? `第 ${scene.selected} 位` : "未看清"]];
     case "memory":
       if (scene.workshopTitle) return [["当前记忆", scene.workshopTitle]];
       return indexed(scene.candidates, (item) => item.title
         ? [item.title, item.effect, item.refreshRemaining == null ? null : `剩 ${item.refreshRemaining} 次刷新`].filter(Boolean).join(" · ")
         : null);
-    case "mask":
-      return [["面具或刻印", read(scene.name)], ["目标", read(scene.targetNames?.join("、"))],
-        ["剩余刷新", scene.refreshRemaining == null ? flags(scene.refreshAvailable) : `${scene.refreshRemaining} 次`]];
+    case "maskBodyNotice":
+      return [["面具通知", read(scene.bodyRead)], ["到账核对", scene.maskCredited ? "已计入目标" : "未新增计数"]];
+    case "mask": {
+      const rows = [];
+      const actor = { Top: "上位", Middle: "中位", Bottom: "下位" }[scene.targetActor];
+      if (scene.pairOwner) {
+        const position = scene.otherVisibleCandidates?.findIndex((card) => card.center === scene.ownerCenter);
+        const match = { absent: "本次没有该角色的面具", unresolved: "缺少同局头像参照或头像不清" }[scene.pairOwner];
+        const owner = match ? (scene.maskReason || match) : (position === 0 ? "左侧面具" : "右侧面具");
+        rows.push([actor || "目标角色", owner]);
+        rows.push(["左右选项", scene.otherVisibleCandidates.map((card) => read(card.name)).join(" / ")]);
+      } else {
+        if (scene.equippedBody) rows.push(["已穿戴", scene.equippedBody]);
+        rows.push([scene.maskPart === "engraving" || scene.equippedBody ? "当前刻印" : "面具本体", read(scene.name)]);
+      }
+      rows.push(["目标", scene.targetRemaining === 0 ? "已齐" : read(scene.targetNames?.join("、"))],
+        ["剩余刷新", scene.refreshRemaining == null ? flags(scene.refreshAvailable) : `${scene.refreshRemaining} 次`]);
+      return rows;
+    }
     case "codex":
       return indexed(scene.candidates, (item) => {
         const storage = { Ordinary: "可存档", GodNoStorage: "无法存档", Unread: "存档条件未核实" }[item.storage];
@@ -316,17 +317,25 @@ function sceneRows(scene) {
       });
     case "seasonAffixes":
       return [["赛季词条", affixes(scene.affixes)]];
-    case "dialog":
-      if (scene.crystalGuard) return [["水晶保护", scene.crystalGuard === "cancelOnly" ? "仅执行取消" : "未核实安全取消键"]];
-      if (scene.verifiedNonCrystal) return [["弹窗正文", "已核实为普通确认"]];
-      if (scene.shopPaidRefreshText) return [["弹窗正文", "信用点刷新"]];
-      if (scene.memorySkipText) return [["弹窗正文", "跳过并消耗本次加工机会"]];
+    case "dialog": {
+      if (scene.crystalGuard) return [["水晶保护", scene.crystalGuard === "cancelOnly" ? "只取消" : "找不到取消键"]];
+      const meaning = {
+        Ordinary: "普通确认", MemorySkip: "跳过并消耗本次加工机会", PaidShopRefresh: "信用点刷新",
+        FreeShopRefresh: "免费刷新商品", FreeCardSkip: "跳过卡牌奖励", FreeEquipmentRefine: "提炼装备",
+        CodexGod: "领取神之介入法典", CodexObservation: "重新观测", Removal: "确认删卡", RemovalSkip: "跳过删卡",
+        RewardMemoryLimit: "奖励触及记忆上限", SettlementSkipValidation: "不使用验证卡继续", Risky: "费用或操作条件待核实",
+      }[scene.ocrMeaning];
+      if (meaning) return [["弹窗正文", meaning]];
       return scene.safeCancelPoint ? [["弹窗依据", "已读到取消键，确认条件待核实"]] : [];
-    case "settlement": {
-      const state = { Offer: "可领取", Claimed: "已领取", Absent: "无额外奖励", Unread: "未核实" };
-      return [["验证卡", scene.extraRewardCards == null ? "未核实" : `${scene.extraRewardCards} 张`],
-        ["额外奖励", state[scene.extraRewardState] || "未核实"]];
     }
+    case "settlement": {
+      const state = { Offer: "可领取", Claimed: "已领取", Absent: "无额外奖励", Unread: "未看清" };
+      return [["验证卡", scene.extraRewardCards == null ? "未看清" : `${scene.extraRewardCards} 张`],
+        ["额外奖励", state[scene.extraRewardState] || "未看清"]];
+    }
+    case "bossChoice":
+      return [["左侧首领", read(scene.candidates[0])], ["右侧首领", read(scene.candidates[1])],
+        ["选中位置", ["左侧", "右侧"][scene.selectedSlot] || "—"], ["确认按钮", flags(scene.confirmReady)]];
     default:
       return [];
   }
@@ -359,7 +368,7 @@ function renderRouteChart(chart, route) {
     delete container.dataset.content;
     return;
   }
-  caption.textContent = chart.partial ? "部分分支未核实" : chart.complete ? "已连通首领" : "已核实 " + chart.columns + " 列";
+  caption.textContent = chart.partial ? "部分路线未看清" : chart.complete ? "已连通首领" : "已核实 " + chart.columns + " 列";
   const signature = JSON.stringify(chart);
   if (container.dataset.content === signature) return;
   container.dataset.content = signature;
@@ -447,13 +456,25 @@ function renderDecision() {
   const decision = snapshot?.decision;
   const state = snapshot?.state;
   const thinking = "友纪思考中";
+  const standalone = snapshot?.battle?.config?.mode && snapshot.battle.config.mode !== "farm";
   const text = !connection ? thinking
     : connection.mode === "readOnly" ? "只读预览"
     : state === "paused" ? snapshot.pause || "已暂停"
+    : state === "running" && standalone && snapshot.battle.decision ? snapshot.battle.decision
     : state === "running" && !decision?.waiting ? decision?.text || actionNames[decision?.action] || thinking
     : state === "stopped" ? "已停止" : thinking;
-  byId("decision-value").textContent = text;
   const active = connection && (state === "running" || state === "paused");
+  const value = byId("decision-value");
+  if (active || !dashboard.preview()?.plan && !tauri) value.textContent = text;
+  const domain = active && decision?.domain;
+  const timed = connection && Number.isFinite(snapshot?.frameMs);
+  const details = byId("decision-review");
+  details.hidden = !domain && !timed && !latestAction && !(active && decision?.event?.review);
+  if (details.hidden) details.open = false;
+  byId("decision-domain").hidden = !domain;
+  if (domain) byId("domain-name").textContent = domain;
+  byId("frame-timing").hidden = !timed;
+  if (timed) byId("frame-time").textContent = snapshot.frameMs.toFixed(2) + " ms";
   const event = active ? decision?.event : null;
   const route = active && routeNavigation ? decision?.route : null;
   const chart = active && routeNavigation ? snapshot?.routeChart : null;
@@ -482,19 +503,50 @@ function renderStatus(value) {
   snapshot = value || null;
   const state = snapshot?.state || "idle";
   const previewing = connection?.mode === "readOnly" && snapshot?.previewSequence != null;
-  const stateName = previewing ? "只读中" : runStates[state] || state;
-  const style = state === "paused" ? "warn" : state === "running" || state === "preview" || previewing ? "good" : "neutral";
+  const collecting = Boolean(connection && snapshot?.collectionEnabled && state === "idle");
+  const stateName = collecting ? "采集中" : previewing ? "只读中" : runStates[state] || state;
+  const style = state === "paused" ? "warn" : state === "running" || state === "preview" || previewing || collecting ? "good" : "neutral";
   pill(byId("run-state"), stateName, style);
-  byId("page-name").textContent = snapshot?.pageName || "等待识别";
+  const task = ["running", "paused"].includes(state) && snapshot?.battle ? snapshot.battle.config : battle.config();
+  const draft = !previewing && !collecting && ["idle", "disconnected", "stopped"].includes(state) ? dashboard.preview() : null;
+  byId("status-title").textContent = draft ? "下次运行" : "当前场景";
+  byId("page-name").textContent = draft ? planTitle(draft.plan) : snapshot?.pageName || "等待识别";
   if (!connection) latestAction = null;
   renderDecision();
-  byId("frame-time").textContent = Number.isFinite(snapshot?.frameMs) ? snapshot.frameMs.toFixed(2) + " ms" : "—";
-  byId("checkpoint").textContent = snapshot?.checkpoint > 0 ? snapshot.checkpoint + " 层" : "—";
-  byId("remove-quota").textContent = snapshot?.quotas?.remove ?? "—";
-  byId("copy-quota").textContent = snapshot?.quotas?.copy ?? "—";
+  byId("progress-label").textContent = draft ? "目标角色" : "本次通关";
+  byId("progress-value").textContent = draft ? draft.plan.actor
+    : Number.isFinite(snapshot?.completedRounds) ? snapshot.completedRounds + " 轮" : "—";
+  byId("checkpoint-label").textContent = draft ? "目标项数" : "当前楼层";
+  byId("checkpoint").textContent = draft ? draft.goals.length : snapshot?.checkpoint > 0 ? snapshot.checkpoint + " 层" : "—";
+  byId("remove-label").textContent = draft ? "删卡配额" : "删卡剩额";
+  byId("copy-label").textContent = draft ? "复制配额" : "复制剩额";
+  byId("remove-quota").textContent = (draft || snapshot)?.quotas?.remove ?? "—";
+  byId("copy-quota").textContent = (draft || snapshot)?.quotas?.copy ?? "—";
+  if (task && task.mode !== "farm" && (draft || ["running", "paused"].includes(state))) {
+    const reports = snapshot?.battle;
+
+    const sortie = task.mode === "sortie";
+    if (draft) byId("page-name").textContent = sortie ? "出击" : "智能辅助";
+    byId("checkpoint-label").textContent = "战斗方式";
+    byId("checkpoint").textContent = task.strategy === "auto" ? "自律" : "友纪出牌";
+    byId("remove-label").textContent = draft ? "难度" : "战斗场次";
+    byId("remove-quota").textContent = draft ? task.difficulty ?? "当前" : reports?.battles ?? 0;
+    const limit = Number.isInteger(task.roundLimit) ? task.roundLimit : "—";
+    byId("copy-label").textContent = draft && sortie ? "结算次数" : "运行时长";
+    byId("copy-quota").textContent = draft && sortie ? limit : clock(reports?.elapsedMs);
+    if (draft && sortie) {
+      byId("progress-label").textContent = "以太";
+      byId("progress-value").textContent = task.acceptEntryCost ? "10 × 1" : "不使用";
+    } else {
+      const auto = task.strategy === "auto";
+      byId("progress-label").textContent = auto ? "出击难度" : "出牌次数";
+      byId("progress-value").textContent = auto ? task.difficulty ?? "当前" : reports?.cardsPlayed ?? "—";
+    }
+  }
   byId("runtime-alerts").hidden = !snapshot?.pause;
   byId("pause-reason").textContent = snapshot?.pause || "";
-  renderGoals(snapshot?.goals);
+  dashboard.render(snapshot, preferences, battle.config());
+  if (!byId("page-statistics").hidden) renderStatistics();
   if (snapshot?.error && snapshot.error !== lastError) {
     announce(snapshot.error, true);
   }
@@ -559,10 +611,6 @@ async function changeConnection() {
   }
   const source = sourceSelection();
   if (!source) return;
-  const flushSettings = byId("settings-frame").contentWindow?.flushSugarSettings;
-  if (flushSettings && !await flushSettings()) {
-    throw new Error("运行参数尚未保存，请在运行参数页修正输入或重试保存后再连接。");
-  }
   const mode = acceptanceReadOnly ? "readOnly" : "inputEnabled";
   const { label, ...request } = source;
   const next = await invoke("runtime_connect", {
@@ -628,24 +676,42 @@ async function refreshPreview() {
   }
 }
 
-async function control(action) {
+async function control(action, assist = false) {
   if (!inputConnected()) return;
+  const request = { action };
   if (action === "start") {
-    const flushSettings = byId("settings-frame").contentWindow?.flushSugarSettings;
-    if (flushSettings && !await flushSettings()) {
+    request.battle = battle.startConfig(assist);
+    if (request.battle.mode === "farm" && !await flushParameters(!byId("page-settings").hidden)) {
       throw new Error("运行参数尚未保存，请在运行参数页修正输入或重试保存后再开始。");
     }
     latestAction = null;
     renderDecision();
   }
-  const value = await invoke("runtime_control", { request: { action } });
+  const value = await invoke("runtime_control", { request });
   if (value?.state) renderStatus(value);
   else await refreshSnapshot();
+}
+
+const emptyLog = byId("log-empty");
+function prepareLogClear() {
+  const log = byId("log-entries");
+  const prior = Array.from(log.children);
+  return () => {
+    // Keep events delivered while the disk operation was in flight.
+    for (const row of prior) row.remove();
+    if (!log.childElementCount) log.append(emptyLog);
+    followLog = true;
+  };
 }
 
 function appendLog(event) {
   if (event.kind === "diagnostic") refreshDiagnosticRecords();
   const container = byId("log-entries");
+  if (!byId("last-review").hidden) {
+    byId("last-review").hidden = true;
+    byId("log-scroll").hidden = false;
+    byId("logs-title").textContent = "运行日志";
+  }
   byId("log-empty")?.remove();
   const scroll = byId("log-scroll");
   const actionName = event.data?.actionName || actionNames[event.data?.action] || "页面操作";
@@ -655,6 +721,8 @@ function appendLog(event) {
   } else if (event.kind === "delivery" && latestAction && latestAction.id === event.data?.attemptId) {
     latestAction.delivery = deliveryNames[event.data.report] || event.detail;
     renderDecision();
+    // A successful delivery already has an action row. Keep failures visible.
+    if (event.data.report === "Sent") return;
   }
   const row = document.createElement("tr");
   const timestamp = document.createElement("td");
@@ -665,14 +733,15 @@ function appendLog(event) {
     ? new Date(millis).toLocaleTimeString("zh-CN", { hour12: false })
     : "—";
   const tag = document.createElement("span");
-  tag.className = "log-tag " + (eventTones[event.kind] || "neutral");
+  const failed = event.kind === "delivery" && event.data?.report !== "Sent";
+  tag.className = "log-tag " + (failed ? "warn" : eventTones[event.kind] || "neutral");
   tag.textContent = eventNames[event.kind] || "状态";
   kind.append(tag);
   const context = event.data?.event;
   const label = event.kind === "action"
-    ? (context?.choice
+    ? (event.data?.gatewayReason || event.data?.maskDetail || (context?.choice
       ? `${context.name || context.status} · ${eventChoiceText(context.choice)}`
-      : [actionName, event.data?.route?.next].filter(Boolean).join(" · "))
+      : [actionName, event.data?.route?.next].filter(Boolean).join(" · ")))
     : event.kind === "delivery" ? deliveryNames[event.data?.report] : null;
   detail.textContent = label || (typeof event.detail === "string" ? event.detail : JSON.stringify(event.detail ?? ""));
   row.append(timestamp, kind, detail);
@@ -695,20 +764,26 @@ function renderPreferences(state) {
   byId("diagnostics-directory").title = state.effective_diagnostics || "";
   setTextControl("ocr-directory", preferences.ocr_directory);
   setTextControl("complete-rounds", preferences.complete_rounds ?? 0);
+  setTextControl("stop-basis", preferences.stop_basis || "consecutive");
+  updateStopHint();
+  dashboard.render(snapshot, preferences, battle.config());
   for (const key of fileKeys) setTextControl("ocr-" + key, preferences.ocr_hashes?.[key]);
   const watchdog = ["pause", "adb_restart"].includes(preferences.watchdog)
     ? preferences.watchdog : "restart_round";
   document.querySelector(`input[name="watchdog"][value="${watchdog}"]`).checked = true;
   const activeAssets = state.effective_assets && !state.asset_error;
-  pill(byId("asset-status"), activeAssets ? "资源包可用" : state.asset_error ? "校验未通过" : "尚未定位", activeAssets ? "good" : "warn");
-  byId("asset-resolved").textContent = state.asset_error || state.effective_assets || "保存后校验资源包并用于下一次连接。";
-  byId("asset-resolved").title = byId("asset-resolved").textContent;
+  pill(byId("asset-status"), activeAssets ? "可用" : state.asset_error ? "校验未通过" : "尚未定位", activeAssets ? "good" : "warn");
+  byId("asset-resolved").textContent = state.asset_error || "";
+  byId("asset-resolved").hidden = !state.asset_error;
+  byId("asset-status").title = state.effective_assets || "";
   const ocr = state.ocr;
-  const ocrLabel = ocr?.state === "ready" ? "本地 OCR 已就绪"
+  const ocrLabel = ocr?.state === "ready" ? "已就绪"
     : ocr?.state === "restartRequired" ? "OCR 待重启" : "纯视觉模式";
   pill(byId("ocr-status"), ocrLabel,
     ocr?.state === "ready" ? "good" : ["invalid", "restartRequired"].includes(ocr?.state) ? "warn" : "neutral");
-  byId("ocr-note").textContent = ocr?.detail || "哈希值来自你信任的模型分发清单。";
+  byId("ocr-status").title = ocr?.detail || "";
+  byId("ocr-note").textContent = ocr?.detail || "";
+  byId("ocr-note").hidden = ocr?.state === "ready" || !ocr?.detail;
   for (const key of fileKeys) {
     const file = ocr?.files?.find((item) => item.key === key);
     const label = byId(`ocr-${key}-status`);
@@ -717,7 +792,7 @@ function renderPreferences(state) {
     label.title = [file?.path, file?.sha256].filter(Boolean).join("\n");
   }
   if (state.data_directory) {
-    byId("log-location").title = state.data_directory + "/logs/";
+    byId("open-diagnostic-records").title = state.data_directory + "/logs/";
   }
   controls();
 }
@@ -743,13 +818,25 @@ async function loadPreferences(recheck = false) {
 
 function updateDebugRecovery() {
   byId("run-debug-recovery-row").hidden = !byId("run-debug").checked;
+  byId("debug-status").hidden = !byId("run-debug").checked;
 }
 
-async function loadRunControls() {
+function loadRunControls() {
+  if (loadingRunControls) return loadingRunControls;
+  const request = readRunControls().finally(() => {
+    if (loadingRunControls === request) loadingRunControls = null;
+  });
+  loadingRunControls = request;
+  return request;
+}
+
+async function readRunControls() {
+  const revision = profileRevision;
   try {
     const { controls, delayOptions } = await invoke("settings_action", {
       action: "read_run_controls", payload: null,
     });
+    if (revision !== profileRevision) return;
     byId("run-cadence").value = String(controls.cadence);
     const delay = byId("run-delay");
     delay.replaceChildren(...delayOptions.map((label, index) => new Option(label, String(index))));
@@ -758,9 +845,10 @@ async function loadRunControls() {
     byId("run-debug-recovery").checked = controls.debugRecovery;
     updateDebugRecovery();
     byId("advanced-run-fields").disabled = false;
+    byId("advanced-debug-fields").disabled = false;
     runControlsLoaded = true;
   } catch (error) {
-    if (byId("advanced-run-settings").open) announce(errorText(error), true);
+    if (byId("advanced-run-settings").open || byId("advanced-diagnostics").open) announce(errorText(error), true);
   }
 }
 
@@ -787,6 +875,7 @@ async function savePreferences() {
     ocr_directory: directory || null,
     ocr_hashes: hashes,
     watchdog,
+    stop_basis: read("stop-basis"),
     complete_rounds: Number(rounds.value || 0),
   };
   const runControls = runControlsLoaded ? {
@@ -806,8 +895,9 @@ async function savePreferences() {
   } else {
     await loadRunControls();
   }
+  await refreshPlan();
   announce(connection
-    ? "已保存。高级运行参数下次开始生效，资源和连接设置重新连接后生效。"
+    ? "已保存。停止条件和高级运行参数下次开始生效，资源和连接设置重新连接后生效。"
     : "已保存并检查本地配置。");
 }
 
@@ -829,14 +919,33 @@ byId("log-scroll").addEventListener("scroll", (event) => {
   if (scroll.clientHeight) followLog = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 15;
 });
 byId("refresh-preview").addEventListener("click", () => void refreshPreview());
-byId("save-diagnostics").addEventListener("click", () => void protectedAction(async () => {
-  const paths = await invoke("runtime_save_diagnostics");
-  const freshness = paths.stale
-    ? (paths.frame_age_ms == null ? "帧龄未知" : `帧龄 ${paths.frame_age_ms} ms`)
-    : "已保存点击后的新帧";
-  const detail = paths.stale ? `未取到新画面，已保存最后一帧（${freshness}）。` : `${freshness}。`;
-  announce(`${detail}原图 ${paths.image}，诊断 ${paths.diagnosis}`, paths.stale);
-}));
+// Waiting for a fresh screenshot must never disable Pause, Stop or Disconnect.
+byId("save-diagnostics").addEventListener("click", async () => {
+  if (!connection || savingDiagnostic || busy) return;
+  const source = connection;
+  savingDiagnostic = true;
+  controls();
+  announce("正在保存截图诊断…");
+  try {
+    const paths = await invoke("runtime_save_diagnostics");
+    const age = paths.frame_age_ms == null ? "帧龄未知" : `帧龄 ${paths.frame_age_ms} ms`;
+    const detail = paths.stale ? `未取到新画面，已保存最后一帧（${age}）。` : "已保存点击后的新帧。";
+    const message = `${detail}原图 ${paths.image}，诊断 ${paths.diagnosis}`;
+    if (connection === source && !byId("notice").classList.contains("is-error")) {
+      announce(message, paths.stale);
+    }
+  } catch (error) {
+    if (connection === source) announce("截图诊断保存失败。" + errorText(error), true);
+  } finally {
+    savingDiagnostic = false;
+    controls();
+  }
+});
+byId("battle-assist").addEventListener("click", () => {
+  const active = ["running", "paused"].includes(snapshot?.state) && snapshot?.battle?.config?.mode === "assist";
+  if (!active && snapshot?.state !== "idle") return;
+  void protectedAction(() => active ? control("stop") : control("start", true));
+});
 const actions = {
   "run-start": "start", "run-pause": "pause", "run-resume": "resume", "run-stop": "stop",
 };
@@ -844,29 +953,70 @@ for (const [id, command] of Object.entries(actions)) {
   byId(id).addEventListener("click", () => void protectedAction(() => control(command)));
 }
 byId("run-debug").addEventListener("change", updateDebugRecovery);
-byId("advanced-run-settings").addEventListener("toggle", () => {
-  if (byId("advanced-run-settings").open && !runControlsLoaded) void loadRunControls();
-});
+function updateStopHint() {
+  const saves = byId("stop-basis").value === "qualified_saves";
+  byId("limit-unit").textContent = saves ? "份" : "轮";
+  byId("rounds-hint").textContent = saves
+    ? "需设置必达目标。填 0 按运行参数执行，下次开始生效。"
+    : "填 0 按运行参数执行，下次开始生效。";
+}
+byId("stop-basis").addEventListener("change", updateStopHint);
+for (const id of ["advanced-run-settings", "advanced-diagnostics"]) {
+  byId(id).addEventListener("toggle", () => {
+    if (byId(id).open && !runControlsLoaded) void loadRunControls();
+  });
+}
 byId("reload-resources").addEventListener("click", () => void protectedAction(async () => {
   await loadPreferences(true);
   await loadRunControls();
 }));
 byId("save-resources").addEventListener("click", () => void protectedAction(savePreferences));
-window.addEventListener("message", (event) => {
-  if (event.origin !== location.origin || event.source !== byId("settings-frame").contentWindow) return;
-  if (event.data?.type === "sugar-profile-loaded") {
+function flushParameters(report = false) {
+  return byId("settings-frame").contentWindow?.flushSugarSettings?.(report) ?? true;
+}
+
+const refreshProfiles = bindProfiles({
+  invoke, errorText, flushParameters,
+  profileLoaded() {
+    battle.loadProfile();
+    void refreshPlan();
+    const editor = byId("settings-frame");
+    if (editor.hasAttribute("src")) editor.src = "settings.html";
+    profileRevision++;
+    loadingRunControls = null;
     runControlsLoaded = false;
     byId("advanced-run-fields").disabled = true;
+    byId("advanced-debug-fields").disabled = true;
+    byId("debug-status").hidden = true;
     announce(connection ? "存档已载入，下次开始运行时生效。" : "存档已载入。");
-  } else if (event.data?.type === "sugar-settings-changed") {
+  },
+});
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== location.origin || event.source !== byId("settings-frame").contentWindow) return;
+  if (event.data?.type === "sugar-settings-changed") {
+    if (byId("page-settings").hidden) void refreshPlan();
     if (connection) announce("运行参数已保存，下次开始运行时生效。");
   }
 });
 
-const refreshDiagnosticRecords = bindDiagnosticRecords(invoke, errorText);
+const updateStatistics = bindStatistics({ invoke, errorText });
+const dashboard = bindPlan({ invoke, changePage, errorText });
+function refreshPlan() {
+  return dashboard.refresh(() => renderStatus(snapshot));
+}
+byId("review-link").addEventListener("click", () => changePage("statistics"));
+const refreshDiagnosticRecords = bindDiagnosticRecords({
+  invoke, errorText, prepareLogClear, announce,
+});
+const battle = bindBattle({ changePage, controls, pill });
+window.bindBattleEntry = battle.attachEntry;
+bindPreview(invoke);
 renderStatus(null);
 if (tauri) {
   changePage("console");
+  void refreshPlan();
+  void showLastReview(invoke);
   void loadPreferences();
   void refreshDevices();
   void refreshSnapshot();

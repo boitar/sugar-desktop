@@ -1,10 +1,10 @@
 //! Shared confirmation for free and shop card and equipment recipients.
 use crate::{
-    ActionSpec, ActionTag, Completion, GearSlot, GoalActor, GoalFact, GoalKind, GoalLedger,
-    GoalName, LogicalPoint, PageId, PageVisit, PauseReason, RuleContext, RuleDecision,
-    TransactionId,
-    reward_equipment::GearWearEvidence,
+    ActionSpec, ActionTag, Completion, GoalActor, GoalFact, GoalKind, GoalLedger, GoalName,
+    LogicalPoint, PageId, PageVisit, PauseReason, RuleContext, RuleDecision, TransactionId,
+    reward_equipment::{EngravingRead, GearEvidence, GearIdentity, GearWearEvidence},
     reward_flow::{RewardPlan, RewardProof, RewardReadback},
+    route_shop::Match,
 };
 
 const CONFIRM: LogicalPoint = LogicalPoint::new(1130, 669);
@@ -144,7 +144,7 @@ impl Default for RecipientConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecipientTitle {
-    Memory(GoalName),
+    Memory { expected: GoalName, preset: bool },
     Taboo(GoalName),
     OpeningNeutral(GoalName),
     EventCard(GoalName),
@@ -172,6 +172,8 @@ pub struct RecipientEvidence {
     pub prior_page: Option<PageId>,
     pub held_card: Option<RecipientTarget>,
     pub gear_target: Option<RecipientTarget>,
+    pub gear_detail: Option<GearEvidence>,
+    pub shop_preview: bool,
     pub shop: Option<RecipientShop>,
     pub selected: [Option<bool>; 3],
     pub free_ready: Option<bool>,
@@ -186,6 +188,7 @@ pub struct RecipientEvidence {
     pub memory_title: Option<GoalName>,
     pub taboo_title: Option<GoalName>,
     pub desire_title: Option<GoalName>,
+    pub desire_available: [Option<bool>; 3],
     pub exempt: bool,
     pub escaping: bool,
     pub expect_opening_card: bool,
@@ -193,12 +196,22 @@ pub struct RecipientEvidence {
     pub event_removal: RemovalLock,
     pub route_removal_pending: bool,
     pub free_gear_fixed_through_removal: bool,
-    pub paid_confirm_timed_out: bool,
     pub free_confirm_failed: bool,
     pub readback: RewardReadback,
 }
 
 impl RecipientEvidence {
+    fn memory_name(&self) -> Option<&str> {
+        self.memory_title
+            .as_ref()
+            .map(GoalName::as_str)
+            .or_else(|| {
+                self.card_title
+                    .as_ref()
+                    .and_then(crate::reward_flow::memory_card_name)
+            })
+    }
+
     pub fn permits_queued_removal(&self, gear: bool, paid: bool) -> bool {
         gear && !paid
             && self.free_gear_fixed_through_removal
@@ -262,9 +275,35 @@ impl RecipientTarget {
 #[derive(Clone, Debug)]
 struct SelectedRecipient {
     target: RecipientTarget,
-    inherited: Option<(GearSlot, GoalName)>,
+    gear_detail: Option<GearEvidence>,
     selected_at: u64,
     retries: u8,
+}
+
+// Compare the actual two readings, not the user's target label (which can be an alias).
+fn gear_matches(before: &GearEvidence, view: &RecipientEvidence) -> Match {
+    let Some(now) = &view.gear_detail else {
+        return Match::Unread;
+    };
+    let known_name = |item: &GearEvidence| {
+        item.identity == GearIdentity::Known
+            && item.name.as_ref().is_some_and(|name| name.as_str() != "■")
+    };
+    let known_mark =
+        |item: &GearEvidence| matches!(item.mark, EngravingRead::Known(_) | EngravingRead::Blank);
+    if before.slot.zip(now.slot).is_some_and(|(a, b)| a != b)
+        || known_name(before) && known_name(now) && before.name != now.name
+        || known_mark(before) && known_mark(now) && before.mark != now.mark
+    {
+        Match::No
+    } else if before.slot.is_some() && now.slot.is_none()
+        || known_name(before) && !known_name(now)
+        || known_mark(before) && !known_mark(now)
+    {
+        Match::Unread
+    } else {
+        Match::Yes
+    }
 }
 
 enum RecipientDecline {
@@ -328,7 +367,7 @@ impl RecipientState {
                 leave_recipient(gear, paid, age)
             });
         }
-        if paid && (view.paid_confirm_timed_out || self.paid_canceled == Some(ctx.visit)) {
+        if paid && self.paid_canceled == Some(ctx.visit) {
             self.active = None;
             return Some(leave_recipient(gear, true, age));
         }
@@ -349,6 +388,41 @@ impl RecipientState {
             });
         }
         if let Some(choice) = &mut self.active {
+            let detail = choice
+                .gear_detail
+                .as_ref()
+                .map(|before| gear_matches(before, view));
+            if gear && !paid && detail == Some(Match::No) {
+                // Another free reward can use this same page. Let EquipmentState
+                // evaluate the visible item again on this frame.
+                self.active = None;
+                return None;
+            }
+            if paid {
+                let check =
+                    if gear && view.selected.iter().filter(|s| **s == Some(true)).count() > 1 {
+                        Match::No
+                    } else if let Some(result) = detail {
+                        result
+                    } else if let Some(expected) = &choice.target.desire {
+                        match &view.desire_title {
+                            Some(seen) if seen == expected => Match::Yes,
+                            Some(seen) if !matches!(seen.as_str().trim(), "" | "■") => Match::No,
+                            _ => Match::Unread,
+                        }
+                    } else {
+                        Match::Yes
+                    };
+                let elapsed = ctx.now_ms.saturating_sub(choice.selected_at);
+                match check {
+                    Match::Unread if elapsed < 2000 => return Some(wait()),
+                    Match::No | Match::Unread => {
+                        self.verified_cancel(ctx.visit, true);
+                        return Some(leave_recipient(gear, true, age));
+                    }
+                    Match::Yes => {}
+                }
+            }
             let plan = Self::confirm(ctx, cfg, view, ledger, tx, choice, age, gear, paid);
             return Some(plan);
         }
@@ -359,21 +433,10 @@ impl RecipientState {
         };
         match target? {
             Ok(target) => {
-                let inherited = target
-                    .wear
-                    .as_ref()
-                    .filter(|_| target.actor == cfg.actor)
-                    .and_then(|wear| {
-                        let mark = ledger.slot_engraving(wear.slot)?;
-                        ledger
-                            .item(GoalKind::Engraving)
-                            .filter(|goal| goal.accepted().contains(mark))?;
-                        Some((wear.slot, mark.clone()))
-                    });
                 let point = actor_point(gear, target.actor);
                 self.active = Some(SelectedRecipient {
                     target,
-                    inherited,
+                    gear_detail: view.gear_detail.clone(),
                     selected_at: ctx.now_ms,
                     retries: 0,
                 });
@@ -397,7 +460,10 @@ impl RecipientState {
     ) -> Result<RecipientTarget, RecipientDecline> {
         if paid {
             if let Some(RecipientShop::Desire { planned }) = &view.shop {
-                if cfg.desire_target.as_ref() != Some(planned) {
+                if cfg.desire_target.as_ref() != Some(planned)
+                    || (view.desire_available.contains(&Some(true))
+                        && view.desire_available[actor_index(cfg.actor)] == Some(false))
+                {
                     return Err(RecipientDecline::Leave);
                 }
                 let Some(observed) = &view.desire_title else {
@@ -482,12 +548,14 @@ impl RecipientState {
             return Err(RecipientDecline::Menu);
         }
         let mut held = view.held_card.as_ref();
-        if let Some(RecipientTitle::Memory(expected)) = held.and_then(|held| held.title.as_ref()) {
-            if view.memory_title.is_none() && age < 2000 {
-                return Err(RecipientDecline::Wait);
-            }
-            if view.memory_title.as_ref() != Some(expected) {
-                held = None;
+        if let Some(RecipientTitle::Memory { expected, preset }) =
+            held.and_then(|held| held.title.as_ref())
+        {
+            match view.memory_name() {
+                Some(seen) if seen == expected.as_str() => {}
+                None if *preset => {}
+                None if age < 2000 => return Err(RecipientDecline::Wait),
+                _ => held = None,
             }
         }
         if let Some(RecipientTitle::OpeningNeutral(expected)) =
@@ -541,6 +609,13 @@ impl RecipientState {
         paid: bool,
     ) -> RewardPlan {
         let age = ctx.now_ms.saturating_sub(choice.selected_at);
+        if let Some(RecipientTitle::Memory { expected, .. }) = &choice.target.title
+            && view
+                .memory_name()
+                .is_some_and(|seen| seen != expected.as_str())
+        {
+            choice.target.facts.clear();
+        }
         if age < 500 {
             return wait();
         }
@@ -586,10 +661,8 @@ impl RecipientState {
                     leave_recipient(gear, paid, page_age)
                 };
             }
-            Some(RecipientTitle::Memory(expected))
-                if view.memory_title.as_ref() != Some(expected) =>
-            {
-                if view.memory_title.is_none() && age < 2000 {
+            Some(RecipientTitle::Memory { preset: false, .. }) if view.memory_name().is_none() => {
+                if age < 2000 {
                     return wait();
                 }
                 facts.clear();
@@ -608,13 +681,30 @@ impl RecipientState {
             _ => {}
         }
         let selected = view.selected[actor_index(target.actor)];
+        // A free card can still be mandatory. Keep the assignment moving, but
+        // don't credit an earlier offer when the visible title contradicts it.
+        if !paid
+            && !gear
+            && let Some(seen) = &view.card_title
+            && !matches!(seen.as_str().trim(), "" | "■")
+            && target.title.is_none()
+        {
+            facts.retain(|fact| !matches!(fact, GoalFact::Card(name) if name != seen));
+        }
+        if facts
+            .iter()
+            .any(|fact| matches!(fact, GoalFact::Memory { .. } | GoalFact::Card(_)))
+            && view.selected.iter().filter(|s| **s == Some(true)).count() != 1
+        {
+            facts.clear();
+        }
         let ready = if paid {
             view.paid_ready
         } else {
             view.free_ready
         };
         if selected != Some(true) || ready != Some(true) {
-            if age < 2000 || target.temporary && (selected.is_none() || ready.is_none()) {
+            if age < 2000 {
                 return wait();
             }
             let free_card = !gear && !paid;
@@ -631,28 +721,43 @@ impl RecipientState {
             if cfg.debug {
                 return stop();
             }
-            return if paid || view.free_leave_ready || target.temporary {
+            return if paid || view.free_leave_ready {
                 leave_recipient(gear, paid, page_age)
+            } else if target.temporary {
+                stop()
             } else {
                 wait()
             };
-        }
-        if let Some((slot, mark)) = &choice.inherited {
-            if ledger.slot_engraving(*slot) != Some(mark) {
-                return wait();
-            }
-            if !target
-                .wear
-                .as_ref()
-                .is_some_and(|wear| wear.mark.inherits(mark))
-            {
-                return leave_recipient(gear, paid, page_age);
-            }
         }
         if gear
             && target.actor == cfg.actor
             && let Some(wear) = &target.wear
         {
+            if ledger
+                .required_slot_mark(wear.slot)
+                .is_some_and(|old| !wear.mark.inherits(old))
+            {
+                return leave_recipient(gear, paid, page_age);
+            }
+            // A body upgrade may overwrite a preferred mark with a non-target.
+            // Track it only as a result, never as a reason to buy.
+            if let EngravingRead::Known(new) = &wear.mark
+                && ledger
+                    .slot_engraving(wear.slot)
+                    .is_some_and(|old| old != new)
+                && !facts
+                    .iter()
+                    .any(|f| matches!(f, GoalFact::Engraving { .. }))
+            {
+                facts.insert(
+                    0,
+                    GoalFact::Engraving {
+                        slot: wear.slot,
+                        name: new.clone(),
+                        in_place: false,
+                    },
+                );
+            }
             facts.push(GoalFact::WornEquipment {
                 slot: wear.slot,
                 name: wear.name.clone(),
@@ -660,9 +765,34 @@ impl RecipientState {
                 unknown: wear.unknown,
             });
         }
+        let gear_mark = facts.iter().find_map(|fact| match fact {
+            GoalFact::Engraving { slot, name, .. } if gear => Some((*slot, name)),
+            _ => None,
+        });
+        let assigned_mark = paid
+            && gear_mark.is_some_and(|(slot, mark)| {
+                target.actor == cfg.actor
+                && target.actor == ledger.actor()
+                && view.selected.iter().filter(|s| **s == Some(true)).count() == 1
+                && target
+                    .wear
+                    .as_ref()
+                    .zip(view.gear_detail.as_ref())
+                    .is_some_and(|(wear, detail)| {
+                        !wear.unknown
+                            && wear.slot == slot
+                            && detail.slot == Some(slot)
+                            && detail.identity == GearIdentity::Known
+                            && detail.name.as_ref() == Some(&wear.name)
+                            && matches!(&detail.mark, EngravingRead::Known(seen) if seen == mark)
+                    })
+            });
+        let mark_slot = gear_mark.map(|(slot, _)| slot);
         let desire = target.desire.is_some();
         let proof = if desire {
             RewardProof::PaidDesire
+        } else if assigned_mark {
+            RewardProof::PaidEngravedGear
         } else if paid {
             RewardProof::PaidPurchase
         } else if gear {
@@ -685,13 +815,51 @@ impl RecipientState {
         };
         let action = ActionSpec::transaction(tag, if paid { PURCHASE } else { CONFIRM }, tx)
             .expect("fixed recipient action");
+        let mut card_target = None;
+        let assignment = facts.iter().find_map(|fact| match fact {
+            GoalFact::Card(name)
+                if ledger.item(GoalKind::Card).is_some_and(|item| {
+                    item.strict_pending()
+                        .unwrap_or(item.pending())
+                        .contains(name)
+                }) =>
+            {
+                card_target = ledger
+                    .item(GoalKind::Card)?
+                    .accepted()
+                    .iter()
+                    .position(|n| n == name);
+                Some(GoalKind::Card)
+            }
+            GoalFact::Memory { .. } => Some(GoalKind::Memory),
+            GoalFact::WornEquipment { slot, name, .. }
+                if ledger.item(GoalKind::Gear(*slot)).is_some_and(|item| {
+                    item.owned_gear().is_some() || item.accepted().contains(name)
+                }) =>
+            {
+                Some(GoalKind::Gear(*slot))
+            }
+            _ => None,
+        });
         let mut plan = RewardPlan::tracked_many(action, facts, proof).with_actor(target.actor);
+        if target.actor == ledger.actor() {
+            plan.commit.card_target = card_target;
+            plan.commit.assignment = assignment.map(|kind| (kind, tx));
+        }
+        if paid && gear && view.shop_preview && target.actor == ledger.actor() {
+            plan = plan.with_shop_preview();
+        }
         if let Some(name) = &target.desire {
-            plan = plan.with_desire_target(name.clone());
+            // Payment verifies the offered card. Inheritance must keep the player's base.
+            let base = ledger
+                .item(GoalKind::Desire)
+                .and_then(|goal| goal.accepted().first())
+                .unwrap_or(name);
+            plan = plan.with_desire_target(base.clone());
         }
         plan.commit.clear_queued_event_removal = view.permits_queued_removal(gear, paid);
-        plan.commit.desire_purchase = desire;
         plan.commit.shop_purchase = paid;
+        plan.commit.gear_mark = mark_slot.map(|slot| (slot, tx));
         plan
     }
 }

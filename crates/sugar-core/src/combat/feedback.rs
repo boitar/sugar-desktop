@@ -1,0 +1,286 @@
+//! Semantic receipts for a single gesture. A successful transport is never
+//! sufficient proof of a played card, nor is a whole-screen animation.
+use super::{CardKind, CombatCard, CombatView};
+use crate::{ActionTag, AttemptId, DeliveryReport, LogicalPoint, rules_common::BattleObservation};
+
+const INPUT_RESULT_MS: u64 = 6_000;
+
+pub(super) fn near(a: LogicalPoint, b: LogicalPoint) -> bool {
+    a.0[0].abs_diff(b.0[0]) <= 6 && a.0[1].abs_diff(b.0[1]) <= 6
+}
+
+fn same_card(a: Option<CombatCard>, b: Option<CombatCard>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.cost == b.cost
+                && a.kind == b.kind
+                && near(a.point, b.point)
+                && (a.identity == b.identity || same_art(a, b))
+        }
+        _ => false,
+    }
+}
+
+fn same_art(a: CombatCard, b: CombatCard) -> bool {
+    a.kind == b.kind
+        && a.identity != 0
+        && b.identity != 0
+        && (a.identity ^ b.identity).count_ones() <= 4
+}
+
+/// Hand fans reflow and costs can change during a turn. Compare appearances
+/// across the hand and count each unread slot as a possible remaining copy.
+fn selected_copy_left(old: &CombatView, new: &CombatView, slot: usize) -> bool {
+    let (Some(was), Some(is), Some(selected)) = (old.hand_count, new.hand_count, old.hand[slot])
+    else {
+        return false;
+    };
+    if usize::from(is) > new.hand.len() || new.hand.iter().skip(is.into()).any(Option::is_some) {
+        return false;
+    }
+    let before = old
+        .hand
+        .iter()
+        .take(was.into())
+        .flatten()
+        .filter(|&&card| same_art(selected, card))
+        .count();
+    let possible_after = new
+        .hand
+        .iter()
+        .take(is.into())
+        .filter(|slot| {
+            slot.is_none_or(|card| {
+                card.kind == CardKind::Unknown || card.identity == 0 || same_art(selected, card)
+            })
+        })
+        .count();
+    before > possible_after
+}
+
+fn same_hand(a: &CombatView, b: &CombatView) -> bool {
+    a.hand_count == b.hand_count && a.hand.iter().zip(&b.hand).all(|(&x, &y)| same_card(x, y))
+}
+
+fn stable_board(a: &CombatView, b: &CombatView) -> bool {
+    a.auto == b.auto
+        && a.manual_lock == b.manual_lock
+        && a.manual_toolbar == b.manual_toolbar
+        && a.ap == b.ap
+        && a.end_turn == b.end_turn
+        && same_hand(a, b)
+        && a.enemy_counts == b.enemy_counts
+        && a.enemies
+            .iter()
+            .zip(&b.enemies)
+            .all(|(&x, &y)| match (x, y) {
+                (None, None) => true,
+                (Some(x), Some(y)) => near(x, y),
+                _ => false,
+            })
+        && (a.signature == 0) == (b.signature == 0)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Effect {
+    Declare,
+    CloseInfo,
+    Choice(usize),
+    Auto(bool),
+    Speed,
+    Play(usize),
+    End,
+}
+
+impl Effect {
+    pub fn tag(self) -> ActionTag {
+        match self {
+            Self::Declare => ActionTag::BattleStart,
+            Self::CloseInfo => ActionTag::EnemyInfoClose,
+            Self::Choice(_) => ActionTag::BattleCardChoice,
+            Self::Auto(_) => ActionTag::BattleAuto,
+            Self::Speed => ActionTag::BattleSpeed,
+            Self::Play(_) => ActionTag::BattlePlay,
+            Self::End => ActionTag::BattleEndTurn,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sample {
+    pub obs: BattleObservation,
+    pub at: u64,
+    pub sequence: u64,
+}
+
+impl Sample {
+    pub fn stable_with(&self, later: &Self) -> bool {
+        let a = &self.obs;
+        let b = &later.obs;
+        if self.sequence >= later.sequence
+            || later.at.saturating_sub(self.at) > 900
+            || a.card_choice != b.card_choice
+            || a.enemy_info != b.enemy_info
+            || a.declaration_needed.or(a.declaration_sample)
+                != b.declaration_needed.or(b.declaration_sample)
+        {
+            return false;
+        }
+        if a.card_choice {
+            return a
+                .combat
+                .choices
+                .iter()
+                .zip(b.combat.choices)
+                .all(|(&x, y)| same_card(x, y));
+        }
+        if a.enemy_info == Some(true) {
+            return true;
+        }
+        if a.declaration_needed.or(a.declaration_sample) == Some(true) {
+            return a.combat.auto == b.combat.auto && a.combat.auto_point == b.combat.auto_point;
+        }
+        a.combat.auto_point == b.combat.auto_point
+            && a.combat.speed == b.combat.speed
+            && a.combat.speed_point == b.combat.speed_point
+            && stable_board(&a.combat, &b.combat)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pending {
+    pub effect: Effect,
+    pub before: Sample,
+    pub attempt: AttemptId,
+    pub report: Option<DeliveryReport>,
+    pub sent_at: u64,
+    pub left_turn: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Feedback {
+    Await,
+    VerifyShorterHand,
+    Verified,
+    AdvancedWithoutReceipt,
+    RetryDeclaration,
+    Takeover,
+}
+
+impl Pending {
+    /// After losing control we only need proof of a new manual turn state.
+    /// Another card leaving the hand can release the drag, never credit it.
+    pub fn hand_advanced(&self, now: &Sample) -> bool {
+        let old = &self.before.obs.combat;
+        let new = &now.obs.combat;
+        self.report.is_some()
+            && new.auto == Some(false)
+            && new.end_turn.is_some()
+            && new.signature != 0
+            && !now.obs.card_choice
+            && now.obs.enemy_info == Some(false)
+            && old.ap.zip(new.ap).is_some_and(|(a, b)| a != b)
+            && old
+                .hand_count
+                .zip(new.hand_count)
+                .is_some_and(|(a, b)| b < a)
+            && (0..old.hand.len()).any(|slot| selected_copy_left(old, new, slot))
+    }
+
+    pub fn check(&mut self, now: Sample) -> Feedback {
+        use Feedback::*;
+        if self.report.is_none() {
+            return if now.at.saturating_sub(self.sent_at) >= INPUT_RESULT_MS {
+                Takeover
+            } else {
+                Await
+            };
+        }
+        let elapsed = now.at.saturating_sub(self.sent_at);
+        let obs = now.obs;
+        let old = &self.before.obs.combat;
+        let new = &obs.combat;
+        // Some cards open a task/choice prompt before the hand comes back.
+        // That distinct affordance releases the old gesture without inventing
+        // an AP receipt or consuming the next prompt's input slot.
+        if matches!(self.effect, Effect::Play(_) | Effect::End)
+            && !self.before.obs.card_choice
+            && obs.card_choice
+            && new.choices.iter().flatten().count() >= 2
+        {
+            return AdvancedWithoutReceipt;
+        }
+        // An iconless toolbar can only be used if we already had the same
+        // verified manual HUD when issuing the gesture, never on a new blur.
+        let manual = new.auto == Some(false) || (old.manual_lock && new.manual_lock);
+        let confirmed = match self.effect {
+            Effect::Declare => {
+                obs.declaration_needed.or(obs.declaration_sample) == Some(false)
+                    || new.end_turn.is_some() && new.hand_count.is_some()
+            }
+            Effect::CloseInfo => obs.enemy_info == Some(false),
+            Effect::Choice(_) => {
+                !obs.card_choice && (new.auto.is_some() || new.hand_count.is_some())
+            }
+            Effect::Auto(on) => new.auto == Some(on),
+            Effect::Speed => new.speed == Some(true),
+            Effect::End => {
+                if new.end_turn.is_none() && manual {
+                    self.left_turn = true;
+                }
+                manual
+                    && new.end_turn.is_some()
+                    && new.hand_count.is_some()
+                    && (self.left_turn || old.ap.zip(new.ap).is_some_and(|(a, b)| b > a))
+                    && (old.ap != new.ap || !same_hand(old, new))
+            }
+            Effect::Play(slot) => {
+                if manual
+                    && new.end_turn.is_some()
+                    && new.signature != 0
+                    && let (Some(was), Some(is)) = (old.hand_count, new.hand_count)
+                {
+                    let card = old.hand[slot];
+                    let paid = card
+                        .and_then(|c| c.cost)
+                        .zip(old.ap.zip(new.ap))
+                        .is_some_and(|(cost, (before, after))| {
+                            cost != 0 && before.checked_sub(after) == Some(cost)
+                        });
+                    let spent_card = selected_copy_left(old, new, slot);
+                    if is < was && !spent_card && elapsed < INPUT_RESULT_MS {
+                        return VerifyShorterHand;
+                    }
+                    if is >= was
+                        && spent_card
+                        && !paid
+                        && elapsed >= 1_100
+                        && new.hand.iter().take(is.into()).all(Option::is_some)
+                    {
+                        return AdvancedWithoutReceipt;
+                    }
+                    spent_card && (is < was || paid)
+                } else {
+                    false
+                }
+            }
+        };
+        if confirmed {
+            return Verified;
+        }
+        if self.effect == Effect::Declare
+            && self.report == Some(DeliveryReport::Sent)
+            && elapsed >= 1_600
+            && obs.declaration_needed.or(obs.declaration_sample) == Some(true)
+        {
+            return RetryDeclaration;
+        }
+        let limit = if matches!(self.effect, Effect::End) {
+            28_000
+        } else {
+            INPUT_RESULT_MS
+        };
+        if elapsed >= limit { Takeover } else { Await }
+    }
+}

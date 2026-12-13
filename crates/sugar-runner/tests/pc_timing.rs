@@ -137,6 +137,7 @@ impl Observer for TimingObserver {
                 ocr_available: false,
                 evidence: None,
                 last_decision: None,
+                transition: None,
                 timing: None,
             },
             rules: RoundObservation::default(),

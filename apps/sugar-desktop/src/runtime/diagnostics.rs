@@ -5,6 +5,8 @@ use sugar_runner::{FrameTiming, InputTiming, TimingEvent};
 
 use super::RuntimeEvent;
 
+const PRIOR_INPUT_LIMIT: usize = 4;
+
 #[derive(Default)]
 pub(super) struct History {
     frames: VecDeque<FrameTiming>,
@@ -63,27 +65,49 @@ impl History {
                 })
             })
             .collect();
-        let inputs: Vec<_> = self
-            .inputs
-            .iter()
-            .filter(|input| {
-                saved.is_some_and(|saved| {
-                    input.session_start_unix_us == saved.session_start_unix_us
-                        && input.dispatch_start_us >= minimum_us
-                        && input
-                            .sequence
-                            .zip(saved.sequence)
-                            .is_some_and(|(input, saved)| input <= saved)
-                })
+        let matching_inputs = self.inputs.iter().filter(|input| {
+            saved.is_some_and(|saved| {
+                input.session_start_unix_us == saved.session_start_unix_us
+                    && input
+                        .sequence
+                        .zip(saved.sequence)
+                        .is_some_and(|(source, sequence)| {
+                            source < sequence && input.dispatch_start_us <= saved.capture_end_us
+                                || source == sequence && saved.attempt_id == Some(input.attempt_id)
+                        })
             })
+        });
+        let inputs: Vec<_> = matching_inputs
+            .clone()
+            .filter(|input| input.dispatch_start_us >= minimum_us)
             .collect();
+        let mut prior_inputs: Vec<_> = matching_inputs
+            .rev()
+            .filter(|input| input.dispatch_start_us < minimum_us)
+            .take(PRIOR_INPUT_LIMIT)
+            .collect();
+        prior_inputs.reverse();
         let same_frame = inputs.iter().rev().find(|input| {
             saved.is_some_and(|saved| {
                 saved.sequence == input.sequence && saved.attempt_id == Some(input.attempt_id)
             })
         });
-        let recent = super::model::epoch_ms().saturating_sub(30_000);
-        let events = self.events.iter().filter(|event| event.time_ms >= recent).map(|event| {
+        let captured_ms = saved.map(|frame| {
+            frame
+                .session_start_unix_us
+                .saturating_add(frame.capture_end_us)
+                / 1000
+        });
+        let recent = captured_ms
+            .unwrap_or_else(super::model::epoch_ms)
+            .saturating_sub(30_000);
+        let events = self.events.iter().filter(|event| {
+            event.time_ms >= recent && captured_ms.is_none_or(|captured| {
+                event.time_ms <= captured || saved.and_then(|frame| frame.sequence).is_some_and(|sequence| {
+                    event.data["frame"]["sequence"].as_u64() == Some(sequence)
+                })
+            })
+        }).map(|event| {
             if incident && matches!(event.kind, "error" | "connection" | "diagnostic" | "control") {
                 // Runtime errors may contain local paths or device serials.
                 json!({"timeMs": event.time_ms, "kind": event.kind, "stage": event.data["stage"]})
@@ -94,7 +118,8 @@ impl History {
         json!({
             "previousFrames": frames,
             "recentInputs": inputs,
-            "lastInput": inputs.last(),
+            "priorInputs": prior_inputs,
+            "lastInput": inputs.last().or_else(|| prior_inputs.last()),
             "savedFrameInput": same_frame,
             "recentSessionEvents": events,
             "droppedRunnerEvents": self.dropped,
@@ -150,14 +175,21 @@ pub(super) fn frame_description(diagnosis: &sugar_runner::Diagnosis) -> Value {
                 json!({"kind": "recovery", "reason": format!("{:?}", intent.reason)})
             }
         };
+        value["domain"] = decision.domain.label().into();
         value["sourceSequence"] = decision.sequence.into();
         value["forSavedFrame"] = (decision.sequence == frame.sequence).into();
+        if decision.sequence != frame.sequence
+            && let Some(evidence) = &decision.modal_evidence
+        {
+            value["previousFrameEvidence"] = json!(evidence.as_ref());
+        }
         value
     });
     json!({
         "sequence": frame.sequence,
         "pageId": frame.page.raw(),
         "subtype": frame.subtype,
+        "sceneTransition": diagnosis.transition,
         "sourceSize": diagnosis.source_size,
         "inputRotation": diagnosis.input_rotation.map(|rotation| format!("{rotation:?}")),
         "proof": diagnosis.proof,
@@ -201,6 +233,10 @@ mod tests {
                 transaction_id: None,
                 page_visit: 1,
                 action: "Navigate".into(),
+                logical_input: "Tap(LogicalPoint([640, 360]))".into(),
+                source_page_id: Some(17),
+                source_proof: None,
+                context: None,
                 dispatch_start_us: seq * 100,
                 foreground_start_us: None,
                 foreground_end_us: None,
@@ -208,6 +244,8 @@ mod tests {
                 report_us: seq * 102,
                 report: "Sent".into(),
                 crossed_delivery_boundary: true,
+                rejection: None,
+                driver_error: None,
             }));
         }
         let saved = frame(5, 3);
@@ -222,5 +260,53 @@ mod tests {
             ..saved
         };
         assert!(history.snapshot(Some(&no_action))["savedFrameInput"].is_null());
+    }
+
+    #[test]
+    fn a_late_diagnostic_keeps_startup_delivery_and_excludes_unrelated_inputs() {
+        let mut history = History::default();
+        for (session, sequence, attempt, seconds, reason) in [
+            (100, 10, 1, 3, Some("ForegroundUnavailable")),
+            (100, 20, 2, 6, Some("StaleFrame")),
+            (100, 30, 3, 9, None),
+            (200, 10, 4, 3, None),
+            (100, 500, 5, 55, None),
+        ] {
+            history.timing(&TimingEvent::Input(InputTiming {
+                session_start_unix_us: session,
+                sequence: Some(sequence),
+                attempt_id: attempt,
+                transaction_id: None,
+                page_visit: 0,
+                action: "UnknownSafeTap".into(),
+                logical_input: "Tap(LogicalPoint([640, 30]))".into(),
+                source_page_id: Some(5),
+                source_proof: Some("no-source-rule-matched".into()),
+                context: Some("startupWake"),
+                dispatch_start_us: seconds * 1_000_000,
+                foreground_start_us: None,
+                foreground_end_us: None,
+                driver_start_us: None,
+                report_us: seconds * 1_000_000 + 10,
+                report: if reason.is_some() { "NotSent" } else { "Sent" }.into(),
+                crossed_delivery_boundary: reason.is_none(),
+                rejection: reason.map(str::to_owned),
+                driver_error: None,
+            }));
+        }
+        let saved = FrameTiming {
+            session_start_unix_us: 100,
+            sequence: Some(461),
+            capture_end_us: 53_000_000,
+            ..FrameTiming::default()
+        };
+        let timeline = history.for_incident(Some(&saved));
+        assert_eq!(timeline["recentInputs"], json!([]));
+        let prior = timeline["priorInputs"].as_array().unwrap();
+        assert_eq!(prior.len(), 3);
+        assert_eq!(prior[0]["rejection"], "ForegroundUnavailable");
+        assert_eq!(prior[1]["rejection"], "StaleFrame");
+        assert_eq!(prior[2]["context"], "startupWake");
+        assert_eq!(timeline["lastInput"]["attemptId"], 3);
     }
 }

@@ -14,7 +14,7 @@ use sugar_runner::{DiagnosticIncident, FrameTiming, RouteSurveyFrame};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::{
-    diagnostics::frame_description, io::encode_png,
+    diagnostics::frame_description, io::encode_png, model::RuntimeEvent,
     route_diagnostics::frame_description as route_frame_description,
 };
 
@@ -22,6 +22,8 @@ const MAX_RECORDS: usize = 20;
 const MAX_BYTES: u64 = 120 * 1024 * 1024;
 const MAX_EVENT_SAMPLES: usize = 60;
 const MAX_EVENT_SAMPLE_BYTES: u64 = 90 * 1024 * 1024;
+const MAX_COLLECTION_RECORDS: usize = 100;
+const MAX_COLLECTION_BYTES: u64 = 160 * 1024 * 1024;
 const MANIFEST: &str = "manifest.json";
 
 pub(crate) struct Store {
@@ -34,6 +36,13 @@ pub(super) enum Evidence {
 }
 
 impl Evidence {
+    pub(super) fn recovery_ticket(&self) -> Option<u64> {
+        match self {
+            Self::Scene(scene) => scene.details["ticket"].as_u64(),
+            Self::Survey(_) => None,
+        }
+    }
+
     pub fn timing(&self) -> Option<&FrameTiming> {
         let diagnosis = match self {
             Self::Scene(scene) => &scene.frames.last()?.diagnosis,
@@ -44,12 +53,14 @@ impl Evidence {
 
     pub fn archive(self, store: &Store, time: u64, timeline: Value) -> Result<Record> {
         match self {
-            Self::Scene(scene) => store.record(
-                &scene.key,
-                &scene.title,
-                time,
-                scene.details.clone(),
-                |directory| {
+            Self::Scene(scene) => {
+                let mut details = scene.details.clone();
+                if details["ticket"].is_u64()
+                    && let Some(session) = timeline["sessionId"].as_str()
+                {
+                    details["sessionId"] = json!(session);
+                }
+                store.record(&scene.key, &scene.title, time, details, |directory| {
                     write_evidence(
                         directory,
                         &timeline,
@@ -59,8 +70,8 @@ impl Evidence {
                             .take(3)
                             .map(|frame| (&frame.image, frame_description(&frame.diagnosis))),
                     )
-                },
-            ),
+                })
+            }
             Self::Survey(frames) => {
                 let Some(last) = frames.last() else {
                     bail!("扫图诊断缺少取证帧");
@@ -119,11 +130,33 @@ pub(super) struct Record {
     build: Value,
     first_details: Value,
     last_details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_recovery_result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_recovery_result: Option<Value>,
 }
 
 impl Record {
+    fn kind(&self) -> Option<&str> {
+        // Older eventUnread captures acquired a kind only on a later occurrence.
+        self.last_details["kind"]
+            .as_str()
+            .or_else(|| self.first_details["kind"].as_str())
+    }
+
+    pub(super) fn is_collection(&self) -> bool {
+        self.kind() == Some("collectionSample")
+    }
+
     fn event_sample(&self) -> bool {
-        self.first_details.get("kind").and_then(Value::as_str) == Some("eventSample")
+        self.kind() == Some("eventSample")
+    }
+
+    fn recognition_sample(&self) -> bool {
+        matches!(
+            self.kind(),
+            Some("eventSample" | "eventUnread" | "ocrFallback")
+        )
     }
 
     fn is_normal_event_sample(&self) -> bool {
@@ -156,13 +189,18 @@ impl Store {
         let destination = self.directory.join(&id);
         if destination.exists() {
             let mut record = self.read(&id)?;
+            let previous_kind = record.kind().map(str::to_owned);
             record.count = record.count.saturating_add(1);
             if time >= record.last_at {
                 record.last_at = time;
                 record.last_details = details;
+                record.last_recovery_result = None;
             }
             record.first_at = record.first_at.min(time);
             write_json(&destination.join(MANIFEST), &record)?;
+            if previous_kind.as_deref() != record.kind() {
+                self.trim(&record)?;
+            }
             return Ok(record);
         }
         let staged = tempfile::Builder::new()
@@ -185,6 +223,8 @@ impl Store {
             build: portable_build(),
             first_details: details.clone(),
             last_details: details,
+            first_recovery_result: None,
+            last_recovery_result: None,
         };
         write_json(&staged.path().join(MANIFEST), &record)?;
         fs::rename(staged.path(), destination)?;
@@ -192,12 +232,51 @@ impl Store {
         Ok(record)
     }
 
+    pub(super) fn record_recovery_result(
+        &self,
+        id: &str,
+        capture_at: u64,
+        occurrence: u64,
+        ticket: u64,
+        result: &RuntimeEvent,
+    ) -> Result<bool> {
+        let _guard = self.lock()?;
+        let mut record = self.read(id)?;
+        let matching_request = |details: &Value| {
+            details["ticket"].as_u64() == Some(ticket)
+                && details["sessionId"].as_str() == result.session_id.as_deref()
+        };
+        let first = occurrence == 1
+            && record.first_at == capture_at
+            && matching_request(&record.first_details);
+        let latest = record.count == occurrence
+            && record.last_at == capture_at
+            && matching_request(&record.last_details);
+        if !first && !latest {
+            return Ok(false);
+        }
+        let result = serde_json::to_value(result)?;
+        if first {
+            record.first_recovery_result = Some(result.clone());
+        }
+        if latest {
+            record.last_recovery_result = Some(result);
+        }
+        write_json(&self.directory.join(id).join(MANIFEST), &record)?;
+        Ok(true)
+    }
+
     pub(crate) fn list(&self) -> Result<Value> {
         let entries: Vec<_> = if self.directory.is_dir() {
             let _guard = self.lock()?;
             self.records()?.into_iter().filter(|record| !record.is_normal_event_sample()).map(|record| json!({
                 "id": record.id, "title": record.title, "count": record.count,
+                "kind": if record.is_collection() { "collection" } else { "diagnostic" },
+                "outcome": record.last_details.get("outcome"),
+                "category": record.first_details.get("category"),
+                "pageId": record.first_details.get("pageId"),
                 "firstAt": record.first_at, "lastAt": record.last_at, "imageCount": record.image_count,
+                "recoveryOutcome": record.last_recovery_result.as_ref().and_then(|result| result["detail"].as_str()),
             })).collect()
         } else {
             Vec::new()
@@ -290,9 +369,14 @@ impl Store {
 
     fn trim(&self, current: &Record) -> Result<()> {
         let mut records = self.records()?;
-        let training = current.event_sample();
-        records.retain(|record| record.event_sample() == training);
-        let (max_records, max_bytes) = if training {
+        let training = current.recognition_sample();
+        let collection = current.is_collection();
+        records.retain(|record| {
+            record.recognition_sample() == training && record.is_collection() == collection
+        });
+        let (max_records, max_bytes) = if collection {
+            (MAX_COLLECTION_RECORDS, MAX_COLLECTION_BYTES)
+        } else if training {
             (MAX_EVENT_SAMPLES, MAX_EVENT_SAMPLE_BYTES)
         } else {
             (MAX_RECORDS, MAX_BYTES)
@@ -349,6 +433,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn takeover_log_and_saved_frame_keep_the_specific_combat_reason() {
+        use sugar_core::{EngineStep, FrameSnapshot, PageId, PauseReason};
+        use sugar_runner::{Diagnosis, IncidentFrame, RunEvent};
+        use sugar_vision::{FRAME_BYTES, RgbaFrame};
+
+        let reason = "自律开关隐藏或被遮挡，等待动作结束";
+        let frame = Arc::new(Diagnosis {
+            frame: FrameSnapshot::known(1824, PageId::Battle),
+            source_size: [1280, 720],
+            proof: None,
+            missing: vec![],
+            input_rotation: None,
+            ocr_available: false,
+            evidence: Some(Arc::new(json!({"combatReason":reason}))),
+            last_decision: None,
+            transition: None,
+            timing: None,
+        });
+        let log = RuntimeEvent::from_runner(RunEvent::Decision(
+            EngineStep::HoldForUser(PauseReason::BattleTakeover),
+            None,
+            None,
+            Some(frame.clone()),
+        ))
+        .unwrap();
+        assert_eq!(log.kind, "pause");
+        assert!(log.detail.contains(reason));
+        assert_eq!(log.data["reason"], "BattleTakeover");
+        assert_eq!(log.data["frame"]["evidence"]["combatReason"], reason);
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        let incident = Evidence::Scene(Arc::new(DiagnosticIncident {
+            key: "battle-takeover".into(),
+            title: log.detail,
+            details: log.data,
+            frames: vec![IncidentFrame {
+                image: RgbaFrame::new(vec![73; FRAME_BYTES]).unwrap(),
+                diagnosis: frame,
+            }],
+        }));
+        let record = incident
+            .archive(
+                &store,
+                1,
+                json!({"priorInputs":[{"action":"FlashEffectChoose"}]}),
+            )
+            .unwrap();
+        let dir = store.directory.join(record.id);
+        let load = |file: &str| -> Value {
+            serde_json::from_reader(File::open(dir.join(file)).unwrap()).unwrap()
+        };
+        let saved = load(&frame_name(0));
+        assert_eq!(saved["sequence"], 1824);
+        assert_eq!(saved["pageId"], 19);
+        assert_eq!(saved["evidence"]["combatReason"], reason);
+        assert_eq!(
+            image::open(dir.join(image_name(0)))
+                .unwrap()
+                .into_rgba8()
+                .get_pixel(0, 0)
+                .0,
+            [73; 4]
+        );
+        assert_eq!(
+            load("timeline.json")["priorInputs"][0]["action"],
+            "FlashEffectChoose"
+        );
+    }
+
+    #[test]
     fn loop_archive_preserves_page_pixels_and_ocr_and_deduplicates_repeats() {
         use sugar_core::{FrameSnapshot, PageId};
         use sugar_runner::{Diagnosis, IncidentFrame};
@@ -382,6 +536,7 @@ mod tests {
                         ocr_available: true,
                         evidence: Some(Arc::new(json!({"ocrLines": [text]}))),
                         last_decision: None,
+                        transition: None,
                         timing: None,
                     }),
                 }
@@ -445,6 +600,72 @@ mod tests {
     }
 
     #[test]
+    fn legacy_event_unread_uses_latest_kind_without_rewriting_first_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        let key = "legacy:eventUnread:01";
+        let original = json!({"issue":"UnknownOrder","samples":3});
+        let first = store
+            .record(key, "事件反复读不清", 1, original.clone(), |_| Ok(0))
+            .unwrap();
+        store
+            .record(
+                key,
+                "事件反复读不清",
+                2,
+                json!({"kind":"eventUnread","outcome":"waiting"}),
+                |_| panic!("duplicate capture"),
+            )
+            .unwrap();
+        let current = store.read(&first.id).unwrap();
+        assert_eq!(current.first_details, original);
+        assert_eq!(current.count, 2);
+        assert!(current.recognition_sample());
+        let mut fallback = current;
+        std::mem::swap(&mut fallback.first_details, &mut fallback.last_details);
+        assert!(fallback.recognition_sample());
+    }
+
+    #[test]
+    fn compensated_reads_and_waits_do_not_evict_or_count_as_blockages() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        store
+            .record(
+                "stall",
+                "卡点",
+                1,
+                json!({"kind":"recoveryRequested","outcome":"blocked"}),
+                |_| Ok(0),
+            )
+            .unwrap();
+        for n in 0..=MAX_RECORDS {
+            let (kind, outcome) = if n % 2 == 0 {
+                ("ocrFallback", "advanced")
+            } else {
+                ("eventUnread", "waiting")
+            };
+            store
+                .record(
+                    &format!("sample-{n}"),
+                    "识别样本",
+                    n as u64 + 2,
+                    json!({"kind":kind,"outcome":outcome}),
+                    |_| Ok(0),
+                )
+                .unwrap();
+        }
+        let list = store.list().unwrap();
+        let entries = list.as_array().unwrap();
+        assert_eq!(entries.len(), MAX_RECORDS + 2);
+        assert_eq!(
+            entries.iter().filter(|e| e["outcome"] == "blocked").count(),
+            1
+        );
+        assert_eq!(entries.last().unwrap()["count"], 1);
+    }
+
+    #[test]
     fn event_samples_have_a_separate_retention_budget_from_failures() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::new(temp.path().into());
@@ -481,6 +702,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(repeated.count, 2);
+        let legacy = store
+            .record("legacy", "旧记录", 1, json!({}), |_| Ok(0))
+            .unwrap();
+        store
+            .record(
+                "legacy",
+                "事件未读",
+                MAX_EVENT_SAMPLES as u64 + 3,
+                json!({"kind":"eventUnread"}),
+                |_| panic!("keep original evidence"),
+            )
+            .unwrap();
+        let entries = store.records().unwrap();
+        assert_eq!(
+            entries.iter().filter(|r| r.recognition_sample()).count(),
+            MAX_EVENT_SAMPLES
+        );
+        assert!(entries.iter().any(|r| r.id == legacy.id && r.count == 2));
+        assert!(entries.iter().any(|r| r.id == failure.id));
+    }
+
+    #[test]
+    fn collection_is_listed_separately_and_does_not_replace_diagnostics() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::new(temp.path().into());
+        store
+            .record("stall", "卡点", 1, json!({}), |_| Ok(0))
+            .unwrap();
+        let details = json!({"kind":"collectionSample", "category":"奖励", "pageId":28});
+        let record = store
+            .record(
+                "collection:cards",
+                "卡牌奖励",
+                2,
+                details.clone(),
+                |_| Ok(1),
+            )
+            .unwrap();
+        let repeat = store
+            .record("collection:cards", "卡牌奖励", 3, details, |_| {
+                panic!("该画面已采集")
+            })
+            .unwrap();
+        assert_eq!(record.id, repeat.id);
+        let list = store.list().unwrap();
+        assert_eq!(list[0]["count"], 2);
+        assert_eq!(list[0]["kind"], "collection");
+        assert_eq!(list[0]["category"], "奖励");
+        assert_eq!(list[0]["pageId"], 28);
+        assert_eq!(list[1]["kind"], "diagnostic");
+        assert_eq!(list[1]["title"], "卡点");
     }
 
     #[test]

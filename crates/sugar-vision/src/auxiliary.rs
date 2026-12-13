@@ -504,6 +504,334 @@ pub fn route_reward(
     None
 }
 
+/// The gold icon covers the right corner of the diamond. An unmatched glyph alone
+/// cannot disprove it: require the exposed tip and both sloping edges in the tile colour.
+pub(crate) fn compact_badge(
+    pixels: Pixels<'_>,
+    assets: &sugar_assets::Assets,
+    season: Option<i64>,
+    phase: i32,
+    point: sugar_core::route_map::NodePosition,
+    tile: sugar_core::route_map::MapTile,
+) -> Option<sugar_core::route_map::CompactBadge> {
+    use sugar_core::route_map::{CompactBadge, RouteNode};
+    let kind = tile.kind.base_kind();
+    let badge = match (season, kind) {
+        (Some(3), RouteNode::Battle | RouteNode::Elite) => CompactBadge::Mask,
+        (Some(4), RouteNode::Battle | RouteNode::Elite | RouteNode::Event) => CompactBadge::Desire,
+        _ => return None,
+    };
+    if tile.reward.mask_body {
+        return Some(CompactBadge::Mask(true));
+    }
+    let x = -23 + 76 * i32::from(point.column()) - 6 * phase;
+    let y = 442 + 45 * i32::from(point.row());
+    let gold = |[r, g, b]: [u8; 3]| {
+        r >= 180
+            && g >= 130
+            && r.saturating_sub(b) >= 30
+            && g.saturating_sub(b) >= 10
+            && r.saturating_sub(g) >= 6
+    };
+    let area = pixels.crop(Rect {
+        x: x + 21,
+        y: y - 13,
+        w: 35,
+        h: 26,
+    })?;
+    if season == Some(4) {
+        let Some(sugar_assets::Asset::Desire(data)) = assets.entries.get("desire_data.json") else {
+            return None;
+        };
+        for shift in [24, 30] {
+            if crate::season_evidence::glyph_name(
+                pixels,
+                Rect {
+                    x: x + shift,
+                    y: y - 13,
+                    w: 23,
+                    h: 26,
+                },
+                &data.route_badge,
+                gold,
+            ) == Some("desire")
+            {
+                return Some(CompactBadge::Desire(true));
+            }
+        }
+        // The highlight can wash out the outer contour. On a marked node
+        // the gold centre and the four gaps inside the ring remain distinct.
+        if tile.kind.is_special() {
+            let ring = |dx, dy| pixels.absolute(x + 36 + dx, y + dy).map(gold);
+            if [
+                (0, -6),
+                (0, -4),
+                (-4, -1),
+                (0, -1),
+                (3, -1),
+                (-4, 0),
+                (0, 0),
+                (3, 0),
+                (0, 3),
+                (0, 5),
+            ]
+            .into_iter()
+            .all(|(a, b)| ring(a, b) == Some(true))
+                && [(-2, -1), (1, -1), (-1, -2), (-1, 1)]
+                    .into_iter()
+                    .all(|(a, b)| ring(a, b) == Some(false))
+            {
+                return Some(CompactBadge::Desire(true));
+            }
+        }
+    }
+    if tile.kind.is_special()
+        || (0..area.height()).any(|j| {
+            (0..area.width()).any(|i| {
+                let rgb = area.rgb(i, j);
+                gold(rgb) || (rgb[0] >= 190 && rgb[1] >= 165 && rgb[1].saturating_sub(rgb[2]) >= 15)
+            })
+        })
+    {
+        return None;
+    }
+    let rim = |dx, dy| {
+        let [r, g, b] = area.rgb(dx - 21, dy + 13);
+        match kind {
+            RouteNode::Battle => r >= 190 && r.saturating_sub(g) >= 80 && b > g,
+            RouteNode::Elite => b >= 200 && b.saturating_sub(g) >= 70 && r > g,
+            RouteNode::Event => g >= 180 && b >= 175 && g.saturating_sub(r) >= 20,
+            _ => false,
+        }
+    };
+    // The map can shift six pixels with the origin column.
+    (30..=43)
+        .any(|tip| {
+            rim(tip, 0) && (4..=7).any(|d| rim(tip - d, -4)) && (6..=9).any(|d| rim(tip - d, 4))
+        })
+        .then_some(badge(false))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires the local S3 and S4 compact map originals"]
+fn photographed_compact_badges() {
+    use crate::{Config, Recognizer, RgbaFrame, Rotation, Session, StubOcr};
+    use sugar_core::route_map::{CompactBadge::*, MapTile, NodePosition, RouteNode};
+    let assets =
+        sugar_assets::Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap())
+            .unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT").unwrap());
+    let recognizer = Recognizer::new(&assets, None).unwrap();
+    let read = |name: &str| {
+        let im = image::open(root.join(name)).unwrap().into_rgba8();
+        RgbaFrame::new(im.into_raw()).unwrap()
+    };
+    let battle = RouteNode::Battle;
+    let s3 = read("assets/素材库/原图/路线/S3/面具战斗标记_b5ec5335d4c4487e.png");
+    let s4 = read("checks/evidence/20261119-s4-messenger/marked-route.png");
+    let check = |frame: &RgbaFrame, season| {
+        let config = Config {
+            season: Some(season),
+            ..Default::default()
+        };
+        let result = recognizer.read(frame, &mut Session::default(), &config, &StubOcr::default());
+        recognizer
+            .route_evidence(frame, &config, &result, 0)
+            .unwrap()
+    };
+    let point = |row, col| NodePosition::new(row, col).unwrap();
+    let first = check(&s3, 3);
+    let second = check(&s4, 4);
+    assert_eq!(first.origin(), Some(point(1, 1)));
+    for row in [1, 2] {
+        assert_eq!(first.badge(point(row, 2)), Some(Mask(true)));
+    }
+    let mixed = read("assets/素材库/原图/路线/S3/面具战斗标记_705773e535f148bc.png");
+    let mixed_map = check(&mixed, 3);
+    assert_eq!(mixed_map.badge(point(4, 2)), Some(Mask(true)));
+    assert_eq!(mixed_map.badge(point(3, 2)), None);
+    assert_eq!(check(&mixed, 5).badge(point(4, 2)), None);
+    assert_eq!(second.origin(), Some(point(2, 1)));
+    for row in [1, 2, 5] {
+        assert_eq!(second.badge(point(row, 2)), Some(Desire(false)));
+    }
+    let probe = |frame: &RgbaFrame, season, row, col, kind, exclusion| {
+        compact_badge(
+            frame.view(Rotation::Normal, exclusion),
+            &assets,
+            Some(season),
+            1,
+            point(row, col),
+            MapTile {
+                kind,
+                reward: Default::default(),
+            },
+        )
+    };
+    assert_eq!(
+        probe(&s4, 4, 3, 4, RouteNode::Event, None),
+        Some(Desire(true))
+    );
+    assert_eq!(
+        probe(&s4, 4, 3, 6, RouteNode::Event, None),
+        Some(Desire(true))
+    );
+    assert_eq!(probe(&s3, 3, 3, 3, battle, None), Some(Mask(false)));
+    assert_eq!(
+        probe(&s3, 3, 1, 3, RouteNode::Elite, None),
+        Some(Mask(false))
+    );
+    assert_eq!(
+        probe(
+            &s3,
+            3,
+            3,
+            3,
+            battle,
+            Some(Rect {
+                x: 241,
+                y: 577,
+                w: 1,
+                h: 1
+            })
+        ),
+        None
+    );
+    assert_eq!(probe(&s3, 4, 3, 4, battle, None), None);
+    assert_eq!(probe(&s3, 5, 3, 3, battle, None), None);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires F05 zero-element compact route captures"]
+fn f06_compact_symbols_disambiguate_highlighted_terrain_and_waypoints() {
+    use crate::{Config, Recognizer, RgbaFrame, Session, StubOcr};
+    use sugar_core::route_map::{NodePosition, RouteNode::*};
+    let assets =
+        sugar_assets::Assets::load_runtime(std::env::var_os("SUGAR_AUDIT_ASSETS").unwrap())
+            .unwrap();
+    let root =
+        std::path::PathBuf::from(std::env::var_os("SUGAR_D6_IMAGES").unwrap()).join("f041-live");
+    let recognizer = Recognizer::new(&assets, None).unwrap();
+    let mut missed = Vec::new();
+    for (image, expected) in [
+        ("s3/002185", &[(3, Empty), (5, Empty)][..]),
+        ("s4/002379", &[(1, BattleReward), (4, Event)]),
+        ("s4/007596", &[(2, Empty), (3, Empty)]),
+        ("s5/001838", &[(3, Empty)]),
+        ("s5/006979", &[(3, Empty), (4, Empty)]),
+        ("zero5/001759", &[(1, Event)]),
+        ("zero5/002122", &[(1, Shop)]),
+        ("zero5b/000233", &[(1, Battle), (3, Shop), (4, Battle)][..]),
+        ("zero5b/002233", &[(1, Event), (3, Event)]),
+        ("zero5b/004550", &[(1, Battle), (2, Elite)]),
+        ("zero5/001666", &[(1, Empty), (2, Empty), (4, Empty)]),
+        ("zero5b/003400", &[(3, Empty)]),
+        ("zero5/001164", &[(3, Event), (4, Safety)]),
+        ("zero5b/003681", &[(1, Elite), (3, Safety), (4, Battle)]),
+    ] {
+        let pixels = image::open(root.join(format!("{image}-RouteSelect.png")))
+            .unwrap()
+            .into_rgba8();
+        let cfg = Config {
+            season: image
+                .strip_prefix('s')
+                .and_then(|n| n.split('/').next()?.parse().ok()),
+            ..Default::default()
+        };
+        let frame = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let result = recognizer.read(&frame, &mut Session::default(), &cfg, &StubOcr::default());
+        let view = recognizer.route_evidence(&frame, &cfg, &result, 0).unwrap();
+        let origin = view.origin().unwrap();
+        for &(row, kind) in expected {
+            let to = NodePosition::new(row, origin.column() + 1).unwrap();
+            assert_eq!(view.graph.link(origin, to), Some(true));
+            let tile = view.graph.tile(to).unwrap();
+            let seen = tile.kind;
+            if image == "s4/002379" && row == 1 {
+                use sugar_core::route_map::{
+                    CompactBadge, RewardWeights, RouteWeights, best_route,
+                };
+                assert_eq!(view.badge(to), Some(CompactBadge::Desire(true)));
+                assert!(tile.reward.desire);
+                let plan = best_route(
+                    &view.graph,
+                    origin,
+                    to.column(),
+                    RouteWeights([1.; 8]),
+                    Some(RewardWeights {
+                        desire: 100.,
+                        ..Default::default()
+                    }),
+                    false,
+                )
+                .unwrap();
+                assert_eq!(plan.next, Some(to));
+            }
+            if seen != kind {
+                missed.push((image, row, seen, kind));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+// A moving highlight can wash out the terrain sample. Read the white symbol
+// inside the diamond only for an ambiguous fill or an amber camp candidate.
+fn compact_symbol(
+    pixels: Pixels<'_>,
+    x: i32,
+    y: i32,
+    season: Option<i64>,
+    amber: bool,
+) -> Option<u8> {
+    let light = |dx, dy| {
+        pixels
+            .absolute(x + dx, y + dy)
+            .map(|[r, g, b]| r > 210 && g > 200 && b > 170)
+    };
+    let matches = |ink: &[(i32, i32)], gaps: &[(i32, i32)]| {
+        ink.iter().all(|&(a, b)| light(a, b) == Some(true))
+            && gaps.iter().all(|&(a, b)| light(a, b) == Some(false))
+    };
+    // Compass and S5 workshop stops have no camp services. The full map
+    // already treats these stops as unweighted waypoints.
+    if matches(
+        &[(-1, -5), (-2, -2), (-1, -1), (1, 1), (1, 2), (1, 6)],
+        &[(1, -2), (-1, 1), (5, 0), (-5, 0)],
+    ) || season == Some(5)
+        && matches(
+            &[(0, -6), (0, -3), (0, 0), (1, 1), (-4, 0), (1, 5)],
+            &[(-3, -4), (3, -4), (0, 7)],
+        )
+    {
+        return Some(0);
+    }
+    if amber {
+        return None;
+    }
+    if matches(
+        &[(-4, -5), (4, -5), (0, -1), (0, 0), (-4, 3), (4, 3)],
+        &[(0, -5), (0, 4)],
+    ) {
+        return Some(1);
+    }
+    if matches(
+        &[(-3, -6), (3, -6), (3, -2), (0, 0), (0, 6)],
+        &[(0, -4), (-3, 0), (0, 4)],
+    ) {
+        return Some(3);
+    }
+    if matches(
+        &[(0, -6), (-2, -4), (-4, 0), (4, 0), (-4, 5), (4, 5)],
+        &[(0, 1), (0, 3)],
+    ) {
+        return Some(4);
+    }
+    None
+}
+
 pub fn route_node(
     pixels: Pixels<'_>,
     routes: &Routes,
@@ -534,12 +862,21 @@ pub fn route_node(
         if region(pixels, x, y, 1.0, 1.0, color)? {
             return Some(if region(pixels, x, y + 28, 1.0, 1.0, "C9FBFF-141414")? {
                 special
+            } else if normal == 4 {
+                compact_symbol(pixels, y + 12, 442 + 45 * row, season, true).unwrap_or(normal)
             } else {
                 normal
             });
         }
     }
-    Some(0)
+    let normal = compact_symbol(pixels, y + 12, 442 + 45 * row, season, false).unwrap_or(0);
+    Some(
+        if normal != 0 && region(pixels, x, y + 28, 1.0, 1.0, "C9FBFF-141414")? {
+            if normal == 4 { 5 } else { normal + 5 }
+        } else {
+            normal
+        },
+    )
 }
 
 pub fn route_link(

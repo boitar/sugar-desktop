@@ -1,15 +1,17 @@
+pub use crate::notice::{NoticeKind, NoticeObservation, NoticePrompt};
 use crate::{
     ActionIntent, ActionSpec, ActionTag, AttemptId, BoardFingerprint, Completion, DeliveryReport,
-    FrameSnapshot, InputCommand, LogicalPoint, PageId, PageVisit, PauseReason, ReceiptEvidence,
-    Recovery, RuleContext, RuleDecision, TransactionId, is_interrupt_page,
+    FrameSnapshot, GoalStatus, InputCommand, LogicalPoint, PageId, PageVisit, PauseReason,
+    ReceiptEvidence, Recovery, RuleContext, RuleDecision, TransactionId, is_interrupt_page,
 };
 
 const CONTINUE: LogicalPoint = LogicalPoint::new(1140, 659);
 pub(crate) const ESCAPE_MENU: LogicalPoint = LogicalPoint::new(1220, 41);
 pub(crate) const ESCAPE_CONFIRM: LogicalPoint = LogicalPoint::new(1140, 669);
 const WAYPOINT_RETURN: LogicalPoint = LogicalPoint::new(56, 33);
+const SETTLEMENT_CONTINUE_SETTLE_MS: u64 = 450;
+const STORAGE_DELETE_SETTLE_MS: u64 = 450;
 const STORAGE_DELETE_WAIT_MS: u64 = 3_000;
-const NOTICE_CLOSE_SETTLE_MS: u64 = 350;
 const STORAGE_DELETE_ATTEMPTS: u8 = 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -51,59 +53,12 @@ impl Default for CommonConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ModalObservation {
-    pub hide_checked: Option<bool>,
-    pub startup_cancel: bool,
-    pub safe_cancel: Option<LogicalPoint>,
-    pub ocr_confirm: Option<LogicalPoint>,
-    pub ocr_non_crystal_verified: bool,
-    pub ocr_meaning: Option<ModalMeaning>,
-    pub ocr_body_fingerprint: Option<u64>,
-    pub causal_confirm: Option<LogicalPoint>,
-    pub removal_skip_confirm: Option<LogicalPoint>,
-    pub requires_business_owner: bool,
-    pub free_card_skip_confirm: Option<LogicalPoint>,
-    pub free_equipment_refine_confirm: Option<LogicalPoint>,
-    pub memory_skip_confirm: Option<LogicalPoint>,
-    pub reward_memory_limit_confirm: Option<LogicalPoint>,
-    pub settlement_skip_validation_confirm: Option<LogicalPoint>,
-    pub manual_season_observation: bool,
-    /// Verified decision from the owning codex, removal, flash, or route rule.
-    pub override_decision: Option<RuleDecision>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ModalMeaning {
-    Ordinary,
-    Removal,
-    RemovalSkip,
-    PaidShopRefresh,
-    CodexObservation,
-    CodexGod,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum NoticeKind {
-    #[default]
-    Other,
-    CardFlashResult,
-    ExplorationRecordUnlocked,
-    DifficultyUnlocked,
-    /// An independently identified notice outside the removal workflow.
-    UnrelatedToRemoval,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NoticeObservation {
-    pub kind: NoticeKind,
-    pub removal_submitted: bool,
-    pub removal_confirmed: bool,
-    pub removal_complete: bool,
-}
+pub use crate::modal::{ModalMeaning, ModalObservation};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BattleObservation {
+    pub ego: crate::combat::EgoEvidence,
+    pub combat: crate::combat::CombatView,
     pub card_choice: bool,
     pub enemy_info: Option<bool>,
     pub declaration_needed: Option<bool>,
@@ -124,6 +79,14 @@ pub enum ResultOutcome {
     Unread,
     Normal,
     Failure,
+}
+
+/// Page 40 keeps the same page number and tap position across both steps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ResultButton {
+    Next,
+    Confirm,
+    Obscured,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -166,8 +129,11 @@ pub struct StorageObservation {
     pub removable: [Option<bool>; 3],
     pub delete_points: [Option<LogicalPoint>; 3],
     pub cultivation_slot: u8,
-    /// After attaching mid-run, the preceding goal receipts may not be available.
-    pub(crate) resumed_without_entry: bool,
+    /// The save exists even though a mental collapse hides its delete button.
+    pub cultivation_collapsed: bool,
+    /// Only the round that entered the run can dispose of its saves.
+    pub(crate) owned_run: bool,
+    pub(crate) required_status: Option<GoalStatus>,
     pub qualified: bool,
     pub save_unqualified_clear: bool,
     pub season_preferences_only: bool,
@@ -197,6 +163,8 @@ pub struct CommonObservation {
     pub required_goal_unavailable: bool,
     pub checkpoint_retry: Option<RuleDecision>,
     pub result: ResultOutcome,
+    pub result_button: Option<ResultButton>,
+    pub settlement_row: Option<u8>,
     pub clinic: ClinicObservation,
     pub extra_reward: ExtraRewardObservation,
     pub storage: StorageObservation,
@@ -210,13 +178,23 @@ pub struct CommonFlow {
     pub cleared: bool,
     pub result: bool,
     pub failed: bool,
-    pub aborted: bool,
+    /// Confirmed return after a withdrawal. A request or a sent click is not a result.
     pub escape_seen: bool,
     pub storage_offered: bool,
+    pub storage_completed: bool,
     pub storage_confirmed: bool,
+    pub storage_result: Option<StorageResult>,
     pub season_stored: bool,
     pub season_returned: bool,
     pub debug_storage_handled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StorageResult {
+    Qualified,
+    Kept,
+    Discarded,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -244,7 +222,11 @@ struct ExtraPayment {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct StorageReturn {
+    qualified: bool,
     disposition: StorageDisposition,
+    // A collapsed slot has no delete button. Keep the observed result separate
+    // from the requested disposition, which still controls treatment and streaks.
+    untreated_collapse: bool,
     tracked: bool,
     season: bool,
     debug_discard: bool,
@@ -268,8 +250,9 @@ impl StorageDeletion {
     fn observe_absence(&mut self, absent: bool, sequence: u64) -> bool {
         use StorageAbsence::*;
         self.absence = match (absent, self.absence) {
+            // Once confirmed, an old warehouse frame must not re-arm this slot.
+            (_, Confirmed) => Confirmed,
             (false, _) => Unseen,
-            (true, Confirmed) => Confirmed,
             // A missing or incomplete frame cannot bridge two readings.
             (true, Seen(previous)) if previous.checked_add(1) == Some(sequence) => Confirmed,
             (true, _) => Seen(sequence),
@@ -281,8 +264,8 @@ impl StorageDeletion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Rollback {
     PopupPreference(Option<PageVisit>),
-    EscapeRequest(bool),
-    Escape(bool),
+    EscapeRequest(bool, Option<&'static str>),
+    Escape(Option<u64>),
     ClinicRequest(bool),
     Clinic(Option<ClinicPayment>),
     ClinicSelection {
@@ -347,7 +330,6 @@ pub struct CommonState {
     pub escape_requested: bool,
     pub expect_opening_card: bool,
     pub clinic_requested: bool,
-    pub removal_receipt_seen: bool,
     pub extra_reward_claimed: bool,
     pub progress_tenths: Option<u16>,
     pub flow: CommonFlow,
@@ -355,6 +337,8 @@ pub struct CommonState {
     screen: Option<(PageId, PageVisit)>,
     linked_page: Option<PageId>,
     entered_at: u64,
+    notice_ready_at: Option<u64>,
+    engraving_close: Option<(PageVisit, u64)>,
     enemy_info_unread: Option<u64>,
     battle_declare_unread: Option<u64>,
     battle_vote: BattleVote,
@@ -362,7 +346,10 @@ pub struct CommonState {
     storage_unread: Option<u64>,
     storage_deletions: [Option<StorageDeletion>; 3],
     popup_preference: Option<PageVisit>,
-    escape_pending: bool,
+    // A deadline suppresses transient in-run echoes. Loading ends the delay,
+    // but only reaching an exit destination proves the withdrawal.
+    escape_pending: Option<u64>,
+    pub(crate) withdrawal_reason: Option<&'static str>,
     allow_treatment: bool,
     clinic_patient: Option<BoardFingerprint>,
     clinic_selection: Option<ClinicSelection>,
@@ -374,7 +361,100 @@ pub struct CommonState {
     rollback: Option<(AttemptId, Rollback)>,
 }
 
+const WITHDRAWAL_ECHO_MS: u64 = 4_000;
+
 impl CommonState {
+    pub(crate) fn withdrawal_wait(
+        &mut self,
+        ctx: &RuleContext,
+        checkpoint: CheckpointObservation,
+    ) -> bool {
+        let frame = ctx.frame;
+        if frame.flags.network_retry {
+            return false;
+        }
+        // A verified final checkpoint can arrive while the escape animation
+        // window is still open. Let the normal settlement rule handle it.
+        if frame.page == PageId::CheckpointNotice
+            && self.flow.boss
+            && matches!(checkpoint, CheckpointObservation::Reached(4..))
+        {
+            self.escape_pending = None;
+            self.escape_requested = false;
+            self.withdrawal_reason = None;
+            return false;
+        }
+        let Some(until) = self.escape_pending else {
+            return false;
+        };
+        if escape_destination(frame.page) {
+            self.escape_pending = None;
+            self.flow.escape_seen = true;
+        } else if frame.indicates_run() {
+            if ctx.now_ms < until {
+                return true;
+            }
+            // Back in the run after the deadline: let fresh evidence drive a retry.
+            self.escape_pending = None;
+        }
+        false
+    }
+
+    pub(crate) fn record_withdrawal_confirm(&mut self, attempt: AttemptId, now_ms: u64) {
+        self.rollback = Some((attempt, Rollback::Escape(self.escape_pending)));
+        self.escape_pending = Some(now_ms.saturating_add(WITHDRAWAL_ECHO_MS));
+    }
+
+    pub(crate) fn withdrawal_loading(&mut self) {
+        if let Some(until) = &mut self.escape_pending {
+            *until = 0;
+        }
+    }
+
+    // A flash can obscure the close prompt without changing the page visit.
+    // Only the close tap observes this delay; receipt collection never does.
+    pub(crate) fn observe_notice_visibility(&mut self, now: u64, frame: FrameSnapshot) {
+        if frame.page != PageId::Notice || !frame.is_complete() || frame.flags.blank_flash {
+            self.notice_ready_at = None;
+        } else {
+            self.notice_ready_at
+                .get_or_insert(now.saturating_add(crate::notice::NOTICE_CLOSE_SETTLE_MS));
+        }
+    }
+
+    pub(crate) fn engraving_received(&mut self, visit: PageVisit, now: u64) {
+        // The engraving text becomes readable before the golden sweep finishes.
+        self.engraving_close = Some((visit, now.saturating_add(600)));
+    }
+
+    pub(crate) fn notice_decision(
+        &self,
+        ctx: &RuleContext,
+        notice: &NoticeObservation,
+        debug: bool,
+    ) -> crate::notice::NoticeDecision {
+        let decision =
+            crate::notice::decide(ctx, notice, self.entered_at, self.notice_ready_at, debug);
+        if self
+            .engraving_close
+            .is_some_and(|(visit, until)| visit == ctx.visit && ctx.now_ms < until)
+            && !matches!(decision, crate::notice::NoticeDecision::CloseInterrupt)
+        {
+            return crate::notice::NoticeDecision::WaitForAnimation;
+        }
+        decision
+    }
+
+    pub(crate) fn popup_preference_set(&self, visit: PageVisit) -> bool {
+        self.popup_preference == Some(visit)
+    }
+
+    pub(crate) fn clinic_modal_unowned(&self, cfg: &CommonConfig) -> bool {
+        cfg.clinic == ClinicMode::Gold
+            && self.linked_page == Some(PageId::Waypoint50)
+            && self.clinic_requested
+            && self.clinic_payment.is_none()
+    }
     pub const fn linked_page(&self) -> Option<PageId> {
         self.linked_page
     }
@@ -389,6 +469,8 @@ impl CommonState {
     pub fn restore_storage_disposition(&mut self, disposition: StorageDisposition) {
         self.storage_return = Some(StorageReturn {
             disposition,
+            untreated_collapse: false,
+            qualified: false,
             tracked: false,
             season: false,
             debug_discard: false,
@@ -453,14 +535,6 @@ impl CommonState {
             }
         }
 
-        if self.escape_pending
-            && page != PageId::Escape
-            && !ctx.frame.flags.network_retry
-            && !is_interrupt_page(page)
-        {
-            self.escape_pending = false;
-            self.flow.escape_seen |= escape_destination(page);
-        }
         if page == PageId::Battle && self.progress_tenths.is_some_and(|progress| progress >= 39) {
             self.flow.boss = true;
         }
@@ -471,7 +545,7 @@ impl CommonState {
         }
         if page == PageId::ExplorationResult
             && obs.result == ResultOutcome::Normal
-            && !self.escape_requested
+            && !self.flow.escape_seen
         {
             self.flow.result = true;
         }
@@ -481,17 +555,30 @@ impl CommonState {
         if page == PageId::SeasonList && self.flow.season_stored && self.flow.result {
             self.flow.season_returned = true;
         }
+        if page == PageId::ClinicReport
+            && let Some(pending) = &mut self.storage_return
+        {
+            pending.untreated_collapse = false;
+        }
         if let Some(pending) = self.storage_return {
-            self.advance_storage(page, pending);
+            self.advance_storage(page, pending, obs.storage.required_status);
         }
     }
 
-    fn advance_storage(&mut self, page: PageId, pending: StorageReturn) {
+    fn advance_storage(
+        &mut self,
+        page: PageId,
+        pending: StorageReturn,
+        required_status: Option<GoalStatus>,
+    ) {
         use PageId::*;
-        if is_interrupt_page(page) || matches!(page, StorageList | CollapseNotice) {
+        if is_interrupt_page(page)
+            || matches!(page, StorageList | CollapseNotice)
+            || self.clinic_requested && matches!(page, Waypoint50 | ClinicReport | Story)
+        {
             return;
         }
-        if self.flow.failed || self.flow.aborted || self.flow.escape_seen || self.escape_requested {
+        if self.flow.failed || self.flow.escape_seen {
             self.storage_return = None;
             return;
         }
@@ -509,9 +596,23 @@ impl CommonState {
             )
         };
         if returned {
+            self.flow.storage_result = match pending.disposition {
+                StorageDisposition::Keep => match required_status {
+                    Some(GoalStatus::Unverified) => None,
+                    Some(GoalStatus::Collected) => Some(StorageResult::Qualified),
+                    None if pending.qualified => Some(StorageResult::Qualified),
+                    _ => Some(StorageResult::Kept),
+                },
+                StorageDisposition::Discard if pending.untreated_collapse => {
+                    Some(StorageResult::Kept)
+                }
+                StorageDisposition::Discard => Some(StorageResult::Discarded),
+                StorageDisposition::Unreadable => None,
+            };
+            self.flow.storage_completed |= pending.disposition != StorageDisposition::Unreadable;
             self.flow.storage_confirmed |= pending.tracked;
             self.flow.season_stored |= pending.season;
-            self.flow.season_returned |= pending.season && page == SeasonList;
+            self.flow.season_returned |= pending.season;
             self.flow.debug_storage_handled |= pending.debug_discard;
         }
         self.storage_return = None;
@@ -541,14 +642,11 @@ impl CommonState {
             EscapeMenu => {
                 self.rollback = Some((
                     intent.attempt,
-                    Rollback::EscapeRequest(self.escape_requested),
+                    Rollback::EscapeRequest(self.escape_requested, self.withdrawal_reason),
                 ));
                 self.escape_requested = true;
             }
-            EscapeConfirm => {
-                self.rollback = Some((intent.attempt, Rollback::Escape(self.escape_pending)));
-                self.escape_pending = true;
-            }
+            EscapeConfirm => self.record_withdrawal_confirm(intent.attempt, ctx.now_ms),
             CollapseTreat => {
                 self.rollback = Some((
                     intent.attempt,
@@ -646,13 +744,19 @@ impl CommonState {
         }
     }
 
-    pub fn record_delivery(&mut self, attempt: AttemptId, report: DeliveryReport) {
+    pub fn record_delivery(&mut self, attempt: AttemptId, report: DeliveryReport, now_ms: u64) {
         if self.rollback.is_some_and(|(owner, _)| owner == attempt) {
             let (_, rollback) = self.rollback.take().expect("matching rollback");
+            if matches!(rollback, Rollback::Escape(_)) && report != DeliveryReport::NotSent {
+                self.escape_pending = Some(now_ms.saturating_add(WITHDRAWAL_ECHO_MS));
+            }
             if report == DeliveryReport::NotSent {
                 match rollback {
                     Rollback::PopupPreference(previous) => self.popup_preference = previous,
-                    Rollback::EscapeRequest(previous) => self.escape_requested = previous,
+                    Rollback::EscapeRequest(previous, reason) => {
+                        self.escape_requested = previous;
+                        self.withdrawal_reason = reason;
+                    }
                     Rollback::Escape(previous) => self.escape_pending = previous,
                     Rollback::ClinicRequest(previous) => self.clinic_requested = previous,
                     Rollback::Clinic(previous) => self.clinic_payment = previous,
@@ -855,7 +959,16 @@ pub(crate) fn decide_common_after_priority(
     let subtype = ctx.frame.subtype.unwrap_or_default();
     let decision = match page {
         Loading | Unknown => RuleDecision::Idle,
-        Confirmation | NetworkDialog => modal(ctx, cfg, obs, state),
+        Confirmation | NetworkDialog => crate::modal::decide(
+            if crate::modal::is_reconnect(ctx) {
+                crate::modal::ModalKind::Reconnect
+            } else {
+                crate::modal::ModalKind::Unknown
+            },
+            ctx,
+            &obs.modal,
+            cfg.reconnect,
+        ),
         Story if subtype == 0 => {
             if !cfg.debug && obs.story_continue && obs.story_safe_retry {
                 tap(StorySafeTap, LogicalPoint::new(1196, 630), Advanced)
@@ -870,7 +983,9 @@ pub(crate) fn decide_common_after_priority(
             Some(StorySide::Right) => tap(StoryContinue, LogicalPoint::new(986, 327), Advanced),
             None => RuleDecision::Idle,
         },
-        Notice | ItemReceipt => notice(ctx, cfg, obs, state),
+        Notice | ItemReceipt => state
+            .notice_decision(ctx, &obs.notice, cfg.debug)
+            .into_rule(),
         Announcement => tap(
             CloseAnnouncement,
             if subtype == 1 {
@@ -890,11 +1005,18 @@ pub(crate) fn decide_common_after_priority(
             escape_missing_opening_card(state);
             if state.escape_requested && subtype == 2 {
                 tap(EscapeMenu, ESCAPE_MENU, Completion::Page(Escape))
+            } else if ctx.now_ms.saturating_sub(state.entered_at) < SETTLEMENT_CONTINUE_SETTLE_MS {
+                RuleDecision::Idle
             } else {
                 tap(SettlementContinue, CONTINUE, Advanced)
             }
         }
         CheckpointNotice => checkpoint(ctx, cfg, obs, state),
+        ExplorationResult
+            if ctx.now_ms.saturating_sub(state.entered_at) < SETTLEMENT_CONTINUE_SETTLE_MS =>
+        {
+            RuleDecision::Idle
+        }
         ExplorationResult => tap(ExplorationResultContinue, CONTINUE, Advanced),
         StorageList => storage(ctx, cfg, obs, state),
         CollapseNotice => {
@@ -927,162 +1049,10 @@ pub(crate) fn decide_common_after_priority(
     Some(decision)
 }
 
-fn modal(
-    ctx: &RuleContext,
-    cfg: &CommonConfig,
-    obs: &CommonObservation,
-    state: &CommonState,
-) -> RuleDecision {
-    use ActionTag::*;
-    let confirmation = ctx.frame.page == PageId::Confirmation;
-    let subtype = ctx.frame.subtype.unwrap_or_default();
-    let reconnect = !confirmation && subtype == 3;
-    if let Some(decision) = &obs.modal.override_decision {
-        return decision.clone();
-    }
-    if !reconnect && obs.modal.manual_season_observation {
-        return hold();
-    }
-    if !reconnect && state.linked_page == Some(PageId::Dice) {
-        return RuleDecision::Idle;
-    }
-    if confirmation && obs.modal.startup_cancel && state.clinic_payment.is_none() {
-        return tap(
-            DismissModal,
-            LogicalPoint::new(435, 454),
-            Completion::Advanced,
-        );
-    }
-    let clinic_context = state.linked_page == Some(PageId::Waypoint50) && state.clinic_requested;
-    if !reconnect
-        && cfg.clinic == ClinicMode::Gold
-        && clinic_context
-        && state.clinic_payment.is_none()
-    {
-        return obs.modal.safe_cancel.map_or(RuleDecision::Idle, |point| {
-            tap(DismissModal, point, Completion::Advanced)
-        });
-    }
-    if reconnect {
-        return if cfg.reconnect {
-            tap(Reconnect, LogicalPoint::new(822, 552), Completion::Advanced)
-        } else {
-            hold()
-        };
-    }
-    if !cfg.debug
-        && confirmation
-        && let Some(point) = obs
-            .modal
-            .free_card_skip_confirm
-            .or(obs.modal.free_equipment_refine_confirm)
-            .or(obs.modal.memory_skip_confirm)
-            .or(obs.modal.reward_memory_limit_confirm)
-            .or(obs.modal.settlement_skip_validation_confirm)
-            .or(obs.modal.removal_skip_confirm)
-    {
-        return tap(DismissModal, point, Completion::Advanced);
-    }
-    if !cfg.debug
-        && !obs.modal.requires_business_owner
-        && let Some(point) = obs.modal.causal_confirm
-    {
-        return tap(DismissModal, point, Completion::Advanced);
-    }
-    if obs.modal.requires_business_owner
-        || !cfg.debug
-            && !obs.modal.ocr_non_crystal_verified
-            && (obs.modal.ocr_meaning.is_some()
-                || obs.modal.ocr_confirm.is_none() && obs.modal.hide_checked.is_none())
-    {
-        let cancel = obs.modal.safe_cancel.or_else(|| {
-            let identified = obs.modal.hide_checked.is_some();
-            match (confirmation, subtype) {
-                (true, _) if identified => Some(LogicalPoint::new(435, 454)),
-                (false, 0) if identified => Some(LogicalPoint::new(435, 483)),
-                (false, 1) if identified => Some(LogicalPoint::new(435, 496)),
-                (false, 2) => Some(LogicalPoint::new(435, 514)),
-                _ => None,
-            }
-        });
-        return cancel.map_or(RuleDecision::Idle, |point| {
-            tap(DismissModal, point, Completion::Advanced)
-        });
-    }
-    let (checkbox, confirm) = if confirmation {
-        (
-            Some(LogicalPoint::new(540, 383)),
-            LogicalPoint::new(843, 454),
-        )
-    } else {
-        match subtype {
-            0 => (
-                Some(LogicalPoint::new(540, 405)),
-                LogicalPoint::new(843, 483),
-            ),
-            1 => (
-                Some(LogicalPoint::new(570, 420)),
-                LogicalPoint::new(843, 496),
-            ),
-            2 => (None, LogicalPoint::new(843, 514)),
-            _ => return RuleDecision::Idle,
-        }
-    };
-    if let Some(point) = checkbox {
-        match obs.modal.hide_checked {
-            None if cfg.debug || obs.modal.ocr_confirm.is_none() => return RuleDecision::Idle,
-            Some(false) if state.popup_preference != Some(ctx.visit) => {
-                return tap(PopupPreference, point, Completion::SamePage);
-            }
-            _ => {}
-        }
-    }
-    let confirm = if cfg.debug {
-        confirm
-    } else {
-        obs.modal.ocr_confirm.unwrap_or(confirm)
-    };
-    tap(DismissModal, confirm, Completion::Advanced)
-}
-
-fn notice(
-    ctx: &RuleContext,
-    cfg: &CommonConfig,
-    obs: &CommonObservation,
-    state: &mut CommonState,
-) -> RuleDecision {
-    if obs.notice.removal_submitted
-        && !obs.notice.removal_confirmed
-        && matches!(
-            obs.notice.kind,
-            NoticeKind::Other | NoticeKind::CardFlashResult
-        )
-    {
-        if obs.notice.removal_complete {
-            state.removal_receipt_seen = true;
-        } else if cfg.debug || ctx.now_ms.saturating_sub(state.entered_at) < 3000 {
-            return RuleDecision::Idle;
-        }
-    }
-    // These banners are recognizable before the game accepts the close tap.
-    if ctx.frame.page == PageId::Notice
-        && (obs.notice.kind == NoticeKind::CardFlashResult
-            || ctx.frame.subtype == Some(0) && obs.notice.kind == NoticeKind::Other)
-        && ctx.now_ms.saturating_sub(state.entered_at) < NOTICE_CLOSE_SETTLE_MS
-    {
-        return RuleDecision::Idle;
-    }
-    let point = match obs.notice.kind {
-        NoticeKind::ExplorationRecordUnlocked => LogicalPoint::new(640, 675),
-        NoticeKind::DifficultyUnlocked => LogicalPoint::new(411, 79),
-        _ => LogicalPoint::new(695, 674),
-    };
-    tap(ActionTag::CloseNotice, point, Completion::Advanced)
-}
-
 fn escape_missing_opening_card(state: &mut CommonState) {
     if state.expect_opening_card {
         state.escape_requested = true;
+        state.withdrawal_reason = Some("开局未取得指定中立卡");
         state.expect_opening_card = false;
     }
 }
@@ -1168,6 +1138,7 @@ fn checkpoint(
                     return recover();
                 }
                 state.escape_requested = true;
+                state.withdrawal_reason = Some("检查点进度未读清");
             }
             CheckpointObservation::Reached(value) => {
                 progress = Some(value);
@@ -1179,6 +1150,13 @@ fn checkpoint(
                     state.flow.cleared = true;
                 }
                 if let CheckpointEnd::AtTenths(end) = cfg.checkpoint_end {
+                    state.withdrawal_reason = if state.highest_checkpoint_tenths >= end {
+                        Some("检查点达限")
+                    } else if obs.required_goal_unavailable {
+                        Some("必达目标已无法取得")
+                    } else {
+                        None
+                    };
                     state.escape_requested =
                         state.highest_checkpoint_tenths >= end || obs.required_goal_unavailable;
                 }
@@ -1362,7 +1340,11 @@ fn clinic_room(
         );
     }
     match obs.clinic.consultation_available {
-        Some(true) => tap(Navigate, LogicalPoint::new(1100, 664), Completion::Departed),
+        Some(true) => tap(
+            ClinicConsult,
+            LogicalPoint::new(1100, 664),
+            Completion::Departed,
+        ),
         Some(false) => back(),
         None => RuleDecision::Idle,
     }
@@ -1401,6 +1383,11 @@ fn storage(
     state: &mut CommonState,
 ) -> RuleDecision {
     let mut evidence = obs.storage;
+    if !evidence.owned_run {
+        // Attaching at the warehouse grants neither deletion rights nor save credit.
+        state.storage_offer = None;
+        return tap(ActionTag::StorageContinue, CONTINUE, Completion::Advanced);
+    }
     let cultivation = usize::from(evidence.cultivation_slot);
     if cfg.debug && cultivation >= evidence.removable.len() {
         return hold();
@@ -1409,16 +1396,15 @@ fn storage(
     let qualified = evidence.qualified;
     let save_unqualified = cfg.save_cleared_runs || evidence.save_unqualified_clear;
     let clear = flow.boss && flow.cleared;
-    let failed_or_aborted =
-        flow.failed || flow.aborted || flow.escape_seen || state.escape_requested;
+    let failed_or_aborted = flow.failed || flow.escape_seen;
     let keep = !failed_or_aborted
         && (qualified
+            || evidence.required_status == Some(GoalStatus::Unverified)
             || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
-    let preserve = keep || !cfg.debug && !failed_or_aborted && evidence.resumed_without_entry;
     // Without a verified cultivation index, no row may be assumed safe to delete.
     let can_delete = cultivation < evidence.removable.len() && !ctx.has_suspended;
     for (slot, removable) in evidence.removable.iter_mut().enumerate() {
-        if preserve && slot == cultivation {
+        if keep && slot == cultivation {
             continue;
         }
         if let Some(deletion) = &mut state.storage_deletions[slot] {
@@ -1441,6 +1427,9 @@ fn storage(
             && *removable == Some(true)
             && let Some(point) = evidence.delete_points[slot]
         {
+            if ctx.now_ms.saturating_sub(state.entered_at) < STORAGE_DELETE_SETTLE_MS {
+                return RuleDecision::Idle;
+            }
             return tap(ActionTag::StorageDelete, point, Completion::SamePage);
         }
     }
@@ -1449,21 +1438,28 @@ fn storage(
         let target = evidence.removable.get(cultivation).copied().flatten();
         let uncertain = cultivation >= evidence.removable.len()
             || evidence.removable.iter().enumerate().any(|(slot, ready)| {
-                if preserve && slot == cultivation {
+                if keep && slot == cultivation {
                     ready.is_none()
                 } else {
                     *ready != Some(false)
                 }
             });
-        if uncertain && !(keep && qualified) {
-            let since = *state.storage_unread.get_or_insert(ctx.now_ms);
-            if ctx.now_ms.saturating_sub(since) < 3000 {
+        if uncertain {
+            let (since, limit) = if keep && qualified {
+                (state.entered_at, STORAGE_DELETE_SETTLE_MS)
+            } else {
+                (
+                    *state.storage_unread.get_or_insert(ctx.now_ms),
+                    STORAGE_DELETE_WAIT_MS,
+                )
+            };
+            if ctx.now_ms.saturating_sub(since) < limit {
                 return RuleDecision::Idle;
             }
         }
-        disposition = if keep && target == Some(true) {
+        disposition = if keep && (target == Some(true) || evidence.cultivation_collapsed) {
             StorageDisposition::Keep
-        } else if uncertain || preserve && !keep && target == Some(true) {
+        } else if uncertain {
             StorageDisposition::Unreadable
         } else {
             StorageDisposition::Discard
@@ -1472,6 +1468,7 @@ fn storage(
         for (slot, removable) in evidence.removable.into_iter().enumerate() {
             if slot == cultivation && keep {
                 disposition = match removable {
+                    _ if evidence.cultivation_collapsed => StorageDisposition::Keep,
                     Some(true) => StorageDisposition::Keep,
                     Some(false) => StorageDisposition::Discard,
                     None => {
@@ -1499,6 +1496,8 @@ fn storage(
             || evidence.season_preferences_only);
     state.storage_offer = Some(StorageReturn {
         disposition,
+        untreated_collapse: evidence.cultivation_collapsed,
+        qualified,
         tracked,
         season: evidence.season_return,
         debug_discard: disposition == StorageDisposition::Discard && evidence.debug_discard,

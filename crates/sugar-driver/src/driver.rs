@@ -102,6 +102,8 @@ pub struct Swipe<'a> {
 /// A live backend must enforce the same deadline in its transport and release an interrupted
 /// contact. A detached, blocking FFI call cannot meet this contract.
 pub trait DeviceDriver: Send {
+    /// Capture and touch use the same emulator IPC, independently of ADB.
+    const IPC_TOUCH: bool = false;
     fn capture_rgba(&mut self) -> Operation<'_, RgbaFrame>;
     fn tap<'a>(&'a mut self, point: Point, delivery: &'a Delivery) -> Operation<'a, ()>;
     fn swipe_with_hold<'a>(
