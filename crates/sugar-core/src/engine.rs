@@ -1689,6 +1689,10 @@ impl Engine {
             }
         };
         if !allowed {
+            if spec.tag == ActionTag::DesireReturn {
+                // Let the offer rule refresh or skip on the next observation of this visit.
+                self.last_exhausted = Some((spec.tag, self.visit));
+            }
             // The current frame has passed the gateway again after the last tap's deadline.
             // Use the existing single Back and bounded exit check, never replay a purchase.
             if matches!(
@@ -1783,11 +1787,16 @@ impl Engine {
         {
             self.pending = None;
         }
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.transaction.is_some() && p.deadline.elapsed(self.now))
-            && let Some(pending) = self.pending.take()
+        if self.pending.as_ref().is_some_and(|p| {
+            // Event equipment can fade through Loading before settlement.
+            // Keep the direct transition eligible until the first confirmed
+            // page or the existing receipt deadline. Loading alone pays nothing.
+            let fitting = p.action == ActionTag::FreeRewardConfirm
+                && p.origin.page == PageId::EquipmentRecipient
+                && p.delivery == DeliveryState::Sent
+                && self.now < p.result_until;
+            p.transaction.is_some() && p.deadline.elapsed(self.now) && !fitting
+        }) && let Some(pending) = self.pending.take()
         {
             self.release_input(pending, true);
         }

@@ -150,6 +150,59 @@ fn send_assignment(
 }
 
 #[test]
+fn free_gear_survives_the_event_loading_transition_only_until_a_real_result() {
+    // S3 frames 7574–7627: confirmation, fade, loading, then settlement.
+    for case in ["settled", "cancelled", "uncertain", "expired", "notice"] {
+        let mut round = game(false);
+        let report = if case == "uncertain" {
+            DeliveryReport::DeliveryUnknown
+        } else {
+            DeliveryReport::Sent
+        };
+        let tx = send_assignment(&mut round, 0, view(BEST, EngravingRead::Blank), report);
+        if case == "cancelled" {
+            round.control(1150, EngineEvent::VerifiedCancel(tx));
+        }
+        let obs = RoundObservation::default();
+        for t in (1820..5480).step_by(105) {
+            let s = round.on_frame(t, FrameSnapshot::unknown(t + 1, None), &obs);
+            assert!(!matches!(s.engine, EngineStep::Act(_)));
+        }
+        for t in [5490, 5595, 5700] {
+            step(&mut round, t, PageId::Loading, &obs, DeliveryReport::Sent);
+            assert!(round.goals.worn_gear(SLOT).is_none());
+        }
+        if case == "notice" {
+            for t in [5900, 6150] {
+                step(&mut round, t, PageId::Notice, &obs, DeliveryReport::Sent);
+            }
+        }
+        let at = if case == "expired" { 11500 } else { 6954 };
+        for t in [at, at + 105, at + 210] {
+            step(
+                &mut round,
+                t,
+                PageId::Settlement,
+                &obs,
+                DeliveryReport::Sent,
+            );
+        }
+        assert_eq!(
+            round.goals.worn_gear(SLOT).is_some(),
+            case == "settled",
+            "{case}"
+        );
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Gear(SLOT), &BEST.into()),
+            u32::from(case == "settled"),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn delayed_free_gear_receipt_does_not_need_input_ownership() {
     for page in [PageId::Notice, PageId::ItemReceipt] {
         let mut round = game(false);

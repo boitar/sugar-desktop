@@ -2447,6 +2447,123 @@ fn named_s4_shop_uses_confirmed_level_and_withdraws_route_weight_only_on_return(
     }
 }
 
+fn manifest_back_sequence(
+    sent_before_change: usize,
+    destination: Option<PageId>,
+    can_refresh: bool,
+) {
+    use sugar_core::season_s4::{DesireCard, DesireKind, DesireStage, DesireTarget};
+    use sugar_core::seasons::Season;
+    let mut cfg = RoundConfig::default();
+    cfg.season.season = Season::S4;
+    cfg.season.farming = true;
+    cfg.season.s4.actor = Some(GoalActor::Top);
+    cfg.season.s4.target = DesireTarget::Types(vec![DesireKind::Possession]);
+    let mut round = run(cfg, vec![]);
+    let mut board = RoundObservation::default();
+    let s4 = &mut board.season.s4;
+    s4.stage = Some(DesireStage::Manifest);
+    s4.cards = ["服从烙印", "统统归我", "黄金之巢"].map(|name| {
+        Some(DesireCard {
+            name: Some(name.into()),
+            kind: Some(if name == "服从烙印" {
+                DesireKind::Control
+            } else {
+                DesireKind::Possession
+            }),
+            ..Default::default()
+        })
+    });
+    let mut selected = board.clone();
+    selected.season.s4.highlighted = [Some(false), Some(true), Some(false)];
+    selected.season.s4.confirm_ready = Some(true);
+    let mut blocked = RoundObservation::default();
+    let s4 = &mut blocked.season.s4;
+    s4.stage = Some(DesireStage::Offer);
+    s4.cards[0] = board.season.s4.cards[1].clone();
+    s4.actor_available = [Some(false), Some(false), Some(true)];
+    s4.actor_selected = s4.actor_available;
+    s4.back_ready = true;
+    s4.skip_ready = true;
+    s4.refresh[0].available = Some(can_refresh);
+    s4.refresh[0].counter = Some(sugar_core::BoardFingerprint(123));
+    let other = RoundObservation::default();
+    let mut actions = Vec::new();
+    let mut returns = 0;
+    for seq in 1..=42 {
+        let mut page = PageId::DesireReward;
+        let view = match actions.len() {
+            0 => &board,
+            1 => &selected,
+            _ if returns < sent_before_change => &blocked,
+            _ => match destination {
+                Some(PageId::DesireReward) => &board,
+                Some(next) => {
+                    page = next;
+                    &other
+                }
+                None => &blocked,
+            },
+        };
+        let at = seq * 250;
+        let mut snapshot = frame(seq, page, None);
+        snapshot.board = view.season.s4.source_board();
+        match round.on_frame(at, snapshot, view).engine {
+            EngineStep::Act(intent) => {
+                sent(&mut round, at + 1, &intent);
+                actions.push((intent.action, intent.input));
+                if intent.action == ActionTag::DesireReturn {
+                    returns += 1;
+                } else if actions.len() > 2 {
+                    break;
+                }
+            }
+            EngineStep::Wait(_) => {}
+            step => panic!("unexpected {step:?}, actions {actions:?}"),
+        }
+    }
+    let mut expected = vec![
+        (ActionTag::DesireActor, [650, 339]),
+        (ActionTag::DesireConfirm, [1130, 669]),
+    ];
+    expected.extend(vec![
+        (ActionTag::DesireReturn, [100, 669]);
+        sent_before_change
+    ]);
+    match destination {
+        Some(PageId::DesireReward) => expected.push((ActionTag::DesireActor, [1000, 339])),
+        Some(_) => {}
+        None if can_refresh => expected.push((ActionTag::Navigate, [660, 670])),
+        None => expected.push((ActionTag::DesireLeave, [915, 669])),
+    }
+    assert_eq!(
+        actions,
+        expected
+            .into_iter()
+            .map(|(tag, point)| (tag, InputCommand::Tap(LogicalPoint(point))))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn manifest_back_returns_to_the_other_material() {
+    manifest_back_sequence(1, Some(PageId::DesireReward), false);
+}
+#[test]
+fn manifest_back_retries_one_swallowed_tap() {
+    manifest_back_sequence(2, Some(PageId::DesireReward), false);
+}
+#[test]
+fn manifest_back_exhaustion_uses_refresh_or_skip() {
+    for can_refresh in [false, true] {
+        manifest_back_sequence(2, None, can_refresh);
+    }
+}
+#[test]
+fn manifest_back_does_not_follow_a_page_change() {
+    manifest_back_sequence(1, Some(PageId::Route), false);
+}
+
 #[test]
 fn e05_free_desire_keeps_unread_levels_separate_from_a_verified_miss() {
     use sugar_core::season_s4::{DesireCard, DesireKind, DesireStage, DesireTarget};

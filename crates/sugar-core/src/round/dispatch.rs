@@ -722,6 +722,9 @@ impl ConfirmedRound<'_> {
         }
         route.event.neutral_opening = self.rewards.cards.opening_card_rarity();
         let mut season = original.season.clone();
+        if input.last_exhausted == Some((ActionTag::DesireReturn, context.visit)) {
+            season.s4.back_ready = false;
+        }
         season.floor = season.floor.max(self.routes.map.progress);
         if let Some((visit, reward)) = self.routes.events.take_waypoint() {
             season.s3.waypoint_started = Some(visit.0);
@@ -791,6 +794,16 @@ impl ConfirmedRound<'_> {
             common.checkpoint_retry = Some(opening_escape());
         }
         self.season.observe(context, season_config, &season);
+        if season_config.season == Season::S4
+            && frame.page == PageId::CardRecipient
+            && frame.subtype == Some(2)
+            && let Some(actor) = season_config.s4.actor
+            && let Some(name) = &original.recipient.desire_title
+        {
+            self.season
+                .s4
+                .note_recipient(actor, name, original.recipient.desire_available);
+        }
         (season, watch_octopus, octopus_exit)
     }
 

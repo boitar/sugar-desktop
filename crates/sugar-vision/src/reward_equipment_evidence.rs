@@ -743,6 +743,20 @@ fn card_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
     }))
 }
 
+// The slot icon is downscaled. A single full-size pixel can hit an outline
+// instead of the blended colour visible on fine details such as the crown.
+fn shop_art_sample(pixels: Pixels<'_>, x: i32, y: i32) -> Option<[u8; 3]> {
+    let mut sum = [0u16; 3];
+    for row in y - 1..=y + 1 {
+        for col in x - 1..=x + 1 {
+            for (total, channel) in sum.iter_mut().zip(pixels.absolute(col, row)?) {
+                *total += u16::from(channel);
+            }
+        }
+    }
+    Some(sum.map(|channel| (channel / 9) as u8))
+}
+
 fn read_shop_wear(
     pixels: Pixels<'_>,
     assets: &Assets,
@@ -788,7 +802,7 @@ fn read_shop_wear(
     for dy in -4..=4 {
         for dx in -4..=4 {
             let (Some(a), Some(b)) = (
-                pixels.absolute(150 + dx * 9, 376 + dy * 9),
+                shop_art_sample(pixels, 150 + dx * 9, 376 + dy * 9),
                 pixels.absolute(x + dx * 5, y + dy * 5),
             ) else {
                 return;

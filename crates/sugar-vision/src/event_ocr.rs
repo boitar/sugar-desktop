@@ -390,7 +390,7 @@ impl EventOcrCatalog {
             })
         };
         let exact = exact_board(objects, full);
-        let verified = if let Some(bound) = s4_text_variant(&panels)
+        let verified = if let Some(bound) = text_variant(&panels)
             && match_title(&bound.event)
             && exact.as_ref().is_none_or(|other| other == &bound)
             && labels_match(catalog, &bound, &panels)
@@ -888,10 +888,16 @@ fn reflection_reward(first: &PanelText) -> Option<DesireKind> {
     DesireKind::from_catalog(kind.strip_suffix("卡牌")?)
 }
 
-// The single molt continuation omits the normal branches. The manuscript
-// note branch was previously available only in the collection index.
-fn s4_text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
+// Reward text can distinguish boards with identical labels. The caller
+// still verifies the title, labels and any exact board match.
+fn text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
     let (stage, slots): (&str, &[u8]) = match panels {
+        // 野兽的踪迹: 10c has a legendary reward, not the rare-to-legendary pool.
+        [Some(tracks), Some(ship)]
+            if tracks.body == "随机1张卡牌闪光" && ship.body == "随机获得稀有~传说装备" =>
+        {
+            ("uk_905_s02_10a", &[1, 2])
+        }
         [Some(molt)] if molt.body == "赋予1张所选卡牌维托尔闪光" => {
             ("uk_403_s01_99a", &[3])
         }
@@ -1367,6 +1373,25 @@ fn option_label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beast_tracks_needs_both_reward_lines_to_disambiguate() {
+        let panel = |body: &str| {
+            Some(PanelText {
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        let tracks = || panel("随机1张卡牌闪光");
+        let ship = || panel("随机获得稀有~传说装备");
+        assert_eq!(
+            text_variant(&[tracks(), ship()]).unwrap().event,
+            "uk_905_s02_10a"
+        );
+        assert!(text_variant(&[tracks(), panel("随机获得传说装备")]).is_none());
+        assert!(text_variant(&[None, ship()]).is_none());
+        assert!(text_variant(&[tracks(), None]).is_none());
+    }
 
     #[test]
     fn reflection_is_recognized_by_rewards_without_a_reference_image() {

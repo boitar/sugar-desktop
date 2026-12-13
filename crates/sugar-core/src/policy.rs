@@ -211,7 +211,7 @@ actions! {
     FlashListRecovery=>STATE_RETRY, BorrowedFlashSkip=>STATE_RETRY,
     ClinicCancel=>dismiss(PROTECTED_DIALOG,&[PageId::Clinic]),
     DesireReceiptClose=>dismiss(ActionPolicy {timeout_ms:1500,retry:RetryPolicy::Limited(2),..TRACKED},&[PageId::Notice,PageId::ItemReceipt,PageId::DesireReward]), DesireInheritSkip=>STATE_RETRY,
-    DesireLeave=>STATE_RETRY, DesireConfirm=>STATE_RETRY, DesireActor=>STATE_RETRY,
+    DesireReturn=>STATE_RETRY, DesireLeave=>STATE_RETRY, DesireConfirm=>STATE_RETRY, DesireActor=>STATE_RETRY,
     DismissModal=>dismiss(NAV,&[PageId::Confirmation,PageId::NetworkDialog]),
     PopupPreference=>dismiss(STATE,&[PageId::Confirmation,PageId::NetworkDialog]),
     ClinicOpen=>NAV, ClinicSelectPatient=>STATE_RETRY, BattleCardChoice=>STATE_RETRY,

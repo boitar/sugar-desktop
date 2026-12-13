@@ -456,6 +456,9 @@ impl Recognizer<'_> {
             && result.frame.markers.get("networkRetry") != Some(&Value::Bool(true))
         {
             let pixels = self.rule_pixels(image, result);
+            if page == PageId::Safety && out.route.safety.meditation_allowed {
+                out.route.safety.meditation_allowed = !service_price_red(pixels, 1040, 436, 64);
+            }
             if config.locale.as_deref() != Some("zh-TW") {
                 if page == PageId::SeasonList
                     && let Some(provider) =
@@ -851,8 +854,9 @@ impl Recognizer<'_> {
             Some(PageId::Battle) => {
                 common.battle.card_choice = flag("battleCardChoice");
                 common.battle.enemy_info = Some(marker("enemyInfoWeakspotLive", 145, false));
-                common.battle.declaration_sample =
-                    eval.probe("判据_战斗需宣战", &[]).map(|value| value == 1);
+                common.battle.declaration_sample = eval
+                    .probe("判据_战斗需宣战", &[])
+                    .map(|value| value == 1 && declaration_caption(pixels));
             }
             Some(PageId::Waypoint50) => {
                 common.clinic.patient_present = eval
@@ -891,6 +895,7 @@ impl Recognizer<'_> {
             }
             Some(PageId::Shop) => {
                 let shelf = &mut out.route.shop;
+                shelf.removal_unavailable = service_price_red(pixels, 914, 218, 46);
                 for (index, [x, y]) in [[160, 231], [140, 481], [128, 731], [140, 981], [160, 1231]]
                     .into_iter()
                     .enumerate()
@@ -1057,6 +1062,25 @@ impl Recognizer<'_> {
     }
 }
 
+// Attack cards can put the same crossed swords under the declaration probe.
+// Both halves of the actual button have white lettering on a dark plate.
+fn declaration_caption(pixels: Pixels<'_>) -> bool {
+    [608, 656].into_iter().all(|left| {
+        let mut ink = 0;
+        let mut dark = 0;
+        for y in (578..602).step_by(3) {
+            for x in (left..left + 48).step_by(3) {
+                let Some([r, g, b]) = pixels.absolute(x, y) else {
+                    return false;
+                };
+                ink += usize::from(r.min(g).min(b) >= 208);
+                dark += usize::from(r.max(g).max(b) < 128);
+            }
+        }
+        ink >= 8 && dark >= 24
+    })
+}
+
 // A collapsed save has a pink slashed circle instead of the normal points
 // label. Its action column is absent, just like an empty slot.
 fn storage_collapse_visible(pixels: Pixels<'_>, LogicalPoint([x, y]): LogicalPoint) -> bool {
@@ -1144,6 +1168,18 @@ fn settlement_row(pixels: Pixels<'_>) -> Option<u8> {
     }
     let mut rows = (0u8..5).filter(|row| {
         let y = 160 + 84 * i32::from(*row);
+        // A selected equipment row expands on both sides like the blue
+        // shard row, but only its gold outline persists between pulses.
+        if [927, 1264].iter().all(|&x| {
+            pixels
+                .absolute(x, y)
+                .is_some_and(|[r, g, b]| r >= 200 && g >= 100 && r > g && g.saturating_sub(b) >= 65)
+        }) && pixels
+            .absolute(1232, y)
+            .is_some_and(|rgb| rgb.into_iter().all(|v| v >= 200))
+        {
+            return true;
+        }
         [948, 967, 993].iter().all(|&x| {
             pixels
                 .absolute(x, y)
@@ -1373,6 +1409,21 @@ fn shop_engraving(
         }
         _ => (Match::Unread, None),
     }
+}
+
+// Unaffordable services show crimson digits. Require several strokes across
+// the price so the edge of the red credit icon alone cannot disable a service.
+fn service_price_red(pixels: Pixels<'_>, x: i32, y: i32, width: i32) -> bool {
+    let red = |col, row| {
+        pixels.absolute(col, row).is_some_and(|rgb| {
+            let [r, g, b] = rgb.map(i16::from);
+            r > 155 && r - g > 90 && r - b > 65 && b - g > 12
+        })
+    };
+    (x..x + width)
+        .filter(|&col| (y..y + 25).filter(|&row| red(col, row)).count() >= 2)
+        .count()
+        >= 12
 }
 
 fn shop_credit_rect(pixels: Pixels<'_>) -> Rect {

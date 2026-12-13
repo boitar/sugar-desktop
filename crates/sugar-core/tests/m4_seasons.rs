@@ -1303,6 +1303,72 @@ fn f03_offer() -> (SeasonConfig, SeasonEvidence) {
 }
 
 #[test]
+fn s4_manifest_rejections_are_local_and_only_follow_a_verified_return() {
+    let (mut cfg, mut board) = f03_offer();
+    cfg.s4.target = DesireTarget::Types(vec![DesireKind::Possession]);
+    board.s4.stage = Some(DesireStage::Manifest);
+    board.s4.cards = [
+        Some(desire_card(DesireKind::Control)),
+        Some(DesireCard {
+            name: Some("统统归我".into()),
+            ..desire_card(DesireKind::Possession)
+        }),
+        Some(DesireCard {
+            name: Some("黄金之巢".into()),
+            ..desire_card(DesireKind::Possession)
+        }),
+    ];
+    for r in &mut board.s4.refresh {
+        r.available = Some(false);
+    }
+    let mut offer = board.clone();
+    offer.s4.stage = Some(DesireStage::Offer);
+    offer.s4.actor_available = [Some(false), Some(false), Some(true)];
+    offer.s4.actor_selected = offer.s4.actor_available;
+    offer.s4.back_ready = true;
+    let mut state = SeasonState::default();
+    for (slot, at, point) in [(1, 0, "650,339"), (2, 1200, "1000,339")] {
+        board.s4.highlighted = [Some(false); 3];
+        assert_eq!(f03_step(&mut state, &cfg, &board, at), point);
+        board.s4.highlighted[slot] = Some(true);
+        assert_eq!(f03_step(&mut state, &cfg, &board, at + 200), "1130,669");
+        offer.s4.cards = [board.s4.cards[slot].clone(), None, None];
+        let mut no_back = offer.clone();
+        no_back.s4.back_ready = false;
+        assert_eq!(
+            f03_step(&mut state.clone(), &cfg, &no_back, at + 400),
+            "915,669"
+        );
+        let mut unread = offer.clone();
+        unread.s4.actor_available = [None; 3];
+        assert_eq!(
+            f03_step(&mut state.clone(), &cfg, &unread, at + 400),
+            "idle"
+        );
+        let mut other = offer.clone();
+        other.s4.cards[0] = board.s4.cards[3 - slot].clone();
+        assert_eq!(
+            f03_step(&mut state.clone(), &cfg, &other, at + 400),
+            "915,669"
+        );
+        assert_eq!(f03_step(&mut state, &cfg, &offer, at + 400), "100,669");
+    }
+    assert_eq!(f03_step(&mut state.clone(), &cfg, &board, 2400), "915,669");
+    let mut fresh = state.clone();
+    fresh.observe(
+        &context(PageId::Route, 2401, 2400),
+        &cfg,
+        &SeasonEvidence::default(),
+    );
+    assert_eq!(f03_step(&mut fresh, &cfg, &board, 2600), "650,339");
+    board.s4.refresh[1].available = Some(true);
+    assert_eq!(f03_step(&mut state, &cfg, &board, 2500), "650,580");
+    board.s4.cards[1].as_mut().unwrap().title = Some(BoardFingerprint(11));
+    assert_eq!(f03_step(&mut state, &cfg, &board, 3200), "idle");
+    assert_eq!(f03_step(&mut state, &cfg, &board, 3400), "650,339");
+}
+
+#[test]
 fn f03_free_name_appears_after_matching_tag_before_refresh() {
     let (cfg, mut ev) = f03_offer();
     let mut state = SeasonState::default();

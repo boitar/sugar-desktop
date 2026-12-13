@@ -224,6 +224,7 @@ fn action_label(action: ActionTag) -> &'static str {
         ClinicCancel => "取消金币治疗",
         DesireReceiptClose => "关闭欲望卡领取提示",
         DesireInheritSkip => "跳过欲望卡继承",
+        DesireReturn => "返回改选欲望卡",
         DesireLeave => "离开欲望奖励",
         DesireConfirm => "确认欲望卡",
         DesireActor => "选择欲望卡角色",

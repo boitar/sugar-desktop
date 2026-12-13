@@ -142,6 +142,7 @@ pub struct S4Evidence {
     pub molt_badge: bool,
     pub confirm_ready: Option<bool>,
     pub close_ready: bool,
+    pub back_ready: bool,
     pub skip_ready: bool,
     pub skip_obscured: bool,
     pub actor_available: [Option<bool>; 3],
@@ -200,6 +201,10 @@ struct Settling {
 #[derive(Clone, Debug, Default)]
 pub struct S4 {
     stage: Option<DesireStage>,
+    // Allocation screens are the only source of compatibility hints for this run.
+    eligible: Vec<(GoalActor, GoalName)>,
+    rejected: [Option<GoalName>; 3],
+    from_manifest: Option<(usize, GoalName)>,
     choice: Option<Choice>,
     claim: Option<Claim>,
     worn: Option<DesireCard>,
@@ -215,6 +220,29 @@ pub struct S4 {
 }
 
 impl S4 {
+    pub(crate) fn note_recipient(
+        &mut self,
+        actor: GoalActor,
+        name: &GoalName,
+        available: [Option<bool>; 3],
+    ) {
+        let slot = actor_index(actor);
+        if available[slot] == Some(true) {
+            if !self.known_recipient(actor, Some(name)) {
+                self.eligible.push((actor, name.clone()));
+            }
+        } else if available[slot] == Some(false) && available.contains(&Some(true)) {
+            self.eligible
+                .retain(|(who, card)| *who != actor || card != name);
+        }
+    }
+
+    fn known_recipient(&self, actor: GoalActor, name: Option<&GoalName>) -> bool {
+        self.eligible
+            .iter()
+            .any(|(who, card)| *who == actor && Some(card) == name)
+    }
+
     pub fn observe(&mut self, ctx: &RuleContext, ev: &SeasonEvidence) {
         if ctx.frame.page == PageId::Event {
             return;
@@ -227,6 +255,20 @@ impl S4 {
             return;
         }
         if ev.s4.stage.is_some() && ev.s4.stage != self.stage {
+            use DesireStage::{Manifest, Offer};
+            match (self.stage, ev.s4.stage) {
+                (Some(Manifest), Some(Offer)) if self.claim.is_some() => {
+                    self.from_manifest = self
+                        .choice
+                        .as_ref()
+                        .and_then(|choice| Some((choice.slot, choice.card.name.clone()?)));
+                }
+                (Some(Offer), Some(Manifest)) => self.from_manifest = None,
+                _ => {
+                    self.from_manifest = None;
+                    self.rejected = Default::default();
+                }
+            }
             self.stage = ev.s4.stage;
             self.choice = None;
             self.unread = None;
@@ -243,6 +285,8 @@ impl S4 {
 
     fn clear_offer(&mut self) {
         self.stage = None;
+        self.from_manifest = None;
+        self.rejected = Default::default();
         self.choice = None;
         self.claim = None;
         self.unread = None;
@@ -559,6 +603,23 @@ impl S4 {
             return self.leave(ctx, cfg, ev, DesireStage::Offer);
         }
         self.unread = None;
+        if let Some(name) = &card.name {
+            self.note_recipient(actor, name, ev.actor_available);
+            if ev.actor_available[index] == Some(false)
+                && ev.actor_available.contains(&Some(true))
+                && ev.actor_selected[index] != Some(true)
+                && ev.back_ready
+                && let Some((slot, chosen)) = &self.from_manifest
+                && chosen == name
+            {
+                self.rejected[*slot] = Some(name.clone());
+                return tap(
+                    ActionTag::DesireReturn,
+                    [100, 669],
+                    Completion::OneOf(AFTER_OFFER),
+                );
+            }
+        }
         if ev.actor_available[index] != Some(true) {
             return self.next_offer(ctx, cfg, ev, DesireStage::Offer, &[0]);
         }
@@ -645,6 +706,14 @@ impl S4 {
             .iter()
             .enumerate()
             .filter_map(|(index, card)| {
+                if let Some(rejected) = &self.rejected[index]
+                    && card
+                        .as_ref()
+                        .and_then(|c| c.name.as_ref())
+                        .is_none_or(|name| name == rejected)
+                {
+                    return None;
+                }
                 let accepted = self.accepts(&cfg.s4.target, card.as_ref(), DesireStage::Manifest);
                 unread |= accepted.is_none();
                 accepted?.then_some((index, card.as_ref()?))
@@ -658,7 +727,11 @@ impl S4 {
                     } => card.name.as_ref() == Some(name),
                     _ => false,
                 };
-                (!exact, *number)
+                (
+                    !exact,
+                    !self.known_recipient(actor, card.name.as_ref()),
+                    *number,
+                )
             });
         if let Some((slot, card)) = selected {
             self.choice = Some(Choice {
@@ -1024,6 +1097,9 @@ impl S4 {
                 .is_some_and(|(now, before)| now != before);
             if after.available == Some(false) || counter || shifted {
                 self.refresh = None;
+                if view.stage == Some(DesireStage::Manifest) && (counter || shifted) {
+                    self.rejected[pending.slot] = None;
+                }
                 self.misses[pending.slot] = 0;
                 self.unread = None;
                 self.refresh_unread = None;

@@ -19,6 +19,17 @@
 
 每次更新，在 `版本更新说明.txt` 顶部加上版本、日期和玩家能感受到的功能变化与修复，保留历史记录。将同一文件放到本地测试版和便携包内可执行文件的同级，核对第一条版本与 `release.json` 一致。
 
+### Windows 公开便携包
+
+在干净的工作区完成 release 构建后，用 Python 3.11 或更高版本运行以下命令。第一个路径指向已审核的 0.2.18 公开包，第二个路径必须是新目录。
+
+```powershell
+python -m unittest discover -s tools -p test_public_portable.py
+python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-candidate
+```
+
+公开包统一通过此入口生成。脚本核对来源包、程序提交、累计说明、模型、内层文件清单和资源摘要，再复查成包内容。运行资源或依赖有变更时先独立复核新清单。不要从测试包、本机安装目录或 Oracle 测试数据直接打包。输出仅供本地复审，不自动上传。
+
 ## 本地依赖
 
 本仓库提供源码和离线测试。完整构建需要获得授权的本地资料。把 `runtime-data.zip` 放在程序同级的 `resources/`，或在「设置」中选择其路径。编译前，把 `SUGAR_LOCAL_CATALOGS` 指向包含以下文件的绝对路径。

@@ -467,6 +467,14 @@ impl RouteEvents {
                 .map(|panel| panel.lines.clone())
                 .collect()
         });
+        // Only the displayed name follows the confirmed pick. Keep the folded
+        // frame's OCR review and catalog evidence intact.
+        let confirmed_title = self.selected.as_ref().filter(|s| {
+            matches!(step, EngineStep::Act(a) if a.action == ActionTag::EventConfirm)
+                && raised_on_same_board
+                && s.known_choice()
+                && s.heading_folded(view)
+        });
         Some(EventDecision {
             identity: view.identity,
             title: if name.is_some() {
@@ -474,7 +482,9 @@ impl RouteEvents {
             } else {
                 view.title
             },
-            name: name.map(str::to_owned),
+            name: name
+                .or_else(|| confirmed_title?.read_title.as_deref())
+                .map(str::to_owned),
             choice,
             text_review: review,
             fallback_ocr_lines,

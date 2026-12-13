@@ -265,6 +265,33 @@ async fn suggest_never_sends_an_input_not_even_a_release() {
     assert_eq!(trace.cards_played, 0);
 }
 
+#[test]
+#[ignore = "requires Zero final boss and CN declaration captures"]
+fn attack_card_swords_do_not_declare_battle() {
+    use sugar_runner::Observer;
+    let zero = PathBuf::from(std::env::var_os("SUGAR_ZERO_CROWN").unwrap())
+        .join("zero/011318-BattleStart.png");
+    for (path, expected) in [(DECLARE, true), (zero.to_str().unwrap(), false)] {
+        let (mut observer, cfg) = setup();
+        let mut round = Round::new(cfg.engine, cfg.rules, cfg.goals, 0);
+        let frame = capture(path, false, false);
+        let mut declared = false;
+        for seq in 1..=8 {
+            let seen = observer
+                .observe(&frame, seq, &round.config, &round.goals)
+                .unwrap();
+            assert_eq!(seen.diagnosis.frame.page, PageId::Battle);
+            let step = round.on_frame(seq * 125, seen.diagnosis.frame, &seen.rules);
+            if let EngineStep::Act(intent) = step.engine {
+                assert_eq!(intent.action, ActionTag::BattleStart);
+                declared = true;
+                break;
+            }
+        }
+        assert_eq!(declared, expected, "{path}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires private CN battle screenshots and local runtime data"]
 async fn active_auto_is_not_toggled_again_after_a_real_declaration() {

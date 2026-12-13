@@ -298,9 +298,11 @@ impl Recognizer<'_> {
                         Some((left, right))
                     });
                     if stars.iter().flatten().any(|&(l, r)| l >= 150 && r >= 120) {
+                        // On the bright S3 event backdrop, dimmed corners reach 120
+                        // while a neighbouring portrait still has two bright stars.
                         out.flash_actor_dimmed = stars.map(|s| {
                             s.is_some_and(|(l, r)| {
-                                (75..=115).contains(&l) && (65..=110).contains(&r)
+                                (75..=125).contains(&l) && (65..=125).contains(&r)
                             })
                         });
                     }

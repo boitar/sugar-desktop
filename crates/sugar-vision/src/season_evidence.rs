@@ -271,7 +271,16 @@ impl Recognizer<'_> {
                             && (view.actor_available.contains(&Some(true))
                                 || view.confirm_ready == Some(true))
                     }
-                    Some(DesireStage::Manifest | DesireStage::Inherit) => view.skip_ready,
+                    Some(DesireStage::Manifest) => view.skip_ready,
+                    // The shop shows Back instead of Skip. Both inheritance
+                    // previews show the resulting level, even before selection.
+                    Some(DesireStage::Inherit) => {
+                        view.skip_ready
+                            || matches!(
+                                [0, 1].map(|i| view.cards[i].as_ref().and_then(|c| c.level)),
+                                [Some(2), Some(2)] | [Some(3), Some(3)]
+                            )
+                    }
                     Some(DesireStage::Receipt) => {
                         // A named receipt can appear as a notice before its level fades in.
                         // Leave the level check and its deadline to the receipt owner.
@@ -476,9 +485,10 @@ fn read_desire(
         (DesireStage::Offer, "offer", area(367, 655, 151, 29)),
         (DesireStage::Receipt, "receipt", area(573, 62, 135, 39)),
     ];
-    let stage = captions.into_iter().find_map(|(stage, caption, rect)| {
-        (glyph_name(pixels, rect, &data.pages, white) == Some(caption)).then_some(stage)
+    let matched = captions.into_iter().find_map(|(stage, caption, rect)| {
+        (glyph_name(pixels, rect, &data.pages, white) == Some(caption)).then_some((stage, rect.x))
     });
+    let stage = matched.map(|(stage, _)| stage);
     let skip = [(856, 650), (879, 688), (928, 650)].map(|(x, y)| pixels.absolute(x, y));
     // The translucent Skip button drops to 232 on dark offer backgrounds.
     let skip_min = if stage == Some(DesireStage::Offer) {
@@ -497,6 +507,14 @@ fn read_desire(
     };
     match stage {
         Some(DesireStage::Offer) => {
+            evidence.back_ready = matched == Some((DesireStage::Offer, 367))
+                && [(90, 650), (165, 650), (90, 688), (165, 688)]
+                    .into_iter()
+                    .all(|(x, y)| {
+                        pixels
+                            .absolute(x, y)
+                            .is_some_and(|c| c.into_iter().all(|v| v >= 230))
+                    });
             evidence.cards[0] = read_card(pixels, data, DesireStage::Offer, 0, items);
             evidence.refresh[0] = refresh(pixels, data, 0, false, locale, evidence.skip_ready);
             for index in 0..3 {

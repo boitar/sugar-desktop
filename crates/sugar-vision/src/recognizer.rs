@@ -1793,6 +1793,31 @@ impl<'a> Recognizer<'a> {
         let guards = self.defined_colors("SAFETY_EXIT_COLORS");
         let exit = layout(pixels, self.points("SAFETY_EXIT_ICON"), &guards);
         let page = |proof, ready| {
+            // Meditation can leave the exit button and service captions visible
+            // behind a gold flash. Only the centre of the scene is obscured.
+            let bright = (150..=470).step_by(40).flat_map(|y| {
+                (440..=840).step_by(40).filter(move |&x| {
+                    pixels
+                        .absolute(x, y)
+                        .is_some_and(|[r, g, _]| r >= 235 && g >= 200)
+                })
+            });
+            // Before the gold glow, the revealed card already has two bright
+            // vertical borders against the dimmed safety area.
+            let card_edges = [180, 260, 340, 420, 500].into_iter().filter(|&y| {
+                let light = |x| {
+                    pixels
+                        .absolute(x, y)
+                        .unwrap_or_default()
+                        .map(i16::from)
+                        .into_iter()
+                        .sum::<i16>()
+                };
+                light(510) - light(508) >= 150 && light(770) - light(772) >= 150
+            });
+            if bright.count() >= 50 || card_edges.count() >= 4 {
+                return Recognition::unknown(pixels, false, "safety-flash-reveal");
+            }
             Recognition::page(21, None, pixels, "安全区界面", proof)
                 .mark("safetyExitReady", json!(ready))
         };
