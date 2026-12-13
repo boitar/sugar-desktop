@@ -767,6 +767,7 @@ struct Plan {
 #[derive(Clone, Debug, Default)]
 pub struct RouteMap {
     pub progress: Option<FloorProgress>,
+    pub(crate) boss_entry: bool,
     pub opening: bool,
     pub next_safety: Option<SafetyArrival>,
     entered: Option<(PageVisit, u64)>,
@@ -781,6 +782,7 @@ impl RouteMap {
     pub fn enter(&mut self, visit: PageVisit, now_ms: u64) {
         if self.entered.is_none_or(|(old, _)| old != visit) {
             self.entered = Some((visit, now_ms));
+            self.boss_entry = false;
             self.clear_scan();
         }
     }
@@ -1023,6 +1025,7 @@ impl RouteMap {
         }
         self.progress = progress;
         self.opening = opening;
+        self.boss_entry = boss;
         self.next_safety = selected_kind
             .filter(|kind| matches!(kind, RouteNode::Safety | RouteNode::Shop))
             .map(|kind| {

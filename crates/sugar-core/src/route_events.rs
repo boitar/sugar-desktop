@@ -1431,15 +1431,36 @@ impl RouteEvents {
             self.selected = None;
             return RuleDecision::Idle;
         }
+        let lifted = selected.raised_on(view);
+        let known_pick = selected.known_choice();
+        let available = view
+            .options
+            .get(selected.ordinal - 1)
+            .and_then(|option| option.available);
         if let Some((_, at)) = selected.confirmation {
             if ctx.now_ms.saturating_sub(at) < 3_000 {
                 return RuleDecision::Idle;
             }
-            self.reject_selection();
+            // A swallowed confirmation does not invalidate a known event choice.
+            if !known_pick {
+                self.reject_selection();
+            } else if lifted
+                && !selected.retried
+                && !ctx.has_suspended
+                && !view.other_transaction_pending
+                && available != Some(false)
+            {
+                selected.retried = true;
+                selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
+                return offer(
+                    ActionTag::EventConfirm,
+                    LogicalPoint::new(selected.selection_x, 683),
+                    Completion::Advanced,
+                );
+            }
             return self.guard(ctx, cfg, view, "事件确认后未见可核实的进展");
         }
         let elapsed = ctx.now_ms.saturating_sub(selected.at_ms);
-        let lifted = selected.raised_on(view);
         let live_catalog =
             selected.kind == SelectionKind::Catalog && !selected.panel_boards.is_empty();
         let text_choice = selected.kind == SelectionKind::TextChoice;
@@ -1454,10 +1475,6 @@ impl RouteEvents {
         {
             return RuleDecision::Idle;
         }
-        let available = view
-            .options
-            .get(selected.ordinal - 1)
-            .and_then(|option| option.available);
         if available == Some(false) {
             self.reject_selection();
             return RuleDecision::Idle;
@@ -1467,8 +1484,9 @@ impl RouteEvents {
                 return RuleDecision::Idle;
             }
             let same_board = selected.matches_visible_board(ctx.visit, view, lifted);
-            if (available == Some(true) || same_after_fold) && same_board {
+            if (available == Some(true) || same_after_fold || known_pick && lifted) && same_board {
                 if lifted {
+                    selected.retried = false;
                     selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
                     let tag = if text_choice {
                         ActionTag::EventFallbackConfirm
@@ -1493,7 +1511,9 @@ impl RouteEvents {
                 }
             }
             if elapsed >= 1_500 {
-                self.reject_selection();
+                if !known_pick {
+                    self.reject_selection();
+                }
                 return self.guard(ctx, cfg, view, "事件选项点击后未核实同板选中");
             }
             return RuleDecision::Idle;
@@ -1820,6 +1840,13 @@ fn waypoint_activation(view: &EventEvidence, option: &EventOption, index: usize)
 }
 
 impl Selection {
+    fn known_choice(&self) -> bool {
+        self.kind == SelectionKind::Catalog
+            && self.stage.is_some()
+            && self.required.is_none()
+            && !self.panel_boards.is_empty()
+    }
+
     fn raised_on(&self, view: &EventEvidence) -> bool {
         view.selected == SelectionProof::Selected && view.selected_ordinal == Some(self.ordinal)
     }
@@ -1829,6 +1856,11 @@ impl Selection {
     }
 
     fn matches_visible_board(&self, visit: PageVisit, view: &EventEvidence, lifted: bool) -> bool {
+        // observe_transition already retires the choice on a verified stage
+        // change. The lift is feedback, not a second catalog lookup.
+        if lifted && self.known_choice() {
+            return true;
+        }
         let index = self.ordinal - 1;
         let title = view.observed_title();
         let options = view.observed_options();
@@ -2224,6 +2256,87 @@ mod neutral_event_tests {
             &season_view,
         );
         assert!(season.s3.meditation_allowed(&season_config, &ledger));
+    }
+
+    #[test]
+    fn raised_catalog_choice_survives_ocr_loss_and_swallowed_confirmation() {
+        let cfg = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let ctx = |seq, now| {
+            let mut c = frame(PageId::Event, seq, now);
+            c.frame.subtype = Some(2);
+            c
+        };
+        let board = EventEvidence {
+            identity: EventIdentity::Verified,
+            stage: Some("uk_905_s02_11a".into()),
+            board: Some(BoardFingerprint(1)),
+            panel_boards: vec![Some(BoardFingerprint(2)), Some(BoardFingerprint(3))],
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                2
+            ],
+            text_review: Some(EventTextReview {
+                options: vec![Some("一起凭吊逝者".into()), Some("答应为它报仇".into())],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for ordinal in [1, 2] {
+            let mut state = RouteEvents::default();
+            let x = CENTERS[1][ordinal - 1];
+            state.select(&ctx(1, 0), &board, 2, ordinal, SelectionKind::Catalog, None);
+            let mut lifted = board.clone();
+            lifted.identity = EventIdentity::Unknown;
+            lifted.stage = None;
+            lifted.board = None;
+            lifted.selected = SelectionProof::Selected;
+            lifted.selected_ordinal = Some(ordinal);
+            lifted.panel_boards[ordinal - 1] = None;
+            lifted.text_review.as_mut().unwrap().options[ordinal - 1] = Some("漏读".into());
+            lifted.text_review.as_mut().unwrap().options[2 - ordinal] = Some("相邻项漏字".into());
+            let mut changed = state.clone();
+            let mut next = board.clone();
+            next.stage = Some("next".into());
+            changed.observe_transition(&ctx(2, 120), &next);
+            assert!(!changed.selection_active());
+            let mut unknown = state.clone();
+            unknown.selected.as_mut().unwrap().kind = SelectionKind::TextChoice;
+            assert_eq!(
+                unknown.decide(&ctx(2, 120), &cfg, &lifted),
+                RuleDecision::Idle
+            );
+            let mut missing = state.clone();
+            for (sequence, at) in [(2, 1500), (3, 3000), (4, 5600)] {
+                let step = missing.decide(&ctx(sequence, at), &cfg, &board);
+                if sequence == 2 {
+                    assert!(matches!(step, RuleDecision::Offer(ref a)
+                        if a.tag() == ActionTag::EventChoice
+                            && a.input_command() == &InputCommand::Tap(LogicalPoint::new(x, 575))));
+                } else {
+                    assert!(!matches!(step, RuleDecision::Offer(_)));
+                }
+            }
+            for (seq, now) in [(2, 120), (3, 3120)] {
+                assert!(matches!(state.decide(&ctx(seq, now), &cfg, &lifted),
+                    RuleDecision::Offer(ref a) if a.tag() == ActionTag::EventConfirm
+                        && a.input_command() == &InputCommand::Tap(LogicalPoint::new(x, 683))));
+            }
+            for (seq, now) in [(4, 6120), (5, 9000)] {
+                assert!(!matches!(
+                    state.decide(&ctx(seq, now), &cfg, &lifted),
+                    RuleDecision::Offer(_)
+                ));
+            }
+            assert!(state.selection_active());
+            state.observe_transition(&ctx(6, 9200), &next);
+            assert!(!state.selection_active());
+        }
     }
 
     #[test]

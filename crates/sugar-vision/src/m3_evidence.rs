@@ -1773,8 +1773,25 @@ fn event_mask(value: &Value) -> Vec<crate::MaskPoint> {
 }
 
 fn event_mark_active(pixels: Pixels<'_>, mask: &[crate::MaskPoint], x: i32) -> bool {
-    !mask.is_empty()
-        && (-2..=2).any(|dx| (-2..=2).any(|dy| pixels.mask(mask, 220, x + dx, dy, true)))
+    if mask.is_empty() {
+        return false;
+    }
+    (-2..=2).any(|dx| {
+        (-2..=2).any(|dy| {
+            pixels.mask(mask, 220, x + dx, dy, true)
+                || mask.iter().all(|p| {
+                    pixels
+                        .absolute(x + dx + p.x, dy + p.y)
+                        .is_some_and(|[r, g, b]| {
+                            if p.on {
+                                r.min(g).min(b) >= 230
+                            } else {
+                                r.min(g).min(b) < 210
+                            }
+                        })
+                })
+        })
+    })
 }
 
 fn event_selection(
@@ -1880,6 +1897,22 @@ fn board_binding<'a>(
 }
 
 impl Recognizer<'_> {
+    pub(crate) fn lifted_event_layout(&self, pixels: Pixels<'_>) -> Option<u16> {
+        let pattern = self
+            .rule_assets()
+            .private()
+            .event_selection
+            .get("pattern")?;
+        let mask = event_mask(pattern);
+        // A raised outer choice can hide the edge used to count panels.
+        // Only a unique checkmark at a standard centre can correct the count.
+        match event_selection(pixels, &mask, &[305, 472, 640, 807, 975], [])? {
+            0 | 4 => Some(3),
+            1 | 3 => Some(2),
+            _ => None,
+        }
+    }
+
     fn fill_event_panels(
         &self,
         pixels: Pixels<'_>,

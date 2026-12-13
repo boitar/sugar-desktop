@@ -363,7 +363,18 @@ impl<'a> Recognizer<'a> {
         config: &Config,
         ocr: &dyn OcrProvider,
     ) -> Recognition {
-        self.read_with_rotation_policy(image, session, config, ocr, true)
+        let mut result = self.read_with_rotation_policy(image, session, config, ocr, true);
+        // Resolve the action layout after orientation is settled, before
+        // extracting the panel text. Keep the original page-rule proof.
+        if result.frame.page_id == 20
+            && result.frame.subtype == Some(1)
+            && result.frame.known
+            && !result.frame.incomplete
+            && let Some(layout) = self.lifted_event_layout(self.rule_pixels(image, &result))
+        {
+            result.frame.subtype = Some(layout);
+        }
+        result
     }
 
     fn read_with_rotation_policy(

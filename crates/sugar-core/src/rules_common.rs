@@ -160,6 +160,7 @@ pub struct CommonObservation {
     pub story_side: Option<StorySide>,
     pub battle: BattleObservation,
     pub checkpoint: CheckpointObservation,
+    pub boss_entry: bool,
     pub final_checkpoint_exit: bool,
     pub required_goal_unavailable: bool,
     pub checkpoint_retry: Option<RuleDecision>,
@@ -344,6 +345,7 @@ pub struct CommonState {
     battle_declare_unread: Option<u64>,
     battle_vote: BattleVote,
     battle_seen: bool,
+    pending_boss_result: bool,
     checkpoint_unread: Option<u64>,
     storage_unread: Option<u64>,
     storage_deletions: [Option<StorageDeletion>; 3],
@@ -513,6 +515,16 @@ impl CommonState {
             self.checkpoint_unread = None;
             self.storage_unread = None;
             if !is_interrupt_page(page) && !ctx.frame.flags.network_retry {
+                if page == PageId::Route {
+                    self.battle_seen = false;
+                }
+                if page != PageId::ExplorationResult {
+                    // A boss entrance alone cannot distinguish the first boss from the last.
+                    // Only a normal result immediately after this checkpoint can do that.
+                    self.pending_boss_result = page == PageId::CheckpointNotice
+                        && self.battle_seen
+                        && (obs.boss_entry || self.flow.boss);
+                }
                 if page != PageId::StorageList {
                     self.storage_deletions = [None; 3];
                 }
@@ -541,6 +553,13 @@ impl CommonState {
         if page == PageId::Battle && self.progress_tenths.is_some_and(|progress| progress >= 39) {
             self.flow.boss = true;
         }
+        // The fraction may appear after the panel. An explicit early floor
+        // overrides a boss entrance even if the digits later fade out.
+        if page == PageId::CheckpointNotice
+            && let CheckpointObservation::Reached(stage) = obs.checkpoint
+        {
+            self.pending_boss_result = self.battle_seen && stage >= 4;
+        }
         // A short final map can hide both the floor marker and the approach
         // to the boss. The last reward screen has a distinct Leave button.
         if page == PageId::CheckpointNotice
@@ -563,6 +582,10 @@ impl CommonState {
             && !self.flow.escape_seen
         {
             self.flow.result = true;
+            if self.pending_boss_result && !self.flow.failed {
+                self.flow.boss = true;
+                self.flow.cleared = true;
+            }
         }
         if page == PageId::StorageList {
             self.flow.storage_offered = true;

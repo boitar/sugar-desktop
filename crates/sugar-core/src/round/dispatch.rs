@@ -228,6 +228,7 @@ impl ConfirmedRound<'_> {
         let frame = context.frame;
         let readback = &input.readback;
         let mut common = original.common.clone();
+        common.boss_entry = self.routes.map.boss_entry;
         common.transaction = id;
         if frame.page == PageId::Story
             && frame.subtype.unwrap_or_default() == 0

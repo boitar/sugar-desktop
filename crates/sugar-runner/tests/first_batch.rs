@@ -5450,3 +5450,153 @@ fn only_final_checkpoint_has_leave_instead_of_temporary_return() {
     }
     assert_eq!(samples, 29);
 }
+
+#[test]
+#[ignore = "requires SUGAR_AUDIT_MOLT_RIGHT, runtime assets and hybrid OCR"]
+fn raised_event_right_panel_corrects_the_live_layout_in_both_orientations() {
+    let original = image(&required_path("SUGAR_AUDIT_MOLT_RIGHT"));
+    for pixels in [image::imageops::rotate180(&original), original] {
+        let mut observer = observer_with(hybrid_models());
+        let cfg = compile(&mut observer, |_| {});
+        let input = RgbaFrame::new(pixels.into_raw()).unwrap();
+        let screen = observer
+            .observe(&input, 1, &cfg.round, &GoalLedger::new(cfg.goals))
+            .unwrap();
+        assert_eq!(screen.diagnosis.frame.page, sugar_core::PageId::Event);
+        assert_eq!(screen.diagnosis.frame.subtype, Some(3));
+        assert_eq!(screen.rules.route.event.selected_ordinal, Some(3));
+    }
+}
+
+#[test]
+#[ignore = "requires archived event frames, SUGAR_S5_RUN and hybrid OCR"]
+fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
+    use sugar_core::{InputCommand, LogicalPoint};
+    let mut obs = observer_with(hybrid_models());
+    let root = required_path("SUGAR_H02_LIVE");
+    let swamp = required_path("SUGAR_AUDIT_SWAMP");
+    let profile = fs::read(required_path("SUGAR_S5_RUN").join("settings.json")).unwrap();
+    for (dir, plain, raised, want) in [
+        ("swamp", "144b7cca0523e3e7.png", "398704cf8e0587a8.png", 472),
+        ("swamp", "6ada9ce68ee43f23.png", "748fa50206614416.png", 472),
+        ("nav3", "007436-p20.png", "007439-p20.png", 470),
+        ("nav5", "004385-p20.png", "004388-p20.png", 807),
+        ("nav5", "004845-p20.png", "004848-p20.png", 807),
+        ("nav5", "005749-p20.png", "005752-p20.png", 807),
+        ("navend", "005764-p20.png", "005767-p20.png", 807),
+        ("navend", "006132-p20.png", "006135-p20.png", 807),
+        ("navend", "006300-p20.png", "006303-p20.png", 472),
+        ("s5", "005787-p20.png", "005790-p20.png", 807),
+        ("zero5", "001210-p20.png", "001213-p20.png", 807),
+        ("zero5b", "004159-p20.png", "004162-p20.png", 472),
+        ("navend", "008003-p20.png", "008006-p20.png", 975),
+    ] {
+        let mut cfg = compile(&mut obs, |v| {
+            *v = serde_json::from_slice(&profile).unwrap();
+            let map = match dir {
+                "swamp" => 4,
+                "nav3" => 8,
+                "zero5" | "zero5b" => 3,
+                _ => return,
+            };
+            v["values"]["c22"] = 1.into();
+            v["values"]["c23"] = 0.into();
+            v["seasonOptions"]["mask"] = 0.into();
+            v["seasonOptions"]["memory"] = 10.into();
+            v["values"]["c42"] = if map == 3 { 0 } else { 3 }.into();
+            v["values"]["c40"] = map.into();
+            v["values"]["c20"] = (map != 3).into();
+            v["values"]["c21"] = 0.into();
+            v["seasonOptions"]["season"] = 3.into();
+            v["seasonOptions"]["codexSeason"] = 3.into();
+        });
+        cfg.round.routes.event.enabled = true;
+        let folder = if dir == "swamp" {
+            swamp.clone()
+        } else {
+            root.join(dir)
+        };
+        let mut get = |name: &str| {
+            let p = RgbaFrame::new(image(&folder.join(name)).into_raw()).unwrap();
+            let s = obs
+                .observe(&p, 1, &cfg.round, &GoalLedger::new(cfg.goals.clone()))
+                .unwrap();
+            (s.diagnosis.frame, s.rules)
+        };
+        let start = get(plain);
+        let end = get(raised);
+        assert_eq!(start.0.subtype, end.0.subtype, "{raised}");
+        let ordinal = match want {
+            975 => 3,
+            807 => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            end.1.route.event.selected_ordinal,
+            Some(ordinal),
+            "{raised}"
+        );
+        // The long delay simulates a swallowed selection. Keep showing the
+        // raised panel in the last case to swallow the first confirmation.
+        for (dt, delay, skip, sticky) in [
+            (250, 250, false, false),
+            (100, 0, false, false),
+            (480, 0, false, false),
+            (120, 850, true, false),
+            (250, 1750, false, false),
+            (250, 0, false, true),
+        ] {
+            let mut run = Round::new(
+                cfg.engine,
+                cfg.round.clone(),
+                GoalLedger::new(cfg.goals.clone()),
+                0,
+            );
+            let mut first = None;
+            let mut actions = Vec::new();
+            for n in 1..=90 {
+                let now = n * dt;
+                let elapsed = first.map_or(0, |t| now - t);
+                let (src, rules) = if first.is_some() && elapsed >= delay {
+                    &end
+                } else {
+                    &start
+                };
+                if skip && first.is_some() && elapsed == dt {
+                    continue;
+                }
+                let mut fr = *src;
+                fr.sequence = n;
+                if let EngineStep::Act(a) = run.on_frame(now, fr, rules).engine {
+                    run.control(
+                        now + 1,
+                        EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                    );
+                    first.get_or_insert(now);
+                    actions.push((a.action, a.input));
+                    if !sticky && a.action == ActionTag::EventConfirm {
+                        break;
+                    }
+                }
+                if now > 9000 {
+                    break;
+                }
+            }
+            let mut expected = vec![
+                (
+                    ActionTag::EventChoice,
+                    InputCommand::Tap(LogicalPoint::new(want, 575))
+                );
+                1 + usize::from(delay == 1750)
+            ];
+            expected.extend(vec![
+                (
+                    ActionTag::EventConfirm,
+                    InputCommand::Tap(LogicalPoint::new(want, 683))
+                );
+                1 + usize::from(sticky)
+            ]);
+            assert_eq!(actions, expected, "{dir}/{plain} {dt} {delay} {sticky}");
+        }
+    }
+}

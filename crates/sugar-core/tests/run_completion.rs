@@ -1457,3 +1457,97 @@ fn e06_a_completed_slot_cannot_steal_the_next_slots_retry() {
     run.settle();
     assert_eq!(run.round.qualified_saves(), 1);
 }
+
+#[test]
+fn zero_late_boss_proof_requires_the_result_and_codex_return() {
+    use CheckpointObservation::{Reached, Unrecognized};
+    use sugar_core::route_map::{MapEvidence, MapTile, NodePosition, RouteNode};
+    for (column, stage, claim, expect) in [
+        (4, Reached(4), true, true),
+        (4, Unrecognized, true, true),
+        (4, Unrecognized, false, false),
+        (4, Reached(2), true, false),
+        (3, Unrecognized, true, false),
+    ] {
+        let mut cfg = config(true);
+        cfg.entry.chapter = sugar_core::entry::Chapter::Zero;
+        cfg.entry.complete_rounds = 1;
+        cfg.codex.zero_chapter = true;
+        cfg.routes.map.farming = true;
+        cfg.routes.map.full_flow = true;
+        let mut replay = Replay::new(cfg, vec![card_target()]);
+        let mut view = RoundObservation::default();
+        view.entry.mode = Some(TeamMode::Normal);
+        view.entry.team_storage = Some(true);
+        replay.send(PageId::Formation, None, &view, ActionTag::TeamEnter);
+        let origin = NodePosition::new(3, column).unwrap();
+        let mut map = MapEvidence::default();
+        map.set_origin(origin, Some(true));
+        map.upper = Some(true);
+        for row in 1..=5 {
+            let next = NodePosition::new(row, column + 1).unwrap();
+            map.graph.set_link(origin, next, Some(row == 3));
+            if row == 3 {
+                map.graph.set_tile(
+                    next,
+                    Some(MapTile {
+                        kind: RouteNode::Battle,
+                        reward: Default::default(),
+                    }),
+                );
+            }
+        }
+        view.route.map = Some(map);
+        replay.send(PageId::Route, None, &view, ActionTag::RouteSelect);
+        view = RoundObservation::default();
+        for _ in 0..3 {
+            replay.observe(PageId::Battle, None, &view);
+        }
+        assert!(!replay.round.common.flow.boss);
+        receive_card(&mut replay);
+        view.common.checkpoint = stage;
+        replay.send(
+            PageId::CheckpointNotice,
+            Some(0),
+            &view,
+            ActionTag::CheckpointConfirm,
+        );
+        assert!(!replay.round.common.flow.cleared);
+        for _ in 0..2 {
+            replay.observe(PageId::Loading, None, &view);
+        }
+        view.common.result = ResultOutcome::Normal;
+        replay.send(
+            PageId::ExplorationResult,
+            None,
+            &view,
+            ActionTag::ExplorationResultContinue,
+        );
+        assert_eq!(replay.warehouse(Some(true)), Some(StorageDisposition::Keep));
+        if claim {
+            for candidate in &mut view.codex.candidates {
+                candidate.storage = sugar_core::codex_entry::StorageClass::Ordinary;
+            }
+            replay.send(
+                PageId::CodexReward,
+                None,
+                &view,
+                ActionTag::CodexRewardSelect,
+            );
+            for candidate in &mut view.codex.candidates {
+                candidate.highlighted = Some(true);
+            }
+            replay.send(PageId::CodexReward, None, &view, ActionTag::CodexFreeClaim);
+        }
+        replay.settle();
+        assert_eq!(
+            replay.round.entry.completed_rounds(),
+            u64::from(expect),
+            "{column} {stage:?} {claim}"
+        );
+        assert_eq!(
+            replay.round.entry.stop,
+            expect.then_some(EntryStop::Consecutive(1))
+        );
+    }
+}
