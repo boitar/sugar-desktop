@@ -4,7 +4,7 @@
 
 ## 0.2.2 装备原图结果
 
-以基线代码、正式 0.2.2 同资源 ZIP、本机当前保存的参数和 DirectML 跑 D:\友纪战力巡查终端\diagnostics\frame-1796899983794-0.png。LiveObserver 判为设备页面 EquipmentRecipient（36），subtype=0、rule-source:802，读出「时间调节器」、饰品槽、refine_ready=true。Round 两帧确认后在 250 ms 发出选择顶位 [807,215]；回放送达后，在 1000 ms 发出免费领取 [1130,669] 并等下一帧回执。单张原图不含旧版当时的配置和点击后画面，因此无法复现 0.2.1 的 617 帧历史停滞。
+以基线代码、正式 0.2.2 同资源 ZIP、当时的玩家设置和 DirectML 回放一张装备分配页诊断原图。LiveObserver 判为设备页面 EquipmentRecipient（36），subtype=0、rule-source:802，读出「时间调节器」、饰品槽、refine_ready=true。Round 两帧确认后在 250 ms 发出选择顶位 [807,215]；回放送达后，在 1000 ms 发出免费领取 [1130,669] 并等下一帧回执。单张原图不含旧版当时的配置和点击后画面，因此无法复现 0.2.1 的 617 帧历史停滞。
 
 另在原图副本仅遮挡装备标题，保持提炼可见。原版在 6 秒回放内无退路，修复版约 2.75 秒提出已核实的提炼点 [1000,669]。未核实的提炼键不被点击，正式模式转受前台核验的返回，Debug 留证。
 
@@ -30,7 +30,7 @@
 
 - crates/sugar-runner/tests/first_batch.rs 使用 SUGAR_AUDIT_ASSETS（0.2.2 的 runtime-data.zip）、SUGAR_AUDIT_OCR、SUGAR_AUDIT_SETTINGS、SUGAR_AUDIT_ASCRIPT_IMAGES、SUGAR_AUDIT_EQUIPMENT_PNG、SUGAR_AUDIT_CRYSTAL_PNG 和 SUGAR_AUDIT_EMPTY_VALIDATION_PNG。回放测试不依赖实际触控。冻结原图测试通过参数读取，私有图和模型未加入工作区源码。
 - crates/sugar-runner/tests/route_first_batch.rs 使用原图目录 SUGAR_AUDIT_ROUTE_DIR；shop_replay.rs 使用本地 SUGAR_SHOP_* 定位原图及模型。桌面专项在 apps/sugar-desktop/src/runtime/tests.rs，指定 SUGAR_TEST_RUNTIME_ASSETS；模型目录复用验证使用 SUGAR_TEST_OCR_MODELS。
-- artifacts/first-batch/ 中保留工作区测试、Clippy、实际图回放及冻结 Oracle 输出；旧版各业务红灯见 D:\Codex\audit-batch1-desktop-before-45203f9\rules-extended-red.log。前端红绿在 D:\Codex\audit-batch1-desktop-ui。
+- 工作区测试、Clippy、原图回放、黄金 Oracle 和前端对照日志仅留作本地复核。
 
 ## 验收口径
 
