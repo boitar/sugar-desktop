@@ -478,6 +478,108 @@ fn one_unaffordable_high_cost_card_does_not_crowd_out_a_full_combination() {
 }
 
 #[test]
+fn game_auto_progress_after_a_long_turn_is_not_an_expired_transition() {
+    let mut r = run(CombatConfig {
+        strategy: Strategy::Auto,
+        ..Default::default()
+    });
+    let mut o = board(Some(true));
+    wait(warm(&mut r, &o));
+    for n in 3..=310 {
+        wait(frame(&mut r, n * 100, &o));
+    }
+    // The first frame of a new board still needs its matching second sample.
+    o.common.battle.combat.ap = Some(2);
+    wait(frame(&mut r, 31_100, &o));
+    wait(frame(&mut r, 31_200, &o));
+    assert_eq!(r.combat.decision, "游戏自律中");
+    for n in 313..=670 {
+        wait(frame(&mut r, n * 100, &o));
+    }
+    for seq in [67_100, 67_200] {
+        let step = r.on_frame(
+            seq,
+            FrameSnapshot::known(seq + 1, PageId::Settlement),
+            &RoundObservation::default(),
+        );
+        wait(step.engine);
+    }
+    assert!(!r.combat.active());
+}
+
+#[test]
+fn game_auto_animation_time_does_not_pay_for_a_missing_choice_panel() {
+    let mut r = run(config(Strategy::Auto));
+    let mut o = board(None);
+    wait(warm(&mut r, &o));
+    for n in 3..=103 {
+        wait(frame(&mut r, n * 100, &o));
+    }
+    o.common.battle.card_choice = true;
+    wait(frame(&mut r, 10_400, &o));
+    wait(frame(&mut r, 10_500, &o));
+    for n in 106..185 {
+        wait(frame(&mut r, n * 100, &o));
+    }
+    assert_eq!(
+        frame(&mut r, 18_500, &o),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+    assert!(r.combat.reason.contains("选牌框"));
+}
+
+#[test]
+fn game_auto_brief_unknown_and_toolbar_occlusion_do_not_mask_a_real_stall() {
+    let mut r = run(config(Strategy::Auto));
+    let o = board(Some(true));
+    wait(warm(&mut r, &o));
+    let hidden = board(None);
+    for n in 3..=660 {
+        let at = n * 100;
+        let step = match n {
+            130..=145 => {
+                r.on_frame(at, FrameSnapshot::unknown(at + 1, None), &hidden)
+                    .engine
+            }
+            146..=169 | 410..=420 => frame(&mut r, at, &hidden),
+            _ => frame(&mut r, at, &o),
+        };
+        if matches!(step, EngineStep::HoldForUser(PauseReason::BattleTakeover)) {
+            assert!(
+                at >= 65_000,
+                "early takeover at {at} for {}",
+                r.combat.reason
+            );
+            assert!(r.combat.reason.contains("一直没动"));
+            return;
+        }
+        wait(step);
+    }
+    panic!("same board after 65 seconds without progress");
+}
+
+#[test]
+fn game_auto_one_lock_frame_does_not_pause_but_a_hidden_toolbar_still_times_out() {
+    let mut r = run(config(Strategy::Auto));
+    let active = board(Some(true));
+    wait(warm(&mut r, &active));
+    let mut blocked = board(None);
+    blocked.common.battle.combat.manual_lock = true;
+    wait(frame(&mut r, 400, &blocked));
+    wait(frame(&mut r, 500, &active));
+    wait(frame(&mut r, 600, &active));
+    blocked.common.battle.combat.manual_lock = false;
+    for n in 7..307 {
+        wait(frame(&mut r, n * 100, &blocked));
+    }
+    assert_eq!(
+        frame(&mut r, 30_700, &blocked),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+    assert!(r.combat.reason.contains("自律开关隐藏"));
+}
+
+#[test]
 fn unknown_icon_is_never_an_off_switch_and_auto_never_plays_a_card() {
     for strategy in [Strategy::Auto, Strategy::Yuki] {
         let mut r = run(config(strategy));

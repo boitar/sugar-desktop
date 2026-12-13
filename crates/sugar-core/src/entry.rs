@@ -601,7 +601,7 @@ impl EntryState {
                 if view.nightmare_checked == Some(false) && self.nightmare_hidden != Some(ctx.visit)
                 {
                     self.nightmare_hidden = Some(ctx.visit);
-                    tap(NightmareConfirm, [787, 659], Completion::SamePage)
+                    tap(NightmareHide, [787, 659], Completion::SamePage)
                 } else if view.nightmare_checked.is_some() || view.nightmare_confirm_ready {
                     tap(NightmareConfirm, [1160, 659], Completion::Departed)
                 } else {

@@ -9,6 +9,34 @@ use sugar_driver::{Delivery, InputFailure, Operation, Point, Swipe};
 use super::*;
 
 #[test]
+fn mumu_player_12_finds_its_manager_and_uses_the_bundled_adb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Netease/MuMu Player 12");
+    let shell = root.join("shell");
+    std::fs::create_dir_all(&shell).unwrap();
+    for file in ["MuMuManager.exe", "adb.exe"] {
+        std::fs::write(shell.join(file), []).unwrap();
+    }
+    let install = MuMuInstallation::discover_at(&root).unwrap();
+    let serial = "127.0.0.1:16384";
+    let adb = std::path::Path::new("adb");
+    assert!(needs_local_adb(adb, serial, None));
+    assert!(!needs_local_adb(adb, serial, Some(shell.as_os_str())));
+    assert!(!needs_local_adb(&shell.join("adb.exe"), serial, None));
+    assert!(!needs_local_adb(adb, "emulator-5554", None));
+    assert!(!needs_local_adb(adb, "192.168.0.1:16384", None));
+    assert!(display_driver_error(DriverError::Transport("ADB process spawn")).contains("adb.exe"));
+    assert_eq!(
+        bundled_mumu_adb(&install, "adb".into()),
+        shell.canonicalize().unwrap().join("adb.exe")
+    );
+    assert_eq!(
+        bundled_mumu_adb(&install, "custom/adb.exe".into()),
+        PathBuf::from("custom/adb.exe")
+    );
+}
+
+#[test]
 fn scene_and_log_show_battle_transitions_while_diagnostics_keep_unknown() {
     use sugar_core::FrameSnapshot;
     use sugar_runner::{RunEvent, SceneTransition};

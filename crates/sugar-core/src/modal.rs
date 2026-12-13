@@ -207,6 +207,12 @@ pub(crate) fn classify(
     match (refusal, cause, obs.ocr_meaning) {
         (Some(BusinessRefusal::CreditFloor), _, _) => ModalKind::CreditFloor,
         (Some(BusinessRefusal::UnownedOperation), _, _) => ModalKind::BusinessBlocked,
+        // Recognizing a credit payout is not an instruction to dismantle gear.
+        (None, cause, Some(ModalMeaning::FreeEquipmentRefine))
+            if cause != Some(ModalCause::Refine) =>
+        {
+            ModalKind::Unknown
+        }
         (None, Some(cause), _) if confirm_point(ctx).is_some() => ModalKind::Direct(cause),
         (None, None, Some(ModalMeaning::SettlementSkipValidation)) if obs.ocr_confirm.is_some() => {
             ModalKind::KnownSettlementPrompt
@@ -218,7 +224,6 @@ pub(crate) fn classify(
                 ModalMeaning::Ordinary
                 | ModalMeaning::FreeCardSkip
                 | ModalMeaning::FreeShopRefresh
-                | ModalMeaning::FreeEquipmentRefine
                 | ModalMeaning::MemorySkip,
             ),
         ) if obs

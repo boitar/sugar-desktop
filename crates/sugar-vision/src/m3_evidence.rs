@@ -382,7 +382,8 @@ impl Recognizer<'_> {
             && !out.common.extra_reward.dialog
             && !out.common.extra_reward.unavailable
             && !crate::dice_evidence::recharge_dialog_visible(pixels);
-        let unread_dialog = page == Some(PageId::Unknown) && standard_confirmation_footer(pixels);
+        let unread_dialog = page == Some(PageId::Unknown)
+            && (standard_confirmation_footer(pixels) || credit_refine_footer(pixels));
         let dialog_lines = if (modal_page || unread_dialog)
             && !skip_confirmation_ocr
             && result.frame.markers.get("networkRetry") != Some(&Value::Bool(true))
@@ -720,6 +721,13 @@ impl Recognizer<'_> {
         common.result = match markers.get("resultOutcome").and_then(Value::as_str) {
             Some("normal") => ResultOutcome::Normal,
             Some("failure") => ResultOutcome::Failure,
+            // During the transition the title and 最佳 badge can fade separately.
+            // Recheck the same full pattern only on an identified result page.
+            None if observation.page_id == PageId::ExplorationResult.raw()
+                && self.rule_mask(pixels, "resultNormalBestLive", 200, false) =>
+            {
+                ResultOutcome::Normal
+            }
             _ => ResultOutcome::Unread,
         };
         if observation.page_id == PageId::ExplorationResult.raw() {
@@ -857,6 +865,7 @@ impl Recognizer<'_> {
                     eval.probe("判据_治疗室可咨询", &[]).map(|v| v == 1);
             }
             Some(PageId::CheckpointNotice) => {
+                common.final_checkpoint_exit = final_checkpoint_exit(pixels);
                 common.checkpoint = match self.rule_checkpoint(pixels, &mut eval) {
                     Some(value) if (1..=5).contains(&value) => {
                         CheckpointObservation::Reached(value as u8)
@@ -1145,6 +1154,37 @@ fn settlement_row(pixels: Pixels<'_>) -> Option<u8> {
     });
     let row = rows.next()?;
     rows.next().is_none().then_some(row)
+}
+
+fn final_checkpoint_exit(pixels: Pixels<'_>) -> bool {
+    // Only on a recognized checkpoint: no white 临时返回 button, and the
+    // white strokes and orange gaps of 离开, distinct from 继续 and 前往记忆之末.
+    [690, 857].into_iter().all(|x| {
+        pixels
+            .absolute(x, 659)
+            .is_some_and(|[r, g, b]| r.max(g).max(b) < 100)
+    }) && [
+        (1195, 652),
+        (1195, 659),
+        (1195, 662),
+        (1201, 666),
+        (1221, 651),
+        (1228, 655),
+        (1225, 659),
+        (1228, 665),
+    ]
+    .into_iter()
+    .all(|(x, y)| {
+        pixels
+            .absolute(x, y)
+            .is_some_and(|[r, g, b]| r.min(g).min(b) > 195)
+    }) && [(1215, 666), (1231, 667), (1212, 657), (1242, 660)]
+        .into_iter()
+        .all(|(x, y)| {
+            pixels
+                .absolute(x, y)
+                .is_some_and(|[r, g, b]| r > 200 && (85..=188).contains(&g) && b < 110)
+        })
 }
 
 fn result_button(pixels: Pixels<'_>) -> ResultButton {
@@ -1444,13 +1484,28 @@ fn desire_shop_evidence(
     out
 }
 
+// The long credit label and coin cover the standard orange probes. Sample
+// the margins instead. This only requests a text read, never a confirmation.
+fn credit_refine_footer(pixels: Pixels<'_>) -> bool {
+    confirmation_footer_at(pixels, &[434, 476], &[320, 574], &[712, 850, 970])
+}
+
 pub(crate) fn standard_confirmation_footer(pixels: Pixels<'_>) -> bool {
-    [445, 454, 470].into_iter().all(|y| {
-        [370, 510, 580].into_iter().all(|x| {
+    confirmation_footer_at(pixels, &[445, 454, 470], &[370, 510, 580], &[738, 910, 975])
+}
+
+fn confirmation_footer_at(
+    pixels: Pixels<'_>,
+    rows: &[i32],
+    cancel: &[i32],
+    confirm: &[i32],
+) -> bool {
+    rows.iter().all(|&y| {
+        cancel.iter().all(|&x| {
             pixels.absolute(x, y).is_some_and(|[r, g, b]| {
                 (27..=68).contains(&r) && r.abs_diff(g) < 8 && r.abs_diff(b) < 8
             })
-        }) && [738, 910, 975].into_iter().all(|x| {
+        }) && confirm.iter().all(|&x| {
             pixels
                 .absolute(x, y)
                 .is_some_and(|[r, g, b]| r >= 190 && (70..=170).contains(&g) && b < 90)

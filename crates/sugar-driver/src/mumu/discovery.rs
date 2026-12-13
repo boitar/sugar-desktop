@@ -34,6 +34,35 @@ pub struct MuMuInstallation {
 }
 
 impl MuMuInstallation {
+    fn default_roots() -> impl Iterator<Item = PathBuf> {
+        ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .flat_map(|parent| {
+                let netease = PathBuf::from(parent).join("Netease");
+                ["MuMu", "MuMu Player 12", "MuMuPlayer-12.0"].map(|folder| netease.join(folder))
+            })
+    }
+
+    /// A manually supplied serial does not require a working instance manager.
+    pub fn local_adb() -> Option<PathBuf> {
+        Self::discover()
+            .ok()
+            .and_then(|install| install.adb())
+            .or_else(|| Self::default_roots().find_map(|root| Self::adb_at(&root)))
+    }
+
+    fn adb_at(root: &Path) -> Option<PathBuf> {
+        ["nx_main/adb.exe", "shell/adb.exe"]
+            .into_iter()
+            .map(|path| root.join(path))
+            .find(|path| path.is_file())
+    }
+
+    pub fn adb(&self) -> Option<PathBuf> {
+        Self::adb_at(&self.root)
+    }
+
     /// Look up the vendor's installation path through its registry entry, or use an explicit root.
     pub fn discover() -> DriverResult<Self> {
         #[cfg(windows)]
@@ -62,11 +91,8 @@ impl MuMuInstallation {
                     }
                 }
             }
-            for variable in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
-                if let Some(parent) = std::env::var_os(variable)
-                    && let Ok(found) =
-                        Self::discover_at(PathBuf::from(parent).join("Netease").join("MuMu"))
-                {
+            for root in Self::default_roots() {
+                if let Ok(found) = Self::discover_at(root) {
                     return Ok(found);
                 }
             }
@@ -79,11 +105,16 @@ impl MuMuInstallation {
             .as_ref()
             .canonicalize()
             .map_err(|_| DriverError::BackendUnavailable("MuMu installation directory"))?;
-        let cli = ["nx_main/mumu-cli.exe", "shell/mumu-cli.exe", "mumu-cli.exe"]
-            .into_iter()
-            .map(|path| root.join(path))
-            .find(|path| path.is_file())
-            .ok_or(DriverError::BackendUnavailable("mumu-cli.exe"))?;
+        let cli = [
+            "nx_main/mumu-cli.exe",
+            "shell/mumu-cli.exe",
+            "mumu-cli.exe",
+            "shell/MuMuManager.exe",
+        ]
+        .into_iter()
+        .map(|path| root.join(path))
+        .find(|path| path.is_file())
+        .ok_or(DriverError::BackendUnavailable("mumu-cli.exe"))?;
         Ok(Self { root, cli })
     }
 

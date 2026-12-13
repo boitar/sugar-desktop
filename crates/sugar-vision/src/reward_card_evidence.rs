@@ -364,7 +364,7 @@ impl Recognizer<'_> {
                     let visible = out.flash_visible.contains(&Some(true));
                     let count = if divine { 6 } else { 3 };
                     for i in 0..count {
-                        if !divine && out.flash_visible[i] != Some(true) {
+                        if out.flash_visible[i % 3] != Some(true) {
                             continue;
                         }
                         let y = if !divine {
@@ -837,6 +837,7 @@ fn effect_pin(
             let mut light = Vec::new();
             let mut white = Vec::new();
             let mut orange = 0;
+            let mut gold = 0;
             for &[x, y, r, g, b, _] in pin {
                 let [cr, cg, cb] = pixels.absolute(cx + dx + x, cy + dy + y)?.map(u16::from);
                 let max = cr.max(cg).max(cb);
@@ -846,7 +847,10 @@ fn effect_pin(
                     white.push((sum, max - cr.min(cg).min(cb)));
                 } else {
                     light.push(sum);
-                    orange += u8::from(cr >= cg + 8 && cg >= cb + 3);
+                    // A gold sweep also has R > G > B. The pin has a saturated orange
+                    // background on both sides of the white strokes, even when dimmed.
+                    orange += u8::from(cr >= cg + 40 && cg >= cb + 22);
+                    gold += u8::from(cr + 3 >= cg && cg >= cb + 35 && cr >= cb + 45);
                 }
             }
             light.sort_unstable();
@@ -863,10 +867,45 @@ fn effect_pin(
             if strokes >= 7 && orange >= 7 {
                 return Some(true);
             }
+            // Divine flash can saturate the orange pin to yellow. Only accept
+            // that colour with the needle and its surrounding gaps intact.
+            if matches!(cy, 140 | 160)
+                && strokes >= 7
+                && gold >= 7
+                && gold_pin_shape(pixels, cx + dx, cy + dy + 3)
+            {
+                return Some(true);
+            }
             partial += usize::from(strokes >= 6 && orange >= 6);
         }
     }
     (partial < partial_limit && (brightest >= 60 || visible)).then_some(false)
+}
+
+fn gold_pin_shape(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
+    let white = [(-6, 6), (-5, 5), (0, 0), (2, -4), (4, -4), (0, 2)];
+    let gaps = [(-9, 0), (-5, -6), (-2, -9), (6, 4), (8, 0), (4, 8), (0, 10)];
+    let strokes = white
+        .into_iter()
+        .filter(|&(dx, dy)| {
+            pixels.absolute(x + dx, y + dy).is_some_and(|[r, g, b]| {
+                r >= 100 && r.max(g).saturating_sub(b) <= 18 && r.abs_diff(g) < 15
+            })
+        })
+        .count();
+    strokes >= 4
+        && strokes
+            + gaps
+                .into_iter()
+                .filter(|&(dx, dy)| {
+                    pixels.absolute(x + dx, y + dy).is_some_and(|[r, g, b]| {
+                        g.saturating_sub(r) <= 4
+                            && g.saturating_sub(b) >= 30
+                            && r.saturating_sub(b) >= 40
+                    })
+                })
+                .count()
+            >= 11
 }
 
 fn white_title(pixels: Pixels<'_>, area: Rect) -> Option<Glyph> {

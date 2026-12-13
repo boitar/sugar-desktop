@@ -23,6 +23,108 @@ fn round() -> Round {
 }
 
 #[test]
+fn nightmare_rechecks_only_the_first_delivered_confirmation_on_an_uninterrupted_prompt() {
+    use sugar_core::{BoardFingerprint, InputCommand};
+    for case in [
+        "swallowed",
+        "slow delivery",
+        "left",
+        "disabled",
+        "fading",
+        "overlay",
+        "modal",
+        "unknown",
+        "changed",
+        "uncertain",
+        "checkbox only",
+        "still visible",
+        "delayed exit",
+    ] {
+        let mut run = round();
+        let mut view = RoundObservation::default();
+        let mut taps = Vec::new();
+        let frames = match case {
+            "still visible" => 46,
+            "checkbox only" | "delayed exit" => 40,
+            _ => 30,
+        };
+        for seq in 1..=frames {
+            let now = seq * 100;
+            if case == "slow delivery" && (3..=5).contains(&seq) {
+                continue;
+            }
+            let mut frame = FrameSnapshot::known(seq, PageId::NightmarePrompt);
+            view.entry.nightmare_confirm_ready = true;
+            match case {
+                "left" if seq >= 5 => frame.page = PageId::Loading,
+                "delayed exit" if seq >= 14 => frame.page = PageId::Loading,
+                "disabled" if seq >= 9 => view.entry.nightmare_confirm_ready = false,
+                "checkbox only" if seq >= 9 => {
+                    view.entry.nightmare_confirm_ready = false;
+                    view.entry.nightmare_checked = Some(true);
+                }
+                "fading" if seq >= 13 => frame.flags.blank_flash = true,
+                "overlay" if seq == 9 => frame.flags.overlay_incomplete = true,
+                "modal" if seq == 9 => frame.page = PageId::Confirmation,
+                "unknown" if seq == 9 => frame = FrameSnapshot::unknown(seq, None),
+                "changed" if seq >= 9 => frame = frame.with_board(BoardFingerprint(7)),
+                _ => {}
+            }
+            if let EngineStep::Act(a) = run.on_frame(now, frame, &view).engine {
+                assert_eq!(a.action, ActionTag::NightmareConfirm, "{case}");
+                assert_eq!(a.input, InputCommand::Tap([1160, 659].into()));
+                taps.push(now);
+                let report = if case == "uncertain" {
+                    DeliveryReport::DeliveryUnknown
+                } else {
+                    DeliveryReport::Sent
+                };
+                let delay = if case == "slow delivery" { 350 } else { 50 };
+                run.control(now + delay, EngineEvent::Delivery(a.attempt, report));
+            }
+        }
+        let expected = match case {
+            "swallowed" => vec![200, 1500],
+            "slow delivery" => vec![200, 1800],
+            "still visible" => vec![200, 1500, 4500],
+            _ => vec![200],
+        };
+        assert_eq!(taps, expected, "{case}");
+    }
+}
+
+#[test]
+fn nightmare_checkbox_does_not_spend_the_confirmation_retry() {
+    let mut run = round();
+    let mut view = RoundObservation::default();
+    let mut taps = vec![];
+    for seq in 1..=29 {
+        let now = seq * 100;
+        view.entry.nightmare_checked = Some(!taps.is_empty());
+        view.entry.nightmare_confirm_ready = true;
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                now,
+                FrameSnapshot::known(seq, PageId::NightmarePrompt),
+                &view,
+            )
+            .engine
+        {
+            taps.push((a.action, a.input));
+            run.control(
+                now + 50,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(taps.len(), 3, "{taps:?}");
+    assert_eq!(taps[0].0, ActionTag::NightmareHide);
+    assert_eq!(taps[0].1, sugar_core::InputCommand::Tap([787, 659].into()));
+    assert_eq!(taps[1].0, ActionTag::NightmareConfirm);
+    assert_eq!(taps[1], taps[2]);
+}
+
+#[test]
 fn confirmed_frames_report_the_rule_owner_and_candidates_report_engine_wait() {
     use sugar_core::{desire_shop::DesireShopStage, entry::TeamMode, seasons::Season};
 
@@ -1247,6 +1349,133 @@ fn ordinary_story_rearms_on_the_next_text_without_rearming_the_same_board() {
 }
 
 #[test]
+fn flash_next_pin_needs_visible_cards_and_a_consistent_recommendation() {
+    let mut run = round();
+    let mut obs = RoundObservation::default();
+    obs.cards.recommendations = [Some(false); 6];
+    for seq in 1..=6 {
+        obs.cards.flash_visible = if seq <= 3 { [None; 3] } else { [Some(true); 3] };
+        obs.cards.recommendations[2] = Some(seq < 5);
+        obs.cards.recommendations[4] = Some(seq >= 5);
+        let step = run.on_frame(
+            seq * 250,
+            FrameSnapshot::known(seq, PageId::FlashEffectNext),
+            &obs,
+        );
+        if seq < 6 {
+            assert!(
+                matches!(step.engine, EngineStep::Wait(_)),
+                "{seq} {:?}",
+                step.engine
+            );
+        } else {
+            let EngineStep::Act(a) = step.engine else {
+                panic!("stable recommendation missed")
+            };
+            assert_eq!(a.input, sugar_core::InputCommand::Tap([645, 319].into()));
+        }
+    }
+}
+
+#[test]
+fn flash_next_retries_original_row_unless_a_new_pin_or_new_board_is_verified() {
+    use sugar_core::{BoardFingerprint, InputCommand, reward_cards::FlashBadge::Ordinary};
+    for (new_pin, new_board, unavailable, expected) in [
+        (false, false, false, [969, 319]),
+        (true, false, false, [321, 299]),
+        (false, true, false, [645, 299]),
+        (false, false, true, [645, 299]),
+    ] {
+        let mut run = round();
+        let mut obs = RoundObservation::default();
+        obs.cards.flash_visible = [Some(true); 3];
+        obs.cards.flash_badges = [Some(Ordinary); 3];
+        obs.cards.recommendations = [Some(false); 6];
+        let mut taps = vec![];
+        for seq in 1..=45 {
+            let now = seq * 100;
+            obs.cards.recommendations[5] = Some(taps.is_empty());
+            obs.cards.recommendations[0] = Some(!taps.is_empty() && new_pin);
+            obs.cards.flash_visible[2] = Some(taps.is_empty() || !unavailable);
+            let board = if new_board && !taps.is_empty() { 2 } else { 1 };
+            let frame = FrameSnapshot::known(seq, PageId::FlashEffectNext)
+                .with_board(BoardFingerprint(board));
+            if let EngineStep::Act(a) = run.on_frame(now, frame, &obs).engine {
+                assert_eq!(a.action, ActionTag::FlashEffectChoose);
+                taps.push(a.input);
+                run.control(
+                    now + 1,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+                if taps.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            taps,
+            [
+                InputCommand::Tap([969, 319].into()),
+                InputCommand::Tap(expected.into())
+            ],
+            "new pin {new_pin}, new board {new_board}, unavailable {unavailable}"
+        );
+    }
+}
+
+#[test]
+fn flash_next_loaded_cards_are_not_blocked_by_unstable_badges_or_partial_pins() {
+    use sugar_core::reward_cards::FlashBadge::{Divine, Ordinary};
+    let mut run = round();
+    let mut obs = RoundObservation::default();
+    obs.cards.flash_visible = [Some(true); 3];
+    for seq in 1..=33 {
+        obs.cards.flash_badges = [
+            Some(Ordinary),
+            (seq % 2 == 0).then_some(Ordinary),
+            Some(Divine),
+        ];
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                seq * 100,
+                FrameSnapshot::known(seq, PageId::FlashEffectNext),
+                &obs,
+            )
+            .engine
+        {
+            assert_eq!(a.action, ActionTag::FlashEffectChoose);
+            return;
+        }
+    }
+    panic!("badge changes kept resetting the three visible cards");
+}
+
+#[test]
+fn flash_ordinary_after_whiteout_does_not_act_during_the_opening_sweep() {
+    let mut run = round();
+    let mut obs = RoundObservation::default();
+    for seq in 1..=16 {
+        if seq >= 5 {
+            obs.cards.flash_visible = [Some(true); 3];
+            obs.cards.recommendations[2] = Some(true);
+        }
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                seq * 105,
+                FrameSnapshot::known(seq, PageId::FlashEffect),
+                &obs,
+            )
+            .engine
+        {
+            assert!(seq >= 11, "premature choice on frame {seq}");
+            assert_eq!(a.input, sugar_core::InputCommand::Tap([969, 333].into()));
+            return;
+        }
+    }
+    panic!("a reliable recommendation should beat the fallback");
+}
+
+#[test]
 fn flash_retry_prefers_the_same_card_until_a_new_preset_or_page_is_seen() {
     use sugar_core::{InputCommand, reward_cards::FlashBadge};
     for (next, changed, expected) in [
@@ -1440,10 +1669,12 @@ fn expired_divine_flash_selection_releases_unknown_screen_recovery() {
 
     let mut run = round();
     let mut view = RoundObservation::default();
+    view.cards.flash_visible = [Some(true); 3];
     view.cards.recommendations[1] = Some(true);
     run.on_frame(0, FrameSnapshot::known(1, PageId::FlashEffectNext), &view);
+    run.on_frame(150, FrameSnapshot::known(2, PageId::FlashEffectNext), &view);
     let EngineStep::Act(flash) = run
-        .on_frame(250, FrameSnapshot::known(2, PageId::FlashEffectNext), &view)
+        .on_frame(250, FrameSnapshot::known(3, PageId::FlashEffectNext), &view)
         .engine
     else {
         panic!("expected the recommended effect");
@@ -1455,7 +1686,7 @@ fn expired_divine_flash_selection_releases_unknown_screen_recovery() {
     );
     let unknown = |seq| FrameSnapshot::unknown(seq, Some(MotionFingerprint(5)));
     assert!(matches!(
-        run.on_frame(500, unknown(3), &view).engine,
+        run.on_frame(500, unknown(4), &view).engine,
         EngineStep::Wait(_)
     ));
     assert_eq!(run.engine.pending_attempt(), Some(flash.attempt));
@@ -1463,7 +1694,7 @@ fn expired_divine_flash_selection_releases_unknown_screen_recovery() {
     let mut cleared = false;
     let mut attempted_safe_exit = false;
     for (index, now) in (2_000..20_000).step_by(500).enumerate() {
-        match run.on_frame(now, unknown(index as u64 + 4), &view).engine {
+        match run.on_frame(now, unknown(index as u64 + 5), &view).engine {
             EngineStep::Recover(recovery) if recovery.reason == Recovery::ClearRecognition => {
                 cleared = true
             }

@@ -214,6 +214,7 @@ struct Pending {
     origin_sequence: u64,
     delivery: DeliveryState,
     deadline: Deadline,
+    nightmare_retry_at: Option<u64>,
     transaction: Option<ActiveTransaction>,
     result_until: u64,
     settlement_interrupted: bool,
@@ -878,6 +879,14 @@ impl Engine {
                 .find(|p| awaiting(p));
             if let Some(pending) = pending {
                 pending.delivery = if report == DeliveryReport::Sent {
+                    if pending.action == ActionTag::NightmareConfirm
+                        && self
+                            .retries
+                            .get(&(pending.visit, pending.action))
+                            .is_some_and(|r| r.sends == 1)
+                    {
+                        pending.nightmare_retry_at = Some(self.now.saturating_add(1200));
+                    }
                     DeliveryState::Sent
                 } else {
                     DeliveryState::Uncertain
@@ -906,6 +915,19 @@ impl Engine {
             return EngineStep::Wait(WaitReason::StaleInput);
         }
         self.last_frame = Some(frame.sequence);
+        // Even a single interrupted frame cancels the early retry. Keep the NAV
+        // deadline intact and always let the current page decide the next tap.
+        if let Some(p) = &mut self.pending
+            && p.nightmare_retry_at.is_some()
+            && (!frame.flags.nightmare_retry_ready
+                || !frame.is_complete()
+                || frame.is_interrupt()
+                || frame.flags.crystal_spend.is_some()
+                || frame.key() != p.origin
+                || self.visit != p.visit)
+        {
+            p.nightmare_retry_at = None;
+        }
         if let Some(reason) = self.paused {
             return EngineStep::HoldForUser(reason);
         }
@@ -1468,7 +1490,9 @@ impl Engine {
                 }
                 continue;
             }
-            if !pending.deadline.elapsed(self.now) {
+            if !pending.deadline.elapsed(self.now)
+                && pending.nightmare_retry_at.is_none_or(|at| self.now < at)
+            {
                 let waiting = if pending.delivery == DeliveryState::AwaitingReport {
                     WaitReason::AwaitingDelivery
                 } else {
@@ -1647,6 +1671,13 @@ impl Engine {
             .get(&(self.visit, spec.tag))
             .copied()
             .unwrap_or_default();
+        // A checked hide box alone cannot prove the confirm button is still active.
+        if spec.tag == ActionTag::NightmareConfirm
+            && state.sends > 0
+            && !frame.flags.nightmare_retry_ready
+        {
+            return EngineStep::Wait(WaitReason::Idle);
+        }
         if self.now < state.ready_at {
             return EngineStep::Wait(WaitReason::BackoffUntil(state.ready_at));
         }
@@ -1717,6 +1748,7 @@ impl Engine {
             origin_sequence: frame.sequence,
             delivery: DeliveryState::AwaitingReport,
             deadline: Deadline::Running(self.now.saturating_add(policy.timeout_ms)),
+            nightmare_retry_at: None,
             transaction,
             result_until: self.now.saturating_add(RESULT_WINDOW_MS),
             settlement_interrupted: false,

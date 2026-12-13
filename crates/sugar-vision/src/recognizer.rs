@@ -1788,11 +1788,23 @@ impl<'a> Recognizer<'a> {
         if exit {
             let private = self.assets.private();
             let spec = &private.safety_rest_unavailable;
-            if let Some(crop) = pixels.crop(rect(&spec["rect"]))
-                && let Some(edges) = spec["edges"].as_array()
-            {
-                let w = array_num(&spec["searchSize"], 0);
-                let h = array_num(&spec["searchSize"], 1);
+            // Rest and training share the same 无法使用 caption, at different anchors.
+            let rest = rect(&spec["rect"]);
+            let training = Rect {
+                x: 984,
+                y: 140,
+                w: 136,
+                h: 52,
+            };
+            for area in [rest, training] {
+                let Some(crop) = pixels.crop(area) else {
+                    continue;
+                };
+                let Some(edges) = spec["edges"].as_array() else {
+                    break;
+                };
+                let w = array_num(&spec["searchSize"], 0).min(area.w - 71);
+                let h = array_num(&spec["searchSize"], 1).min(area.h - 11);
                 let contrast = spec["minimumContrast"].as_i64()? as i16;
                 let hit = spec["minimumHits"].as_u64()? as usize;
                 let light = |x, y| crop.rgb(x, y).map(i16::from).into_iter().sum::<i16>();

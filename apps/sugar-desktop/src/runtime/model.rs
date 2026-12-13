@@ -149,6 +149,7 @@ fn action_label(action: ActionTag) -> &'static str {
         LoginEnter => "登录游戏",
         CodexReturn => "返回法典槽位",
         FormationExit => "退出编队",
+        NightmareHide => "勾选噩梦模式不再显示",
         NightmareConfirm => "确认噩梦模式",
         EscapeClose => "关闭撤离菜单",
         OpenSafetyShop => "进入安全区商店",

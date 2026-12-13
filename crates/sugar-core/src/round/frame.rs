@@ -69,6 +69,9 @@ impl Round {
             .last_frame
             .is_some_and(|anchor| anchor.page == PageId::Dice);
         frame = original.season.normalize(dice.normalize(frame));
+        frame.flags.nightmare_retry_ready = frame.page == PageId::NightmarePrompt
+            && original.entry.nightmare_confirm_ready
+            && !frame.flags.blank_flash;
         if frame.page == PageId::Unknown
             && self.route_survey.observes_expanded()
             && original.season.s1.expanded_controls_verified

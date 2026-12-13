@@ -246,6 +246,16 @@ impl RuntimeManager {
                     .filter(|serial| !serial.is_empty())
                     .ok_or("请输入 ADB 设备序列号。")?
                     .to_owned();
+                // Keep the user's serial and working platform-tools. A portable
+                // install need not have an adb command on PATH.
+                let adb = if needs_local_adb(&adb, &serial, std::env::var_os("PATH").as_deref()) {
+                    tokio::task::spawn_blocking(MuMuInstallation::local_adb)
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .unwrap_or(adb)
+                } else {
+                    adb
+                };
                 let driver = match access {
                     DriverAccess::ReadOnly => AdbDriver::read_only(&adb, &serial),
                     DriverAccess::InputEnabled => {
@@ -734,6 +744,9 @@ fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
 
 fn display_driver_error(error: DriverError) -> String {
     match error {
+        DriverError::Transport("ADB process spawn") => {
+            "无法启动 ADB。请在设置中选择模拟器目录下的 adb.exe，再重新连接。".into()
+        }
         DriverError::DeadlineExceeded => "设备响应超时。".into(),
         DriverError::InvalidFrame(reason) => format!("画面无效 {reason}"),
         DriverError::BackendUnavailable(reason) => format!("设备不可用 {reason}"),
@@ -764,15 +777,21 @@ fn select_instance(instances: Vec<InstanceInfo>, id: u32) -> Result<InstanceInfo
     }
 }
 
+fn needs_local_adb(adb: &std::path::Path, serial: &str, path: Option<&std::ffi::OsStr>) -> bool {
+    adb == std::path::Path::new("adb")
+        && serial
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|addr| addr.ip().is_loopback() && addr.port() != 0)
+        && !path.is_some_and(|paths| {
+            std::env::split_paths(paths).any(|dir| dir.join("adb.exe").is_file())
+        })
+}
+
 fn bundled_mumu_adb(installation: &MuMuInstallation, configured: PathBuf) -> PathBuf {
     if configured != std::path::Path::new("adb") {
         return configured;
     }
-    ["nx_main/adb.exe", "shell/adb.exe"]
-        .into_iter()
-        .map(|path| installation.root().join(path))
-        .find(|path| path.is_file())
-        .unwrap_or(configured)
+    installation.adb().unwrap_or(configured)
 }
 
 fn restart_for(

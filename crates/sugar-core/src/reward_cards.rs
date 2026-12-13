@@ -270,6 +270,7 @@ pub struct CardsState {
     borrowed: bool,
     flash_scan: Option<FlashScan>,
     flash_pin: Option<(u64, usize)>,
+    flash_revealing: bool,
     blank_skip_sent: bool,
     flash_selected: Option<(PageId, PageVisit, usize)>,
     flash_denied: [bool; 3],
@@ -414,6 +415,8 @@ impl CardsState {
             .observe_entry(page, ctx.frame.quality, obs.linked_page.or(previous));
         self.seen = Some((page, ctx.visit));
         self.flash_pin = None;
+        self.flash_scan = None;
+        self.flash_revealing = false;
         self.entered_at = ctx.now_ms;
         let on_list = matches!(page, PageId::FlashList | PageId::CopyList | PageId::Removal);
         let same_list =
@@ -465,7 +468,6 @@ impl CardsState {
                 PageId::FlashEffect | PageId::FlashEffectNext | PageId::CardDetail
             )
         {
-            self.flash_scan = None;
             self.blank_skip_sent = false;
             self.flash_selected = None;
             self.flash_denied = [false; 3];
@@ -1737,7 +1739,10 @@ fn copy_confirm(
 impl CardsState {
     fn flash(&mut self, ctx: &RuleContext, cfg: &CardsConfig, obs: &CardsEvidence) -> RewardPlan {
         let divine = ctx.frame.page == PageId::FlashEffectNext;
-        if !divine && obs.flash_visible.iter().any(Option::is_none) {
+        let age = ctx.now_ms.saturating_sub(self.entered_at);
+        if obs.flash_visible.iter().any(Option::is_none) {
+            self.flash_pin = None;
+            self.flash_revealing = true;
             return idle();
         }
         let count = if divine { 6 } else { 3 };
@@ -1755,7 +1760,11 @@ impl CardsState {
         {
             return tap(ActionTag::FlashEffectSkip, point, Completion::Advanced);
         }
-        let allowed = |index: usize| !self.flash_denied[index % 3];
+        let visible = obs.flash_visible.contains(&Some(true));
+        let allowed = |index: usize| {
+            !self.flash_denied[index % 3]
+                && (!visible || obs.flash_visible[index % 3] == Some(true))
+        };
         let available: Vec<_> = (0..count).filter(|i| allowed(*i)).collect();
         if available.is_empty() {
             return if cfg.debug {
@@ -1776,31 +1785,32 @@ impl CardsState {
         }
         if cfg.enabled && !self.borrowed {
             let pin = available.iter().copied().find(|i| {
-                obs.recommendations[*i] == Some(true)
-                    && (divine || obs.flash_visible[*i] == Some(true))
+                obs.recommendations[*i] == Some(true) && obs.flash_visible[*i % 3] == Some(true)
             });
             // A moving gold edge can pass the pin template for one frame after the whiteout.
             let previous = self.flash_pin;
             self.flash_pin = pin.map(|i| (ctx.frame.sequence, i));
             if let Some(index) = pin {
-                if divine
-                    || self.flash_denied.contains(&true)
+                // On a whiteout the pin can return before the cards accept input.
+                if self.flash_revealing && age < 1000 {
+                    return idle();
+                }
+                if self.flash_denied.contains(&true)
                     || previous == Some((ctx.frame.sequence.saturating_sub(1), index))
                 {
                     return self.pick_flash(ctx, index, true);
                 }
-                if previous.is_none() || ctx.now_ms.saturating_sub(self.entered_at) < 1500 {
+                if previous.is_none() || age < 1500 {
                     return idle();
                 }
             }
         }
         // A new pin above wins. Losing the pin alone is not a reason to move the retry.
-        if !divine
-            && let Some((page, visit, index)) = self.flash_selected
+        if let Some((page, visit, index)) = self.flash_selected
             && page == ctx.frame.page
             && visit == ctx.visit
             && allowed(index)
-            && obs.flash_visible[index] == Some(true)
+            && obs.flash_visible[index % 3] == Some(true)
         {
             return self.pick_flash(ctx, index, cfg.enabled);
         }
@@ -1822,22 +1832,15 @@ impl CardsState {
         {
             return self.pick_flash(ctx, index, cfg.enabled);
         }
-        let visible = obs.flash_visible.contains(&Some(true));
-        let unknown_art = !visible && obs.flash_visible.iter().any(Option::is_none);
         let uncertain = cfg.enabled
             && !self.borrowed
             && available.iter().any(|i| obs.recommendations[*i].is_none());
-        let ambiguous = uncertain && !divine && obs.flash_visible.iter().all(|v| *v == Some(true));
-        if !has_badge_rule
-            && (unknown_art || uncertain && visible && !ambiguous)
-            && (!divine || uncertain)
-            && !obs.meditation
-            && !self.borrowed
-        {
+        let loaded = obs.flash_visible == [Some(true); 3];
+        if !has_badge_rule && uncertain && visible && !loaded && !obs.meditation && !self.borrowed {
             self.flash_scan = None;
             return idle();
         }
-        let empty = (!divine || uncertain) && !visible && !unknown_art;
+        let empty = (!divine || uncertain) && !visible;
         if cfg.enabled || empty || self.borrowed || has_badge_rule {
             let now = ctx.now_ms;
             // Only a different choice should restart the scan, not particles on other cards.
@@ -1858,10 +1861,8 @@ impl CardsState {
                 scan.sequence = ctx.frame.sequence;
                 scan.frames = scan.frames.saturating_add(1);
             }
-            let age = now.saturating_sub(self.entered_at);
             let grace = if divine { 1750 } else { 1500 };
-            let loaded_ordinary =
-                !divine && ordinary.is_some() && obs.flash_visible == [Some(true); 3];
+            let loaded_ordinary = ordinary.is_some() && loaded;
             if age < grace
                 || ((age < 3000 || !loaded_ordinary)
                     && (now.saturating_sub(scan.first) < 600 || scan.frames < 3))
@@ -1884,7 +1885,6 @@ impl CardsState {
                 }
             }
             if !has_badge_rule && obs.meditation && cfg.enabled && !divine {
-                let loaded = obs.flash_visible.iter().all(|v| *v == Some(true));
                 if age < 3000 && (!loaded || uncertain || obs.flash_right_skip_ready != Some(true))
                 {
                     return idle();

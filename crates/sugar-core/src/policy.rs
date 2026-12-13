@@ -176,7 +176,7 @@ actions! {
     CodexGodConfirm=>TX,
 
     Navigate=>NAV, HomeOpen=>NAV, BranchEntry=>NAV, LoginEnter=>NAV, CodexReturn=>NAV, FormationExit=>NAV,
-    NightmareConfirm=>NAV, EscapeClose=>NAV, OpenSafetyShop=>NAV, LeaveShop=>NAV, SafetySkip=>NAV,
+    NightmareHide=>NAV, NightmareConfirm=>NAV, EscapeClose=>NAV, OpenSafetyShop=>NAV, LeaveShop=>NAV, SafetySkip=>NAV,
     CheckpointConfirm=>NAV, SkipReward=>NAV, RefineFreeEquipment=>NAV, WaypointReturn=>NAV,
     ClinicReportConfirm=>NAV, EnterSeason=>NAV, WorkshopLeave=>NAV, GearEngravingSkip=>NAV,
     Reconnect=>dismiss(NAV,&[PageId::NetworkDialog]),

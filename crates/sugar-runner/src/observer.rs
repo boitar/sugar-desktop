@@ -394,14 +394,21 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             .flags
             .crystal_spend
             .or_else(|| rules.dice.crystal_spend(frame));
-        let memory_limit_dialog = frame.page == PageId::Unknown
+        let verified_dialog = frame.page == PageId::Unknown
             && !frame.flags.network_retry
             && !frame.flags.overlay_incomplete
             && frame.flags.crystal_spend.is_none()
-            && rules.common.modal.ocr_meaning
-                == Some(sugar_core::modal::ModalMeaning::RewardMemoryLimit)
             && rules.common.modal.ocr_confirm.is_some();
-        if memory_limit_dialog {
+        let dialog_proof = match rules.common.modal.ocr_meaning.filter(|_| verified_dialog) {
+            Some(sugar_core::modal::ModalMeaning::RewardMemoryLimit) => {
+                Some("reward-memory-limit-dialog")
+            }
+            Some(sugar_core::modal::ModalMeaning::FreeEquipmentRefine) => {
+                Some("equipment-refine-credit-dialog")
+            }
+            _ => None,
+        };
+        if dialog_proof.is_some() {
             frame.page = PageId::Confirmation;
             frame.subtype = None;
             frame.quality = sugar_core::FrameQuality::Known;
@@ -435,8 +442,8 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
                     Some("sortie-evidence".into())
                 } else if rules.route.survey_node_details && frame.page == PageId::ExpandedMap {
                     Some("route-map-node-details".into())
-                } else if memory_limit_dialog {
-                    Some("reward-memory-limit-dialog".into())
+                } else if let Some(proof) = dialog_proof {
+                    Some(proof.into())
                 } else if treasury {
                     Some("treasury-chest-foreground".into())
                 } else {

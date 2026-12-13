@@ -138,6 +138,175 @@ fn flash_notice_pattern_replays_through_live_observer_and_waits_before_closing()
 }
 
 #[test]
+#[ignore = "requires the CN +60 equipment refinement diagnostic and local models"]
+fn cn_refine_credit_footer_follows_only_the_sent_refinement() {
+    use sugar_core::{FrameSnapshot, InputCommand, PageId, round::RoundObservation};
+    let mut observer = observer_with(ocr_fixture::models());
+    let compiled = compile(&mut observer, |_| {});
+    let new_round = || {
+        Round::new(
+            compiled.engine,
+            compiled.round.clone(),
+            GoalLedger::new(compiled.goals.clone()),
+            0,
+        )
+    };
+    let mut run = new_round();
+    let photo = image(&required_path("SUGAR_REFINE_60"));
+    let pixels = RgbaFrame::new(photo.clone().into_raw()).unwrap();
+    let mut blank = photo;
+    for y in 270..350 {
+        for x in 493..780 {
+            blank.put_pixel(x, y, image::Rgba([23, 23, 23, 255]));
+        }
+    }
+    let masked = observer
+        .observe(
+            &RgbaFrame::new(blank.into_raw()).unwrap(),
+            1,
+            &run.config,
+            &run.goals,
+        )
+        .unwrap();
+    assert_ne!(
+        masked.rules.common.modal.ocr_meaning,
+        Some(sugar_core::modal::ModalMeaning::FreeEquipmentRefine)
+    );
+    assert_eq!(masked.diagnosis.frame.page, PageId::Unknown);
+    let mut entry = RoundObservation::default();
+    entry.equipment.refine_ready = true;
+    let mut sent = None;
+    for seq in 1..=35 {
+        if let EngineStep::Act(a) = run
+            .on_frame(
+                seq * 100,
+                FrameSnapshot::known(seq, PageId::EquipmentRecipient),
+                &entry,
+            )
+            .engine
+        {
+            assert_eq!(a.action, ActionTag::RefineFreeEquipment);
+            run.control(
+                seq * 100 + 55,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+            sent = Some(seq);
+            break;
+        }
+    }
+    let first = sent.expect("source action");
+    for (mut round, linked) in [(run, true), (new_round(), false)] {
+        let mut tap = None;
+        for seq in first + 1..=first + 8 {
+            let seen = observer
+                .observe_with_confirmation_hint(&pixels, seq, &round.config, &round.goals, linked)
+                .unwrap();
+            assert_eq!(seen.diagnosis.frame.page, PageId::Confirmation);
+            let step = round.on_frame(seq * 100, seen.diagnosis.frame, &seen.rules);
+            eprintln!(
+                "{seq} linked={linked} {:?} {:?} {:?}",
+                seen.diagnosis.frame.page, seen.rules.common.modal.ocr_meaning, step.engine
+            );
+            if let EngineStep::Act(a) = step.engine {
+                assert_eq!(a.action, ActionTag::DismissModal);
+                tap = Some(a.input);
+                break;
+            }
+        }
+        if linked {
+            assert_eq!(tap, Some(InputCommand::Tap([775, 454].into())));
+        } else {
+            // Cancel text can be a few pixels off the layout centre.
+            assert!(
+                matches!(tap, Some(InputCommand::Tap(p)) if (400..=480).contains(&p.0[0]) && (430..=480).contains(&p.0[1]))
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires F06 prompt captures, performance timelines and local assets"]
+fn nightmare_replay_keeps_the_first_tap_and_only_advances_the_retry() {
+    use sugar_core::{FrameSnapshot, InputCommand, PageId};
+    let root = required_path("SUGAR_H02_LIVE");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |_| {});
+    let mut actual = vec![];
+    for (session, first, sample, expected_retry) in [
+        ("nav5", 80, 87, Some(92)),
+        ("nav3", 174, 172, None),
+        ("navfinal", 102, 108, Some(114)),
+        ("navend", 79, 86, Some(91)),
+    ] {
+        let dir = root.join(session);
+        let mut run = Round::new(
+            compiled.engine,
+            compiled.round.clone(),
+            GoalLedger::new(compiled.goals.clone()),
+            0,
+        );
+        let pixels =
+            RgbaFrame::new(image(&dir.join(format!("{sample:06}-p16.png"))).into_raw()).unwrap();
+        let seen = observer
+            .observe(&pixels, 1, &run.config, &run.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, PageId::NightmarePrompt);
+        assert!(seen.rules.entry.nightmare_confirm_ready || expected_retry.is_none());
+        // Retain the logged first decision. The sparse screenshots are not
+        // synchronized with dispatch. Hold the sampled button through the
+        // recorded page interval, even after an earlier retry.
+        let mut taps = vec![];
+        let mut start = 0;
+        for line in fs::read_to_string(dir.join("performance.jsonl"))
+            .unwrap()
+            .lines()
+        {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            if row["kind"] != "frame" {
+                continue;
+            }
+            let seq = row["sequence"].as_u64().unwrap();
+            if seq + 1 < first {
+                continue;
+            }
+            let now = row["decisionEndUs"].as_u64().unwrap();
+            let mut view = seen.rules.clone();
+            if seq == first {
+                start = now;
+                view.entry.nightmare_confirm_ready = true;
+            }
+            if row["pageId"] != 16 {
+                run.on_frame(now / 1000, FrameSnapshot::unknown(seq, None), &view);
+                break;
+            }
+            let frame = FrameSnapshot {
+                sequence: seq,
+                ..seen.diagnosis.frame
+            };
+            if let EngineStep::Act(a) = run.on_frame(now / 1000, frame, &view).engine {
+                assert_eq!(a.action, ActionTag::NightmareConfirm);
+                assert_eq!(a.input, InputCommand::Tap([1160, 659].into()));
+                taps.push(seq);
+                eprintln!("{session} frame={seq} +{}ms", (now - start) / 1000);
+                run.control(
+                    now / 1000 + 55,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        actual.push((
+            taps,
+            std::iter::once(first)
+                .chain(expected_retry)
+                .collect::<Vec<_>>(),
+        ));
+    }
+    assert!(actual.iter().all(|(got, want)| got == want), "{actual:?}");
+}
+
+#[test]
 #[ignore = "requires the photographed CN nightmare confirmation and local assets"]
 fn s5_nightmare_confirmation_works_without_a_hide_checkbox() {
     use sugar_core::{InputCommand, LogicalPoint, PageId};
@@ -466,6 +635,66 @@ fn f06_full_equipment_names_keep_the_elite_route_demand() {
             "{armor} + {accessory}"
         );
     }
+}
+
+#[test]
+#[ignore = "requires SUGAR_S5_TRAINING captures before and after skipping a training card"]
+fn safety_leaves_after_training_but_not_on_the_card_choice() {
+    use sugar_core::PageId;
+    let dir = required_path("SUGAR_S5_TRAINING");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |v| {
+        *v = serde_json::from_slice(
+            &fs::read(dir.parent().unwrap().join("01-s5/settings.json")).unwrap(),
+        )
+        .unwrap();
+    });
+    let mut round = Round::new(
+        compiled.engine,
+        compiled.round,
+        GoalLedger::new(compiled.goals),
+        0,
+    );
+    let mut actions = vec![];
+    for (index, name) in [
+        "001109-p21.png",
+        "001137-p21.png",
+        "001140-p3.png",
+        "001147-p29.png",
+        "001151-p29.png",
+        "001231-wait5.png",
+        "001315-wait5.png",
+        "001398-wait5.png",
+        "001481-wait5.png",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let frame = RgbaFrame::new(image(&dir.join(name)).into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, index as u64 + 1, &round.config, &round.goals)
+            .unwrap();
+        if index < 5 {
+            assert!(!seen.rules.route.safety.exit_ready, "{name}");
+            continue;
+        }
+        assert_eq!(seen.diagnosis.frame.page, PageId::Safety, "{name}");
+        assert!(seen.rules.route.safety.exit_ready, "{name}");
+        let now = index as u64 * 150;
+        if let EngineStep::Act(a) = round
+            .on_frame(now, seen.diagnosis.frame, &seen.rules)
+            .engine
+        {
+            actions.push(a.action);
+            round.control(
+                now + 1,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(actions, [ActionTag::SafetySkip]);
 }
 
 #[test]
@@ -1837,6 +2066,210 @@ fn flash_fade_then_loaded_cards_follow_the_four_live_timelines() {
         sugar_core::InputCommand::Tap([323, 333].into())
     );
     assert!(sequence <= 3);
+}
+
+#[test]
+#[ignore = "requires local F06 flash captures"]
+fn flash_f06_timing_replays_loaded_cards_and_an_ignored_early_tap() {
+    use sugar_core::{InputCommand, PageId};
+    let root = required_path("SUGAR_H02_LIVE").join("navend");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |_| {});
+    // These are sampled images, not the original decision frames. Inject an
+    // input blackout and a deterministic transition to compare the same traces.
+    let mut mismatches = Vec::new();
+    for (label, first, clear, switch_ms, accepts_ms, expected) in [
+        (
+            "whiteout",
+            "001392-p37",
+            "001399-FlashEffectChoose",
+            525,
+            1000,
+            [646, 333],
+        ),
+        ("gold", "008724-p38", "008733-p38", 945, 1000, [645, 299]),
+        (
+            "loaded",
+            "001399-FlashEffectChoose",
+            "001399-FlashEffectChoose",
+            0,
+            0,
+            [646, 333],
+        ),
+        (
+            "offset",
+            "002668-FlashEffectChoose",
+            "002668-FlashEffectChoose",
+            0,
+            0,
+            [321, 319],
+        ),
+        ("late", "005895-p38", "005904-p38", 945, 1000, [321, 299]),
+    ] {
+        let load = |name: &str| {
+            RgbaFrame::new(image(&root.join(format!("{name}.png"))).into_raw()).unwrap()
+        };
+        let (initial, loaded, next) = (load(first), load(clear), load("001444-p23"));
+        let mut run = Round::new(
+            compiled.engine,
+            compiled.round.clone(),
+            GoalLedger::new(compiled.goals.clone()),
+            0,
+        );
+        let mut taps = vec![];
+        let mut accepted = false;
+        let mut exit = None;
+        for seq in 1..=61 {
+            let now = (seq - 1) * 105;
+            let pixels = if accepted {
+                &next
+            } else if now < switch_ms {
+                &initial
+            } else {
+                &loaded
+            };
+            let seen = observer
+                .observe(pixels, seq, &run.config, &run.goals)
+                .unwrap();
+            let page = seen.diagnosis.frame.page;
+            let step = run.on_frame(now, seen.diagnosis.frame, &seen.rules);
+            if accepted && page == PageId::Settlement && run.engine.current_page() == Some(page) {
+                exit = Some(now);
+                break;
+            }
+            if let EngineStep::Act(a) = step.engine {
+                assert_eq!(a.action, ActionTag::FlashEffectChoose);
+                taps.push((now, a.input));
+                run.control(
+                    now + 55,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+                accepted = now >= accepts_ms;
+            }
+        }
+        eprintln!("{label}: {taps:?} exit={exit:?}");
+        if taps.len() != 1 || taps[0].1 != InputCommand::Tap(expected.into()) || exit.is_none() {
+            mismatches.push(label);
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+#[ignore = "requires H02 local flash captures and annotated CN pins"]
+fn flash_f06_sweep_is_not_a_pin_and_real_presets_survive() {
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |_| {});
+    let goals = GoalLedger::new(compiled.goals);
+    let pins: Vec<(PathBuf, Option<usize>)> =
+        serde_json::from_slice(&fs::read(required_path("SUGAR_H02_PINS")).unwrap()).unwrap();
+    assert!(!pins.is_empty());
+    let root = required_path("SUGAR_H02_LIVE");
+    let mut failures = vec![];
+    for (path, expected) in pins.into_iter().chain(
+        [
+            ("navend/008724-p38.png", None),
+            ("navend/008725-FlashEffectChoose.png", None),
+            ("navend/008733-p38.png", None),
+            ("navend/008748-FlashEffectChoose.png", None),
+            ("navend/005895-p38.png", None),
+            // The gold wash turns the left pin yellow. Its white needle is still visible.
+            ("navend/005904-p38.png", Some(0)),
+            ("navend/005952-FlashEffectChoose.png", Some(0)),
+            ("navend/000649-FlashEffectChoose.png", None),
+            ("navend/001399-FlashEffectChoose.png", Some(1)),
+            ("navend/006635-FlashEffectChoose.png", Some(0)),
+            ("navend/002668-FlashEffectChoose.png", Some(3)),
+            ("nav3/001055-p38.png", None),
+            ("nav3/005273-p38.png", None),
+            ("nav3/004965-p37.png", None),
+            ("nav3/009233-FlashEffectChoose.png", Some(1)),
+            ("nav5/003290-FlashEffectChoose.png", Some(2)),
+        ]
+        .map(|(path, pin)| (root.join(path), pin)),
+    ) {
+        let cards = RgbaFrame::new(image(&path).into_raw()).unwrap();
+        let seen = observer
+            .observe(&cards, 1, &compiled.round, &goals)
+            .unwrap();
+        assert!(matches!(
+            seen.diagnosis.frame.page,
+            sugar_core::PageId::FlashEffect | sugar_core::PageId::FlashEffectNext
+        ));
+        let found = seen
+            .rules
+            .cards
+            .recommendations
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (*p == Some(true)).then_some(i))
+            .collect::<Vec<_>>();
+        if found != expected.into_iter().collect::<Vec<_>>() {
+            failures.push((path, expected, found));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+#[ignore = "requires SUGAR_S5_RUN and the F04-1 flash originals"]
+fn flash_gold_pin_beats_skip_but_the_animated_border_is_not_a_pin() {
+    let root = required_path("SUGAR_H02_LIVE").join("navend");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let compiled = compile(&mut observer, |_| {});
+    let left = image(&root.join("005904-p38.png"));
+    // The S5 side capture is after Skip, with the modal already open.
+    // Replay just the unobscured corner on a live, unpinned three-card board.
+    let dialog = image(&required_path("SUGAR_S5_RUN").join("013763-FlashEffectSkip.png"));
+    let bare = image(
+        &required_path("SUGAR_S5_RUN").join("021855-fx38-1797162248042373-1797162248438068.png"),
+    );
+    let mut right = bare.clone();
+    for y in 120..170 {
+        for x in 1075..1120 {
+            right.put_pixel(x, y, *dialog.get_pixel(x, y));
+        }
+    }
+    for (board, x) in [(bare, None), (left, Some(321)), (right, Some(969))] {
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round.clone(),
+            GoalLedger::new(compiled.goals.clone()),
+            0,
+        );
+        let pixels = RgbaFrame::new(board.into_raw()).unwrap();
+        let mut chosen = None;
+        for seq in 1..=32 {
+            let seen = observer
+                .observe(&pixels, seq, &round.config, &round.goals)
+                .unwrap();
+            assert_eq!(
+                seen.diagnosis.frame.page,
+                sugar_core::PageId::FlashEffectNext
+            );
+            if let EngineStep::Act(a) = round
+                .on_frame(seq * 110, seen.diagnosis.frame, &seen.rules)
+                .engine
+            {
+                chosen = Some((a.action, a.input));
+                break;
+            }
+        }
+        let (action, point) = match x {
+            None => (ActionTag::FlashEffectSkip, [1160, 669]),
+            Some(x) => (ActionTag::FlashEffectChoose, [x, 299]),
+        };
+        assert_eq!(
+            chosen,
+            Some((action, sugar_core::InputCommand::Tap(point.into())))
+        );
+    }
 }
 
 #[test]
@@ -4824,4 +5257,196 @@ async fn permanent_adb_failure_reaches_the_crystal_guard_through_runner() {
     );
     drop(channels);
     task.await.unwrap();
+}
+
+#[test]
+#[ignore = "requires SUGAR_S5_RUN pointing to the collected S5 run and SUGAR_AUDIT_ASSETS"]
+fn s5_final_exit_after_battle_counts_only_after_storage_and_return() {
+    use sugar_core::{FrameSnapshot, PageId, round::RoundObservation};
+    let dir = required_path("SUGAR_S5_RUN");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let mut profile = compile(&mut observer, |v| {
+        *v = serde_json::from_slice(&fs::read(dir.join("settings.json")).unwrap()).unwrap();
+    });
+    profile.round.entry.complete_rounds = 3;
+    let read = |observer: &mut LiveObserver<_>, file: &str| {
+        let pixels = RgbaFrame::new(image(&dir.join(file)).into_raw()).unwrap();
+        observer
+            .observe(
+                &pixels,
+                1,
+                &profile.round,
+                &GoalLedger::new(profile.goals.clone()),
+            )
+            .unwrap()
+    };
+    let mut run = Round::new(
+        profile.engine,
+        profile.round.clone(),
+        GoalLedger::new(profile.goals.clone()),
+        0,
+    );
+    let mut seq = 0;
+    let mut drive = |run: &mut Round, mut frame: FrameSnapshot, rules: &RoundObservation| {
+        for _ in 0..8 {
+            seq += 1;
+            frame.sequence = seq;
+            let now = seq * 510;
+            if let EngineStep::Act(a) = run.on_frame(now, frame, rules).engine {
+                run.control(
+                    now + 1,
+                    EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+                );
+                return Some(a.action);
+            }
+        }
+        None
+    };
+    let mut view = RoundObservation::default();
+    view.entry.mode = Some(profile.round.entry.mode);
+    view.entry.team_storage = Some(true);
+    let entry = FrameSnapshot::known(1, PageId::Formation);
+    assert_eq!(drive(&mut run, entry, &view), Some(ActionTag::TeamEnter));
+    let detached = read(&mut observer, "017012-p24.png");
+    assert!(detached.rules.common.final_checkpoint_exit);
+    drive(&mut run, detached.diagnosis.frame, &detached.rules);
+    assert!(!run.common.flow.cleared);
+    let traces = [
+        (
+            7724,
+            [1714, 3402, 6440, 7169, 8347],
+            [8466, 8471, 8490],
+            8614,
+        ),
+        (
+            16765,
+            [10563, 12384, 15299, 16003, 17012],
+            [17130, 17134, 17152],
+            17279,
+        ),
+        (
+            25576,
+            [19139, 21260, 23929, 24765, 25753],
+            [25871, 25877, 25896],
+            26019,
+        ),
+    ];
+    for (index, (fight, checkpoints, results, season)) in traces.into_iter().enumerate() {
+        let before = index as u64;
+        let first_battle = read(
+            &mut observer,
+            [
+                "001232-wait19.png",
+                "009647-wait19.png",
+                "019548-wait19.png",
+            ][index],
+        );
+        assert_eq!(first_battle.diagnosis.frame.page, PageId::Battle);
+        drive(&mut run, first_battle.diagnosis.frame, &first_battle.rules);
+        for checkpoint in checkpoints {
+            let last = checkpoint == checkpoints[4];
+            if last {
+                let battle = read(&mut observer, &format!("{fight:06}-wait19.png"));
+                assert_eq!(battle.diagnosis.frame.page, PageId::Battle);
+                drive(&mut run, battle.diagnosis.frame, &battle.rules);
+            }
+            let file = format!("{checkpoint:06}-p24.png");
+            let end = read(&mut observer, &file);
+            assert_eq!(end.diagnosis.frame.page, PageId::CheckpointNotice, "{file}");
+            assert_eq!(end.rules.common.final_checkpoint_exit, last, "{file}");
+            drive(&mut run, end.diagnosis.frame, &end.rules);
+            assert_eq!(run.common.flow.cleared, last, "{file}");
+            assert_eq!(run.entry.completed_rounds(), before);
+        }
+        for seq in results {
+            let suffix = if seq == results[0] {
+                "p40"
+            } else {
+                "ExplorationResultContinue"
+            };
+            let result = read(&mut observer, &format!("{seq:06}-{suffix}.png"));
+            assert_eq!(result.diagnosis.frame.page, PageId::ExplorationResult);
+            if seq == results[2] {
+                // The level reward shares the same page but cannot certify a clear.
+                assert_eq!(
+                    result.rules.common.result,
+                    sugar_core::rules_common::ResultOutcome::Unread
+                );
+            }
+            drive(&mut run, result.diagnosis.frame, &result.rules);
+        }
+        assert!(run.common.flow.result, "round {}", index + 1);
+        assert_eq!(run.entry.completed_rounds(), before);
+        // Model the verified post-cleanup warehouse. No real game input.
+        let mut store = RoundObservation::default();
+        store.common.storage.removable = [Some(false); 3];
+        assert_eq!(
+            drive(
+                &mut run,
+                FrameSnapshot::known(1, PageId::StorageList),
+                &store
+            ),
+            Some(ActionTag::StorageContinue)
+        );
+        assert_eq!(run.entry.completed_rounds(), before);
+        let list = read(&mut observer, &format!("{season:06}-p55.png"));
+        drive(&mut run, list.diagnosis.frame, &list.rules);
+        let next = drive(&mut run, entry, &view);
+        assert_eq!(run.entry.completed_rounds(), before + 1);
+        assert_eq!(
+            u64::from(run.entry.consecutive_rounds()),
+            before + 1,
+            "{:?}",
+            run.entry
+        );
+        if index < 2 {
+            assert_eq!(next, Some(ActionTag::TeamEnter));
+        } else {
+            assert_ne!(next, Some(ActionTag::TeamEnter));
+            assert_eq!(
+                run.entry.stop,
+                Some(sugar_core::entry::EntryStop::Consecutive(3))
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires F04-1 checkpoints and SUGAR_AUDIT_ASSETS"]
+fn only_final_checkpoint_has_leave_instead_of_temporary_return() {
+    let root = required_path("SUGAR_H02_LIVE");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let profile = compile(&mut observer, |_| {});
+    let goals = GoalLedger::new(profile.goals);
+    let mut samples = 0;
+    for session in [
+        "nav3", "nav5", "navend", "navfinal", "s3", "s4", "s5", "zero5", "zero5b",
+    ] {
+        for entry in std::fs::read_dir(root.join(session)).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_str().unwrap();
+            if !file.ends_with("-p24.png") {
+                continue;
+            }
+            let frame = RgbaFrame::new(image(&path).into_raw()).unwrap();
+            let obs = observer.observe(&frame, 1, &profile.round, &goals).unwrap();
+            let final_screen = matches!(
+                (session, file),
+                ("nav5", "008747-p24.png")
+                    | ("navend", "008847-p24.png")
+                    | ("s5", "009392-p24.png")
+                    | ("zero5b", "005710-p24.png")
+            );
+            assert_eq!(
+                obs.rules.common.final_checkpoint_exit, final_screen,
+                "{session}/{file}"
+            );
+            samples += 1;
+        }
+    }
+    assert_eq!(samples, 29);
 }

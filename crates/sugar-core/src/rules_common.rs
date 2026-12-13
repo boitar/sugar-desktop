@@ -160,6 +160,7 @@ pub struct CommonObservation {
     pub story_side: Option<StorySide>,
     pub battle: BattleObservation,
     pub checkpoint: CheckpointObservation,
+    pub final_checkpoint_exit: bool,
     pub required_goal_unavailable: bool,
     pub checkpoint_retry: Option<RuleDecision>,
     pub result: ResultOutcome,
@@ -342,6 +343,7 @@ pub struct CommonState {
     enemy_info_unread: Option<u64>,
     battle_declare_unread: Option<u64>,
     battle_vote: BattleVote,
+    battle_seen: bool,
     checkpoint_unread: Option<u64>,
     storage_unread: Option<u64>,
     storage_deletions: [Option<StorageDeletion>; 3],
@@ -495,6 +497,7 @@ impl CommonState {
 
     pub fn observe_confirmed(&mut self, ctx: &RuleContext, obs: &CommonObservation) {
         if ctx.frame.is_complete() && ctx.frame.page == PageId::Battle {
+            self.battle_seen = true;
             self.battle_vote.observe(ctx, obs.battle.declaration_sample);
         }
         let page = ctx.frame.page;
@@ -537,6 +540,18 @@ impl CommonState {
 
         if page == PageId::Battle && self.progress_tenths.is_some_and(|progress| progress >= 39) {
             self.flow.boss = true;
+        }
+        // A short final map can hide both the floor marker and the approach
+        // to the boss. The last reward screen has a distinct Leave button.
+        if page == PageId::CheckpointNotice
+            && self.battle_seen
+            && obs.final_checkpoint_exit
+            && !matches!(obs.checkpoint, CheckpointObservation::Reached(0..=3))
+            && !self.flow.failed
+            && !self.flow.escape_seen
+        {
+            self.flow.boss = true;
+            self.flow.cleared = true;
         }
         if page == PageId::PowerNotice
             || page == PageId::ExplorationResult && obs.result == ResultOutcome::Failure

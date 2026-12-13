@@ -44,6 +44,7 @@ impl Observation {
             blank_flash: flag("blankFlash")?,
             startup_season_observation: flag("startupSeasonObservation")?,
             route_survey_exit: false,
+            nightmare_retry_ready: false,
             crystal_spend: evidence.crystal_spend,
             loop_fingerprint: None,
         };

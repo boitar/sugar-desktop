@@ -12,6 +12,7 @@ use serde::Serialize;
 const SETTLE_MS: u64 = 90;
 const UNREAD_MS: u64 = 8_000;
 const TRANSITION_MS: u64 = 30_000;
+const AUTO_STALL_MS: u64 = 65_000;
 const MAX_REJECTED: u8 = 3;
 
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -47,7 +48,8 @@ pub struct CombatState {
     uncredited: Option<Pending>,
     rejected: u8,
     declare_retried: bool,
-    unread_since: Option<u64>,
+    unread_since: Option<(u64, u64)>,
+    auto_idle_since: Option<u64>,
     end_ready_since: Option<u64>,
     auto_board: Option<AutoProgress>,
     progress: u64,
@@ -108,8 +110,14 @@ impl CombatState {
         text: &str,
         limit: u64,
     ) -> RuleDecision {
-        let since = *self.unread_since.get_or_insert(ctx.now_ms);
-        if cfg.strategy != Strategy::Suggest && ctx.now_ms.saturating_sub(since) >= limit {
+        // A hidden toolbar and an unreadable choice panel have different
+        // budgets. Do not charge an auto-play animation to the next prompt.
+        let (budget, since) = self.unread_since.get_or_insert((limit, ctx.now_ms));
+        if cfg.strategy == Strategy::Auto && *budget != limit {
+            *budget = limit;
+            *since = ctx.now_ms;
+        }
+        if cfg.strategy != Strategy::Suggest && ctx.now_ms.saturating_sub(*since) >= limit {
             return self.manual(text);
         }
         self.describe("观察战场", text);
@@ -131,6 +139,7 @@ impl CombatState {
         self.interrupt();
         self.disown_input();
         self.unread_since = None;
+        self.auto_idle_since = None;
         self.rejected = 0;
         self.declare_retried = false;
         self.selected_slot = None;
@@ -234,6 +243,7 @@ impl CombatState {
         why: &str,
     ) -> RuleDecision {
         self.unread_since = None;
+        self.auto_idle_since = None;
         self.describe(title, why);
         self.end_ready_since = None;
         if cfg.strategy == Strategy::Suggest {
@@ -566,7 +576,7 @@ impl CombatState {
                 );
             }
             if auto {
-                return self.observe_auto(ctx, cfg);
+                return self.observe_auto(ctx);
             }
         }
         match planner::plan(view, cfg) {
@@ -642,7 +652,10 @@ impl CombatState {
         }
     }
 
-    fn observe_auto(&mut self, ctx: &RuleContext, cfg: CombatConfig) -> RuleDecision {
+    fn observe_auto(&mut self, ctx: &RuleContext) -> RuleDecision {
+        // A readable auto switch ends a transition. Only a changed board
+        // proves battle progress, so a flickering switch cannot hide a stall.
+        self.unread_since = None;
         let view = self.view;
         if let (Some(ap), Some(hand), Some(_)) = (view.ap, view.hand_count, view.end_turn) {
             let board = AutoProgress {
@@ -652,17 +665,18 @@ impl CombatState {
             };
             let previous = self.auto_board.replace(board);
             if previous != Some(board) {
-                self.unread_since = None;
+                self.auto_idle_since = Some(ctx.now_ms);
                 self.progress = self.progress.saturating_add(1);
                 self.describe("游戏自律中", "战斗进行中");
                 return RuleDecision::Milestone(crate::ProgressMark(self.progress));
             }
         }
-        let result = self.waiting(ctx, cfg, "开了自律，战斗一直没动", 65_000);
-        if matches!(result, RuleDecision::Idle) {
-            self.describe("游戏自律中", "游戏负责出牌，等待下一次状态变化");
+        let since = *self.auto_idle_since.get_or_insert(ctx.now_ms);
+        if ctx.now_ms.saturating_sub(since) >= AUTO_STALL_MS {
+            return self.manual("开了自律，战斗一直没动");
         }
-        result
+        self.describe("游戏自律中", "游戏负责出牌，等待下一次状态变化");
+        RuleDecision::Idle
     }
 }
 
