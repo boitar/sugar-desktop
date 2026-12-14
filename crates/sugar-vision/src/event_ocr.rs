@@ -130,6 +130,18 @@ impl EventOcrCatalog {
         }
         let mut register = |binding: &Value| {
             if let Some((text, choice)) = indexed(binding) {
+                // Folded headings use the order index, not the title lookup.
+                // Keep the same verified aliases available to both paths.
+                for (i, (id, label)) in choice.options.iter().zip(&text).enumerate() {
+                    if let Some(alias) = current_option_alias(id, label) {
+                        let mut visible = text.clone();
+                        visible[i] = alias.to_owned();
+                        let variants = out.boards.entry(visible).or_default();
+                        if !variants.contains(&choice) {
+                            variants.push(choice.clone());
+                        }
+                    }
+                }
                 if choice.event == "uk_404_s01_08b"
                     && text.first().is_some_and(|name| name == "宽恕他")
                 {
@@ -170,6 +182,10 @@ impl EventOcrCatalog {
         for bound in &archived {
             register(bound);
         }
+        // Both CN captures show this follow-up in the same order.
+        register(&json!({"event": "uk_404_s01_02b-1", "options": [
+            "uk_404_s01_02b-1_s1", "uk_404_s01_02b-1_s2", "uk_404_s01_02b-1_s3"
+        ]}));
         // Unobserved catalog orders are evidence of possible collisions, never of a verified board.
         for (&event, row) in &entries {
             let Some(options) = row["options"]

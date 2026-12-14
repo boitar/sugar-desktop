@@ -744,10 +744,16 @@ fn titleless_event_requires_a_fresh_frame_and_rejects_changed_panel_before_confi
         run(&mut events, 3, 1150, &evidence),
         RuleDecision::Idle
     ));
-    assert!(!events.selection_active());
+    assert!(events.selection_active());
+    // A newly visible exit does not authorize changing the submitted slot.
+    evidence.fallback_panels[0].safe_exit = true;
+    assert!(!matches!(
+        run(&mut events, 4, 2400, &evidence),
+        RuleDecision::Offer(_)
+    ));
+    assert!(events.selection_active());
 
     let mut events = RouteEvents::default();
-    evidence.fallback_panels[0].safe_exit = true;
     assert_eq!(
         target(run(&mut events, 1, 0, &evidence)),
         (

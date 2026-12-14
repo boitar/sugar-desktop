@@ -75,6 +75,33 @@ const OPENING_TITLES: [Rect; 3] = [
     },
 ];
 
+// The type and energy digits turn grey together on a disabled card. The
+// class icon or a bright neighboring slot distinguishes this from a row fade.
+fn unavailable_offer(pixels: Pixels<'_>, areas: &[Rect; 3], index: usize) -> bool {
+    let title = areas[index];
+    let white = |dx, dy, w, h| {
+        let mut count = 0;
+        for y in (0..h).step_by(2) {
+            for x in (0..w).step_by(2) {
+                let rgb = pixels.absolute(title.x + dx + x, title.y + dy + y)?;
+                if bright(rgb, 160) {
+                    count += 1;
+                    if count >= 4 {
+                        return Some(true);
+                    }
+                }
+            }
+        }
+        Some(false)
+    };
+    white(30, 33, 44, 21) == Some(false)
+        && white(-42, 4, 38, 41) == Some(false)
+        && (white(-39, 65, 23, 25) == Some(true)
+            || areas
+                .iter()
+                .any(|other| white(other.x - title.x + 30, 33, 44, 21) == Some(true)))
+}
+
 pub(crate) fn opening_other_titles(
     pixels: Pixels<'_>,
     catalog: &NeutralCatalog,
@@ -258,32 +285,33 @@ impl Recognizer<'_> {
                         [392, 439, 873, 1016],
                     ]
                 };
-                if let Some(items) = items {
-                    let areas = if page == TrainingCard {
-                        [247, 569, 891].map(|left| rect(left, 191, 164, 31))
-                    } else {
-                        OPENING_TITLES
-                    };
-                    out.offered = areas.map(|area| {
+                let areas = if page == TrainingCard {
+                    [247, 569, 891].map(|left| rect(left, 191, 164, 31))
+                } else {
+                    OPENING_TITLES
+                };
+                out.offered = std::array::from_fn(|i| {
+                    let area = areas[i];
+                    if unavailable_offer(pixels, &areas, i) {
+                        return CardIdentity::Unavailable;
+                    }
+                    if let Some(items) = items {
                         let title = if page == CardOffer {
                             items.opening_card(pixels, area)
                         } else {
                             items.card(pixels, area)
                         };
-                        title.map_or(CardIdentity::Unread, CardIdentity::Named)
-                    });
-                } else {
-                    out.offered = positions.map(|position| {
-                        match self
-                            .rule_models()
-                            .identify("判据_卡牌", pixels, position, locale)
-                        {
-                            Some(("■", _)) => CardIdentity::Unmatched,
-                            Some((name, _)) => CardIdentity::Named(GoalName::from(name)),
-                            None => CardIdentity::Unread,
-                        }
-                    });
-                }
+                        return title.map_or(CardIdentity::Unread, CardIdentity::Named);
+                    }
+                    match self
+                        .rule_models()
+                        .identify("判据_卡牌", pixels, positions[i], locale)
+                    {
+                        Some(("■", _)) => CardIdentity::Unmatched,
+                        Some((name, _)) => CardIdentity::Named(GoalName::from(name)),
+                        None => CardIdentity::Unread,
+                    }
+                });
                 out.confirm_ready = flash::confirm(pixels);
             }
             CharacterFlash | CharacterCopy => {

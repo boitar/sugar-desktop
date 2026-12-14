@@ -1033,7 +1033,7 @@ fn s5_warehouse_after_a_cold_start_does_not_delete_the_cultivation_slot() {
 #[test]
 #[ignore = "requires the local S5 ship event screenshot, runtime bundle and OCR"]
 fn s5_ship_followup_binds_the_current_option_wording() {
-    let mut observer = observer();
+    let mut observer = observer_with(hybrid_models());
     let mut compiled = compile(&mut observer, |_| {});
     compiled.round.routes.event.enabled = true;
     let pixels = image(&required_path("SUGAR_AUDIT_S5_SHIP_EVENT"));
@@ -1049,14 +1049,33 @@ fn s5_ship_followup_binds_the_current_option_wording() {
     );
     assert_eq!(event.stage.as_ref().unwrap().as_str(), "uk_404_s01_02b-1");
     assert_eq!(event.options[1].key.as_str(), "uk_404_s01_02b-1_s2");
-    assert_eq!(event.options[1].label.as_deref(), Some("祈愿平安"));
+    assert!(matches!(
+        event.options[1].label.as_deref(),
+        Some("祈愿平安" | "祝贺平安")
+    ));
+    assert_eq!(
+        event.options[1].label,
+        event.text_review.as_ref().unwrap().options[1]
+    );
     let mut round = Round::new(compiled.engine, compiled.round, goals, 0);
+    let mut seq = 1;
+    if event.title_folded {
+        play(
+            &mut observer,
+            &mut round,
+            pixels.clone(),
+            &mut seq,
+            0,
+            ActionTag::EventTitleReveal,
+        );
+    }
+    // A swallowed reveal must not toggle the title or block an identified board.
     let choice = play(
         &mut observer,
         &mut round,
         pixels,
-        &mut 1,
-        0,
+        &mut seq,
+        800,
         ActionTag::EventChoice,
     );
     assert!(choice.transaction.is_none());
@@ -6072,7 +6091,7 @@ fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
             "{raised}"
         );
         // The long delay simulates a swallowed selection. Keep showing the
-        // raised panel in the last case to swallow the first confirmation.
+        // raised panel in sticky cases to swallow the first confirmation too.
         for (dt, delay, skip, sticky) in [
             (250, 250, false, false),
             (100, 0, false, false),
@@ -6080,6 +6099,7 @@ fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
             (120, 850, true, false),
             (250, 1750, false, false),
             (250, 0, false, true),
+            (250, 1750, false, true),
         ] {
             let mut run = Round::new(
                 cfg.engine,
@@ -6107,7 +6127,9 @@ fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
                         now + 1,
                         EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
                     );
-                    first.get_or_insert(now);
+                    if a.action == ActionTag::EventChoice {
+                        first.get_or_insert(now);
+                    }
                     actions.push((a.action, a.input));
                     if !sticky && a.action == ActionTag::EventConfirm {
                         break;
@@ -6124,6 +6146,15 @@ fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
                 );
                 1 + usize::from(delay == 1750)
             ];
+            if start.1.route.event.title_folded {
+                expected.insert(
+                    0,
+                    (
+                        ActionTag::EventTitleReveal,
+                        InputCommand::Tap(LogicalPoint::new(43, 164)),
+                    ),
+                );
+            }
             expected.extend(vec![
                 (
                     ActionTag::EventConfirm,

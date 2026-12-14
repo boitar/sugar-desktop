@@ -129,14 +129,15 @@ impl Round {
             frame.quality = crate::FrameQuality::Known;
         }
         let modal_page = matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog);
-        if modal_page
-            && frame.is_complete()
-            && !frame.flags.network_retry
-            && !(frame.page == PageId::NetworkDialog && frame.subtype == Some(3))
-            && (source == Some(PageId::Dice) || self.common.linked_page() == Some(PageId::Dice))
-            && frame.flags.crystal_spend.is_none()
-        {
-            frame.flags.crystal_spend = Some(modal::crystal_cancel(frame, &original.common.modal));
+        // History can veto an unowned confirmation, but only live evidence
+        // can assert a charge. An intervening reward may own its own prompt.
+        if modal_page {
+            dice.linked_dice = (dice.linked_dice
+                || source == Some(PageId::Dice)
+                || self.common.linked_page() == Some(PageId::Dice))
+                && !self
+                    .modal_tracker
+                    .owns_interrupt_prompt(now_ms, &self.engine, meaning);
         }
         let modal_decision =
             (modal_page || frame.flags.crystal_spend.is_some() || frame.flags.network_retry)

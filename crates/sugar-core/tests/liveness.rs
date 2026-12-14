@@ -348,6 +348,57 @@ fn delayed_host_recovery_waits_for_the_full_budget_then_rejects_late_reports() {
 }
 
 #[test]
+fn login_and_reconnect_are_not_progress_when_restart_returns_to_the_same_stall() {
+    for progressed in [false, true] {
+        let mut engine = Engine::new(EngineConfig::default(), 0);
+        let mut now = 0;
+        let mut seq = 0;
+        let mut observe = |engine: &mut Engine, page, now| {
+            seq += 1;
+            engine.on_frame(now, frame(seq, page, None), |_| RuleDecision::Idle)
+        };
+        for attempt in 0..3 {
+            if attempt > 0 {
+                for page in [PageId::Login, PageId::NetworkDialog] {
+                    for _ in 0..2 {
+                        now += 200;
+                        observe(&mut engine, page, now);
+                    }
+                }
+                if progressed {
+                    for _ in 0..2 {
+                        now += 200;
+                        observe(&mut engine, PageId::Route, now);
+                    }
+                }
+            }
+            for _ in 0..2 {
+                now += 200;
+                observe(&mut engine, PageId::TrainingCard, now);
+            }
+            now += 180_001;
+            let step = observe(&mut engine, PageId::TrainingCard, now);
+            if attempt == 2 && !progressed {
+                assert_eq!(
+                    step,
+                    EngineStep::HoldForUser(PauseReason::RecoveryExhausted)
+                );
+                break;
+            }
+            let EngineStep::Recover(RecoveryIntent {
+                ticket: Some(ticket),
+                reason: Recovery::Watchdog,
+            }) = step
+            else {
+                panic!("{step:?}")
+            };
+            now += 1;
+            engine.step(now, EngineEvent::RecoveryFinished(ticket, true));
+        }
+    }
+}
+
+#[test]
 fn restart_ack_waits_for_fresh_screen_and_transport_failure_backs_off() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     for i in 1..=2 {

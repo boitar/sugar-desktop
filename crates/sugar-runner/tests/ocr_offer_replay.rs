@@ -281,15 +281,62 @@ fn extended_event_lines_preserve_tail_digits_without_authorizing_blind_taps() {
 }
 
 #[test]
+#[ignore = "requires the local CN training offer and portable OCR"]
+fn training_skips_dim_slots_without_mistaking_a_fade_for_a_disabled_row() {
+    let (mut observer, round, goals) = setup_with(ocr_fixture::models());
+    let dir = required_path("SUGAR_S5_TRAINING");
+
+    let image = image::open(dir.join("001147-p29.png"))
+        .unwrap()
+        .into_rgba8();
+    for (seq, disabled) in [None, Some(0), Some(1), Some(2), None]
+        .into_iter()
+        .enumerate()
+    {
+        let mut sample = image.clone();
+        if seq > 0 {
+            // Disabled slots keep their class badges bright. A fade dims those too.
+            let left = [176, 498, 820][disabled.unwrap_or(0)];
+            let (right, bottom) = if disabled.is_some() {
+                (left + 282, 250)
+            } else {
+                (1105, 597)
+            };
+            for (x, y, p) in sample.enumerate_pixels_mut() {
+                if (left..right).contains(&x) && (171..bottom).contains(&y) {
+                    for v in &mut p.0[..3] {
+                        *v = (*v as u16 * 2 / 5) as u8;
+                    }
+                }
+            }
+        }
+        let frame = RgbaFrame::new(sample.into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, seq as u64 + 1, &round, &goals)
+            .unwrap();
+        assert_eq!(
+            seen.diagnosis.frame.page,
+            PageId::TrainingCard,
+            "{disabled:?} {:?}",
+            seen.diagnosis.frame
+        );
+        for (i, card) in seen.rules.cards.offered.iter().enumerate() {
+            assert_eq!(
+                card == &CardIdentity::Unavailable,
+                Some(i) == disabled,
+                "{disabled:?} {i} {card:?}"
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the local OCR model, runtime assets, and photographed card offers"]
-fn card_offer_reads_bright_and_dim_titles() {
+fn card_offer_reads_only_available_titles() {
     let (mut observer, round, goals) = setup_with(ocr_fixture::models());
     let fixtures = required_path("SUGAR_AUDIT_OCR_SAMPLES");
     for (seq, (file, expected)) in [
-        (
-            "opening-card-layout-dim.png",
-            ["装备包", "瞄准射击", "精密瞄准"],
-        ),
+        ("opening-card-layout-dim.png", ["装备包", "", ""]),
         (
             "opening-card-layout-02.png",
             ["战斗准备", "好战", "瞄准射击"],
@@ -308,7 +355,11 @@ fn card_offer_reads_bright_and_dim_titles() {
         assert_eq!(seen.diagnosis.frame.page, PageId::CardOffer, "{file}");
         assert_eq!(
             seen.rules.cards.offered,
-            expected.map(|name| CardIdentity::Named(name.into())),
+            expected.map(|name| if name.is_empty() {
+                CardIdentity::Unavailable
+            } else {
+                CardIdentity::Named(name.into())
+            }),
             "{file}"
         );
     }

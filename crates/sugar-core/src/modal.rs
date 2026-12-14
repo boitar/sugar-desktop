@@ -239,18 +239,6 @@ pub(crate) fn classify(
     }
 }
 
-pub(crate) fn crystal_cancel(
-    frame: crate::FrameSnapshot,
-    obs: &ModalObservation,
-) -> crate::CrystalSpend {
-    obs.safe_cancel
-        .or_else(|| layout(frame.page, frame.subtype).map(|layout| layout.cancel))
-        .map_or(
-            crate::CrystalSpend::ConfirmOnly,
-            crate::CrystalSpend::Cancel,
-        )
-}
-
 #[derive(Clone, Copy)]
 pub(crate) struct ModalLayout {
     cancel: LogicalPoint,
@@ -446,6 +434,31 @@ impl ModalTracker {
                         .is_some_and(|(visit, until)| visit == engine.visit() && now_ms <= until))
                 && (source == Some(trigger.source) || crate::is_interrupt_page(trigger.source))
         })
+    }
+
+    // Interrupt pages do not replace the business page. A delivered action
+    // there can own a benign prompt even if the last business page was Dice.
+    pub(crate) fn owns_interrupt_prompt(
+        &self,
+        now_ms: u64,
+        engine: &Engine,
+        meaning: Option<ModalMeaning>,
+    ) -> bool {
+        self.fresh_modal_trigger(now_ms, engine)
+            .is_some_and(|trigger| {
+                crate::is_interrupt_page(trigger.source)
+                    && trigger.tap
+                    && trigger.delivery == Some(DeliveryReport::Sent)
+                    && matches!(
+                        (trigger.cause(), meaning),
+                        (Some(_), Some(ModalMeaning::Ordinary))
+                            | (Some(ModalCause::CardSkip), Some(ModalMeaning::FreeCardSkip))
+                            | (
+                                Some(ModalCause::RewardMemoryLimit),
+                                Some(ModalMeaning::RewardMemoryLimit)
+                            )
+                    )
+            })
     }
 
     pub(crate) fn can_skip_confirmation_ocr(

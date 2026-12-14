@@ -1790,3 +1790,78 @@ fn treated_clinic_exits_after_a_story_and_loading_without_waiting_for_a_patient(
         "{step:?}",
     );
 }
+
+#[test]
+fn unread_offer_slots_neither_hide_a_target_nor_stall_the_entire_reward() {
+    use sugar_core::{
+        GoalTarget, InputCommand, LogicalPoint,
+        reward_cards::CardIdentity::{Named, Unavailable, Unread},
+    };
+    for page in [PageId::TrainingCard, PageId::CardOffer] {
+        for (slot, found) in [
+            (Unavailable, true),
+            (Unavailable, false),
+            (Unread, true),
+            (Unread, false),
+        ] {
+            let mut run = Round::new(
+                EngineConfig::default(),
+                RoundConfig::default(),
+                GoalLedger::new(GoalConfig {
+                    actor: GoalActor::Top,
+                    section: GoalSection::FullFlow,
+                    opening_chapter: false,
+                    linked_s3: false,
+                    quotas: EventQuotas::default(),
+                    targets: vec![GoalTarget::cards(&[("拦截".into(), 1, true)]).unwrap()],
+                }),
+                0,
+            );
+            let mut view = RoundObservation::default();
+            view.cards.offered = [
+                slot.clone(),
+                if found {
+                    Named("拦截".into())
+                } else {
+                    slot.clone()
+                },
+                slot.clone(),
+            ];
+            let mut taken = None;
+            for seq in 1..=16 {
+                match run
+                    .on_frame(seq * 200, FrameSnapshot::known(seq, page), &view)
+                    .engine
+                {
+                    EngineStep::Act(a) => {
+                        if slot == Unavailable || found {
+                            assert!(seq <= 6, "readable decision was delayed");
+                        } else {
+                            assert!(seq >= 14, "miss discarded before the recheck");
+                        }
+                        taken = Some(a);
+                        break;
+                    }
+                    EngineStep::Wait(_) => {}
+                    other => panic!("{other:?}"),
+                }
+            }
+            let action = taken.unwrap_or_else(|| panic!("stalled at {page:?} found={found}"));
+            if found {
+                assert_eq!(
+                    action.input,
+                    InputCommand::Tap(LogicalPoint::new(
+                        639,
+                        if page == PageId::TrainingCard {
+                            333
+                        } else {
+                            348
+                        }
+                    ))
+                );
+            } else {
+                assert_eq!(action.action, ActionTag::SkipReward);
+            }
+        }
+    }
+}

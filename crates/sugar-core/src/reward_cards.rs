@@ -67,6 +67,7 @@ pub enum DestinySlot {
 pub enum CardIdentity {
     #[default]
     Unread,
+    Unavailable,
     Unmatched,
     Named(GoalName),
 }
@@ -251,7 +252,7 @@ struct OpeningCard {
     target: GoalName,
     rarity: NeutralRarity,
     phase: OpeningCardPhase,
-    miss: Option<([GoalName; 3], u64, u64)>,
+    miss: Option<([Option<GoalName>; 3], u64, u64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -730,10 +731,12 @@ impl CardsState {
             return self.opening_card_offer(ctx, obs, skip_point);
         }
         let mut unknown = false;
+        let mut unread = false;
         if let Some(need) = cfg.enabled.then(|| ledger.need(GoalKind::Card)).flatten() {
             for (index, candidate) in obs.offered.iter().enumerate() {
                 match candidate {
-                    CardIdentity::Unread => return idle(),
+                    CardIdentity::Unavailable => {}
+                    CardIdentity::Unread => unread = true,
                     CardIdentity::Unmatched => unknown = true,
                     CardIdentity::Named(name) if need.item.pending().contains(name) => {
                         if training {
@@ -755,7 +758,11 @@ impl CardsState {
                 }
             }
         }
-        if unknown && cfg.debug {
+        // A missing title cannot veto another slot. Only recheck a miss.
+        if unread && ctx.now_ms.saturating_sub(self.entered_at) < 2_500 {
+            return idle();
+        }
+        if (unknown || unread) && cfg.debug {
             return hold();
         }
         self.held_card = None;
@@ -797,17 +804,15 @@ impl CardsState {
                 Some(name),
             );
         }
-        let titles = std::array::from_fn(|index| match &obs.offered[index] {
+        let observed = std::array::from_fn(|index| match &obs.offered[index] {
             CardIdentity::Named(name) => Some(name.clone()),
             CardIdentity::Unmatched => obs.opening_other_titles[index].clone(),
-            CardIdentity::Unread => None,
+            CardIdentity::Unread | CardIdentity::Unavailable => None,
         });
-        let [Some(left), Some(center), Some(right)] = titles else {
-            card.miss = None;
-            return idle();
-        };
-        let observed = [left, center, right];
-        if observed.contains(&card.target) {
+        if observed.iter().zip(&obs.offered).any(|(name, slot)| {
+            *slot != CardIdentity::Unavailable
+                && name.as_ref().is_none_or(|name| name == &card.target)
+        }) {
             card.miss = None;
             return idle();
         }

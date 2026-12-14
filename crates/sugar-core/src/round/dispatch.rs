@@ -564,6 +564,25 @@ impl ConfirmedRound<'_> {
         let frame = context.frame;
         let linked = self.routes.last_frame.map(|anchor| anchor.page);
         let meaning = common.modal.ocr_meaning;
+        if input.modal_page
+            && input.dice.linked_dice
+            && frame.flags.crystal_spend.is_none()
+            && !modal::is_reconnect(context)
+        {
+            if let Some(trace) = &mut output.modal_decision {
+                trace.kind = ModalKind::Unknown;
+                trace.reason = "保守取消 · 骰子后弹窗来源未核实";
+            }
+            return (
+                ModalKind::Unknown,
+                Some(modal::decide(
+                    ModalKind::Unknown,
+                    context,
+                    &common.modal,
+                    false,
+                )),
+            );
+        }
         let shop_refresh_trigger = cause == Some(ModalCause::ShopRefresh);
         let paid_refresh_text = meaning == Some(ModalMeaning::PaidShopRefresh);
         let shop_checks = ShopModalChecks {

@@ -426,6 +426,7 @@ pub struct Engine {
     in_run: bool,
     round_restart: RoundRestart,
     recovery: Option<RecoveryAttempt>,
+    recovery_origin: Option<PageId>,
     recovery_attempts: u8,
     recovery_failures: u8,
     page_loop: PageLoop,
@@ -473,6 +474,7 @@ impl Engine {
             in_run: false,
             round_restart: RoundRestart::Available,
             recovery: None,
+            recovery_origin: None,
             recovery_attempts: 0,
             recovery_failures: 0,
             page_loop: PageLoop::default(),
@@ -787,8 +789,7 @@ impl Engine {
 
     fn resume(&mut self) -> EngineStep {
         if self.paused.take().is_some() {
-            self.last_progress = self.now;
-            self.confirmed_grace = false;
+            self.note_progress();
             self.current = None;
             self.candidate = None;
             if let Some(guard) = &mut self.crystal {
@@ -1162,7 +1163,17 @@ impl Engine {
                 .business
                 .is_none_or(|(previous, _)| previous.page != key.page);
             if changed {
-                self.note_progress();
+                // Returning through login to the stalled screen is not progress
+                // in the run. Give the page its normal time, not fresh restarts.
+                if self
+                    .recovery_origin
+                    .is_some_and(|page| page == frame.page || frame.page == PageId::Login)
+                {
+                    self.last_progress = self.now;
+                    self.confirmed_grace = false;
+                } else {
+                    self.note_progress();
+                }
                 self.milestones.clear();
             }
             self.business = Some((key, self.visit));
@@ -1194,6 +1205,7 @@ impl Engine {
     fn note_progress(&mut self) {
         self.last_progress = self.now;
         self.confirmed_grace = false;
+        self.recovery_origin = None;
         self.recovery_attempts = 0;
         self.recovery_failures = 0;
     }
@@ -1967,6 +1979,17 @@ impl Engine {
             self.round_restart = RoundRestart::Escalated;
         }
         self.page_loop = PageLoop::default();
+        if self.config.mode == RunMode::Formal
+            && reason == Recovery::Watchdog
+            && let Some(page) = self.business_page().filter(|page| *page != PageId::Login)
+        {
+            if self.recovery_origin != Some(page) {
+                self.recovery_origin = Some(page);
+                self.recovery_attempts = 0;
+            } else if self.recovery_attempts >= 2 {
+                return self.hold(PauseReason::RecoveryExhausted);
+            }
+        }
         if self.config.mode == RunMode::Debug
             && (self.recovery_failures >= 3 || self.recovery_attempts >= 2)
         {

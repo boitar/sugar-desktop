@@ -1344,6 +1344,101 @@ fn a_free_shop_refresh_cannot_own_an_ocr_verified_paid_prompt() {
 }
 
 #[test]
+fn a_delivered_reward_prompt_supersedes_dice_history_but_never_live_spending() {
+    use sugar_core::{modal::ModalMeaning, reward_cards::FlashBadge};
+    for (delivery, meaning, spend, expected) in [
+        (
+            DeliveryReport::Sent,
+            Some(ModalMeaning::Ordinary),
+            false,
+            ModalKind::Direct(ModalCause::CardSkip),
+        ),
+        (
+            DeliveryReport::Sent,
+            Some(ModalMeaning::Ordinary),
+            true,
+            ModalKind::Crystal,
+        ),
+        (
+            DeliveryReport::Sent,
+            Some(ModalMeaning::Risky),
+            false,
+            ModalKind::Unknown,
+        ),
+        (
+            DeliveryReport::DeliveryUnknown,
+            Some(ModalMeaning::Ordinary),
+            false,
+            ModalKind::Unknown,
+        ),
+    ] {
+        let mut run = round(RoundConfig::default());
+        let mut view = RoundObservation::default();
+        for seq in 1..=2 {
+            run.on_frame(
+                seq * 150,
+                FrameSnapshot {
+                    subtype: Some(10),
+                    ..FrameSnapshot::known(seq, PageId::Dice)
+                },
+                &view,
+            );
+        }
+        view.cards.flash_visible = [Some(true); 3];
+        view.cards.flash_badges = [Some(FlashBadge::Divine); 3];
+        view.cards.recommendations = [Some(false); 6];
+        view.cards.skip_ready = Some(false);
+        view.cards.flash_right_skip_ready = Some(true);
+        let (now, seq, skip) = (3..30)
+            .find_map(|seq| {
+                let now = seq * 180;
+                match run
+                    .on_frame(
+                        now,
+                        FrameSnapshot::known(seq, PageId::FlashEffectNext),
+                        &view,
+                    )
+                    .engine
+                {
+                    EngineStep::Act(a) => Some((now, seq, a)),
+                    _ => None,
+                }
+            })
+            .unwrap();
+        assert_eq!(skip.action, ActionTag::FlashEffectSkip);
+        run.control(now + 10, EngineEvent::Delivery(skip.attempt, delivery));
+        let mut popup = RoundObservation::default();
+        popup.common.modal.ocr_meaning = meaning;
+        let cancel = LogicalPoint::new(445, 456);
+        popup.common.modal.safe_cancel = Some(cancel);
+        popup.crystal_spend = spend.then_some(CrystalSpend::Cancel(cancel));
+        run.on_frame(
+            now + 500,
+            FrameSnapshot::known(seq + 1, PageId::Confirmation),
+            &popup,
+        );
+        let step = run.on_frame(
+            now + 750,
+            FrameSnapshot::known(seq + 2, PageId::Confirmation),
+            &popup,
+        );
+        assert_eq!(step.modal_decision.unwrap().kind, expected);
+        let action = tap(
+            step.engine,
+            if spend {
+                ActionTag::CrystalCancel
+            } else {
+                ActionTag::DismissModal
+            },
+        );
+        assert_eq!(
+            action.input == InputCommand::Tap(cancel),
+            !matches!(expected, ModalKind::Direct(_))
+        );
+    }
+}
+
+#[test]
 fn dice_origin_remains_cancel_only_without_a_readable_charge_caption() {
     let mut round = round(RoundConfig::default());
     let view = RoundObservation::default();
@@ -1363,7 +1458,7 @@ fn dice_origin_remains_cancel_only_without_a_readable_charge_caption() {
     assert!(!round.can_skip_confirmation_ocr(350));
     round.on_frame(400, FrameSnapshot::known(3, PageId::Confirmation), &confirm);
     let step = round.on_frame(550, FrameSnapshot::known(4, PageId::Confirmation), &confirm);
-    let cancel = tap(step.engine, ActionTag::CrystalCancel);
+    let cancel = tap(step.engine, ActionTag::DismissModal);
     assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(447, 570)));
-    assert_eq!(step.modal_decision.unwrap().kind, ModalKind::Crystal);
+    assert_eq!(step.modal_decision.unwrap().kind, ModalKind::Unknown);
 }

@@ -763,6 +763,7 @@ fn diagnostic_evidence(
                 "kind": if matches!(page, PageId::FlashList | PageId::CopyList) {"deck"} else {"cardOffer"},
                 "names": cards.offered.each_ref().map(|choice| match choice {
                     CardIdentity::Named(name) => Some(name.as_str()),
+                    CardIdentity::Unavailable => Some("不可选"),
                     _ => None,
                 }),
                 "selected": selected,

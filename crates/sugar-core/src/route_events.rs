@@ -376,7 +376,6 @@ pub struct RouteEvents {
     rejected_id: Option<EventId>,
     heading: Option<EventHeading>,
     title_revealed: bool,
-    title_preset_failed: bool,
     title_attempts: Vec<(u64, u64)>,
     unread_opening_sequence: Option<u64>,
     titleless_wait: Option<(usize, u64, u64)>,
@@ -684,6 +683,14 @@ impl RouteEvents {
         if self.selected.is_some() {
             return self.continue_selection(ctx, cfg, view, layout);
         }
+        // Only reveal on entering a fresh, unselected board. Raising a
+        // choice folds the heading again and belongs to continue_selection.
+        if cfg.enabled
+            && (view.title_folded || view.title == EventTitle::Collapsed)
+            && let Some(action) = self.title(ctx, view)
+        {
+            return action;
+        }
         if let Some(ordinal) = view.verified_fixed_choice {
             return if view.other_transaction_pending || ctx.has_suspended {
                 RuleDecision::Idle
@@ -852,7 +859,6 @@ impl RouteEvents {
         }
         if !(neutral.is_some() && view.messenger)
             && (!view.require_verified_options || view.identity == EventIdentity::Verified)
-            && !self.title_preset_failed
             && !remove_two
             && let Some(ordinal) = view.title_preset
         {
@@ -1027,7 +1033,6 @@ impl RouteEvents {
             self.title_revealed = false;
             self.title_attempts.clear();
         }
-        self.title_preset_failed = false;
         self.unread_opening_sequence = None;
         self.titleless_wait = None;
         self.fallback_reprobed = false;
@@ -1056,7 +1061,7 @@ impl RouteEvents {
             title: None,
             options: vec![None; usize::from(layout)],
         });
-        if heading.title.is_none() {
+        if heading.title.is_none() && !view.title_folded && view.title != EventTitle::Collapsed {
             heading.title = view.observed_title().map(str::to_owned);
         }
         heading.board = heading.board.or(view.board);
@@ -1084,7 +1089,13 @@ impl RouteEvents {
             return None;
         }
         match view.title {
-            EventTitle::Collapsed if !self.title_revealed => {
+            _ if (view.title == EventTitle::Collapsed || view.title_folded)
+                && !self.title_revealed
+                && view.selected_ordinal.is_none()
+                && view.selected != SelectionProof::Selected
+                && !ctx.has_suspended
+                && !view.other_transaction_pending =>
+            {
                 self.title_revealed = true;
                 Some(offer(
                     ActionTag::EventTitleReveal,
@@ -1451,10 +1462,12 @@ impl RouteEvents {
             if ctx.now_ms.saturating_sub(at) < 3_000 {
                 return RuleDecision::Idle;
             }
-            // A swallowed confirmation does not invalidate a known event choice.
-            if !known_pick {
-                self.reject_selection();
-            } else if lifted
+            // A missed confirmation never gives permission to pick another slot.
+            if lifted
+                && (known_pick
+                    || selected.matches_visible_board(ctx.visit, view, true)
+                    || same_verified_fixed
+                    || same_catalog)
                 && !selected.retried
                 && !ctx.has_suspended
                 && !view.other_transaction_pending
@@ -1463,8 +1476,8 @@ impl RouteEvents {
                 selected.retried = true;
                 selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
                 return offer(
-                    ActionTag::EventConfirm,
-                    LogicalPoint::new(selected.selection_x, 683),
+                    selected.confirm_tag(),
+                    selected.confirm_point(),
                     Completion::Advanced,
                 );
             }
@@ -1485,9 +1498,8 @@ impl RouteEvents {
         {
             return RuleDecision::Idle;
         }
-        if available == Some(false) {
-            self.reject_selection();
-            return RuleDecision::Idle;
+        if available == Some(false) && !(known_pick && lifted) {
+            return self.guard(ctx, cfg, view, "原选项暂不可用");
         }
         if live_catalog || text_choice {
             if view.other_transaction_pending || ctx.has_suspended {
@@ -1498,14 +1510,9 @@ impl RouteEvents {
                 if lifted {
                     selected.retried = false;
                     selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
-                    let tag = if text_choice {
-                        ActionTag::EventFallbackConfirm
-                    } else {
-                        ActionTag::EventConfirm
-                    };
                     return offer(
-                        tag,
-                        LogicalPoint::new(selected.selection_x, 683),
+                        selected.confirm_tag(),
+                        selected.confirm_point(),
                         Completion::Advanced,
                     );
                 }
@@ -1521,9 +1528,6 @@ impl RouteEvents {
                 }
             }
             if elapsed >= 1_500 {
-                if !known_pick {
-                    self.reject_selection();
-                }
                 return self.guard(ctx, cfg, view, "事件选项点击后未核实同板选中");
             }
             return RuleDecision::Idle;
@@ -1540,8 +1544,7 @@ impl RouteEvents {
                     && (!prior.safe_exit || panel.safe_exit)
             });
             if !same {
-                self.reject_selection();
-                return RuleDecision::Idle;
+                return self.recheck_selection(ctx, cfg, view, elapsed);
             }
         }
         if view.require_verified_options
@@ -1550,10 +1553,7 @@ impl RouteEvents {
             && !same_verified_fixed
             && !same_after_fold
         {
-            if elapsed >= 1_500 {
-                self.reject_selection();
-            }
-            return RuleDecision::Idle;
+            return self.recheck_selection(ctx, cfg, view, elapsed);
         }
         if selected.kind == SelectionKind::OpeningNeutral
             && (!same_catalog
@@ -1561,10 +1561,7 @@ impl RouteEvents {
                 && (view.stage != selected.stage || view.identity != EventIdentity::Verified)
                 || view.selected_ordinal != Some(selected.ordinal))
         {
-            if elapsed >= 1500 {
-                self.reject_selection();
-            }
-            return RuleDecision::Idle;
+            return self.recheck_selection(ctx, cfg, view, elapsed);
         }
         if !is_fixed
             && (view.selected != SelectionProof::Selected
@@ -1592,15 +1589,10 @@ impl RouteEvents {
                     Completion::SamePage,
                 );
             }
-            if selected.kind == SelectionKind::Preset {
-                self.title_preset_failed = true;
-                self.selected = None;
-                return RuleDecision::Idle;
-            }
-            self.reject_selection();
             return self.guard(ctx, cfg, view, "事件选项点击后未核实选中");
         }
-        let target = LogicalPoint::new(selected.selection_x, if is_fixed { 664 } else { 683 });
+        let target = selected.confirm_point();
+        selected.retried = false;
         selected.confirmation = Some((ctx.frame.sequence, ctx.now_ms));
         if selected.kind == SelectionKind::OpeningGlyph && selected.required.is_some() {
             self.removal = Some(EventRemoval {
@@ -1608,20 +1600,20 @@ impl RouteEvents {
                 entered: false,
             });
         }
-        let tag = if matches!(selected.kind, SelectionKind::Fallback(_)) {
-            ActionTag::EventFallbackConfirm
-        } else {
-            ActionTag::EventConfirm
-        };
-        offer(tag, target, Completion::Advanced)
+        offer(selected.confirm_tag(), target, Completion::Advanced)
     }
 
-    fn reject_selection(&mut self) {
-        if let Some(selected) = self.selected.take() {
-            self.rejected_id = selected.event_id;
-            if !self.rejected.contains(&selected.ordinal) {
-                self.rejected.push(selected.ordinal);
-            }
+    fn recheck_selection(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &EventConfig,
+        view: &EventEvidence,
+        elapsed: u64,
+    ) -> RuleDecision {
+        if elapsed < 1_500 {
+            RuleDecision::Idle
+        } else {
+            self.guard(ctx, cfg, view, "等待核实原选项")
         }
     }
 
@@ -1674,11 +1666,13 @@ impl RouteEvents {
                 && selected.stage.is_none();
             let changed_stage = (view.identity == EventIdentity::Verified
                 && !newly_bound_during_selection
+                && !(selected.known_choice() && selected.raised_on(view))
                 && (view.event_id.is_some() && view.event_id != selected.event_id
                     || view.stage.is_some() && view.stage != selected.stage
                     || selected.board.zip(view.board).is_some_and(|(a, b)| a != b)))
                 || view.selected == SelectionProof::ChangedBoard && !same_board
-                || entered_treasury;
+                || entered_treasury
+                || (page == PageId::Event && selected.new_option_set(view));
             let sequence = selected
                 .confirmation
                 .map_or(selected.sequence, |(sequence, _)| sequence);
@@ -1850,6 +1844,22 @@ fn waypoint_activation(view: &EventEvidence, option: &EventOption, index: usize)
 }
 
 impl Selection {
+    fn confirm_tag(&self) -> ActionTag {
+        if matches!(
+            self.kind,
+            SelectionKind::Fallback(_) | SelectionKind::TextChoice
+        ) {
+            ActionTag::EventFallbackConfirm
+        } else {
+            ActionTag::EventConfirm
+        }
+    }
+
+    fn confirm_point(&self) -> LogicalPoint {
+        let fixed = matches!(self.kind, SelectionKind::Fixed | SelectionKind::Fallback(_));
+        LogicalPoint::new(self.selection_x, if fixed { 664 } else { 683 })
+    }
+
     fn known_choice(&self) -> bool {
         self.kind == SelectionKind::Catalog
             && self.stage.is_some()
@@ -1859,6 +1869,25 @@ impl Selection {
 
     fn raised_on(&self, view: &EventEvidence) -> bool {
         view.selected == SelectionProof::Selected && view.selected_ordinal == Some(self.ordinal)
+    }
+
+    // A follow-up can reuse the exact same layout with its heading folded.
+    // Do not rescore a lifted choice or discard a choice on partial OCR.
+    fn new_option_set(&self, view: &EventEvidence) -> bool {
+        let next = view.observed_options();
+        self.confirmation.is_some()
+            && self.layout >= 2
+            && !view.partial
+            && view.selected == SelectionProof::SameBoard
+            && view.selected_ordinal.is_none()
+            && self.read_options.len() == self.layout
+            && next.len() == self.layout
+            && self
+                .read_options
+                .iter()
+                .chain(next)
+                .all(|name| name.as_ref().is_some_and(|s| !s.is_empty()))
+            && next.iter().all(|name| !self.read_options.contains(name))
     }
 
     fn heading_folded(&self, view: &EventEvidence) -> bool {
@@ -2269,6 +2298,126 @@ mod neutral_event_tests {
     }
 
     #[test]
+    fn a_submitted_event_releases_a_fully_changed_unraised_followup_even_when_folded() {
+        let cfg = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let panel = |names: [&str; 3]| EventEvidence {
+            identity: EventIdentity::Unknown,
+            selected: SelectionProof::SameBoard,
+            require_verified_options: true,
+            title: EventTitle::Collapsed,
+            title_folded: true,
+            panel_boards: vec![Some(BoardFingerprint(1)); 3],
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                3
+            ],
+            text_review: Some(EventTextReview {
+                options: names.map(|s| Some(s.to_owned())).to_vec(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut first = panel(["查看包内", "进入舰船内", "查看使徒的手"]);
+        first.identity = EventIdentity::Verified;
+        first.stage = Some("uk_404_s01_02b".into());
+        let next = panel(["探索船内", "祈愿平安", "打开机械看看"]);
+        let mut state = RouteEvents::default();
+        let ctx = |seq| frame(PageId::Event, seq, seq * 600);
+        state.select(&ctx(1), &first, 3, 2, SelectionKind::Catalog, None);
+        state.observe_transition(&ctx(2), &next);
+        assert!(state.selection_active());
+        first.selected = SelectionProof::Selected;
+        first.selected_ordinal = Some(2);
+        assert!(
+            matches!(state.decide(&ctx(3),&cfg,&first),RuleDecision::Offer(ref a) if a.tag()==ActionTag::EventConfirm)
+        );
+        let mut lifted = next.clone();
+        lifted.selected = SelectionProof::Selected;
+        lifted.selected_ordinal = Some(2);
+        let mut partial = next.clone();
+        partial.partial = true;
+        for same in [
+            first,
+            lifted,
+            partial,
+            panel(["查看包内", "进入船内", "查看使徒的手"]),
+        ] {
+            let mut retry = state.clone();
+            retry.observe_transition(&ctx(4), &same);
+            assert!(retry.selection_active());
+        }
+        assert!(
+            matches!(state.decide(&ctx(4),&cfg,&next),RuleDecision::Offer(ref a) if a.tag()==ActionTag::EventTitleReveal)
+        );
+        assert!(!state.selection_active());
+    }
+
+    #[test]
+    fn folded_verified_board_reveals_once_and_keeps_the_choice_across_a_disabled_read() {
+        let cfg = EventConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut view = EventEvidence {
+            require_verified_options: true,
+            title_folded: true,
+            title: EventTitle::Collapsed,
+            name: Some("已收录事件".into()),
+            stage: Some("stage".into()),
+            identity: EventIdentity::Verified,
+            options: vec![
+                EventOption {
+                    available: Some(true),
+                    ..Default::default()
+                };
+                3
+            ],
+            panel_boards: vec![Some(BoardFingerprint(1)); 3],
+            selected: SelectionProof::SameBoard,
+            ..Default::default()
+        };
+        let mut state = RouteEvents::default();
+        let ctx = |seq, ms| frame(PageId::Event, seq, ms);
+        assert!(
+            matches!(state.decide(&ctx(1,0),&cfg,&view),RuleDecision::Offer(a) if a.tag()==ActionTag::EventTitleReveal)
+        );
+        let RuleDecision::Offer(first) = state.decide(&ctx(2, 600), &cfg, &view) else {
+            panic!()
+        };
+        assert_eq!(first.tag(), ActionTag::EventChoice);
+        let slot = state.selected.as_ref().unwrap().ordinal;
+        view.options[slot - 1].available = Some(false);
+        assert!(!matches!(
+            state.decide(&ctx(3, 1300), &cfg, &view),
+            RuleDecision::Offer(_)
+        ));
+        assert!(state.selection_active());
+        view.options[slot - 1].available = Some(true);
+        assert!(
+            matches!(state.decide(&ctx(4,2200),&cfg,&view),RuleDecision::Offer(a) if a.tag()==ActionTag::EventChoice && a.input_command()==first.input_command())
+        );
+        view.selected = SelectionProof::Selected;
+        view.selected_ordinal = Some(slot);
+        let RuleDecision::Offer(confirm) = state.decide(&ctx(5, 2600), &cfg, &view) else {
+            panic!()
+        };
+        assert_eq!(confirm.tag(), ActionTag::EventConfirm);
+        assert!(
+            matches!(state.decide(&ctx(6,5700),&cfg,&view),RuleDecision::Offer(a) if a.tag()==ActionTag::EventConfirm && a.input_command()==confirm.input_command())
+        );
+        assert!(!matches!(
+            state.decide(&ctx(7, 8900), &cfg, &view),
+            RuleDecision::Offer(_)
+        ));
+    }
+
+    #[test]
     fn raised_catalog_choice_survives_ocr_loss_and_swallowed_confirmation() {
         let cfg = EventConfig {
             enabled: true,
@@ -2315,6 +2464,16 @@ mod neutral_event_tests {
             next.stage = Some("next".into());
             changed.observe_transition(&ctx(2, 120), &next);
             assert!(!changed.selection_active());
+            // The lift is still on the original slot even if the folded
+            // heading and changed panel text now bind to a different stage.
+            let mut rebound = state.clone();
+            let mut raised = lifted.clone();
+            raised.identity = EventIdentity::Verified;
+            raised.stage = next.stage.clone();
+            raised.board = Some(BoardFingerprint(42));
+            assert!(matches!(rebound.decide(&ctx(2, 120), &cfg, &raised),
+                RuleDecision::Offer(ref a) if a.tag() == ActionTag::EventConfirm
+                    && a.input_command() == &InputCommand::Tap(LogicalPoint::new(x, 683))));
             let mut unknown = state.clone();
             unknown.selected.as_mut().unwrap().kind = SelectionKind::TextChoice;
             assert_eq!(
@@ -2558,7 +2717,8 @@ mod neutral_event_tests {
     }
 
     #[test]
-    fn an_unbound_single_choice_with_readable_text_does_not_need_title_reveal() {
+    fn a_folded_single_choice_reveals_once_before_using_readable_text() {
+        let mut state = RouteEvents::default();
         let mut ctx = frame(PageId::Event, 1, 0);
         ctx.frame.subtype = Some(1);
         let config = EventConfig {
@@ -2584,7 +2744,13 @@ mod neutral_event_tests {
             ..Default::default()
         };
         assert!(
-            matches!(RouteEvents::default().decide(&ctx, &config, &view), RuleDecision::Offer(spec)
+            matches!(state.decide(&ctx, &config, &view), RuleDecision::Offer(spec)
+            if spec.tag() == ActionTag::EventTitleReveal)
+        );
+        ctx.frame.sequence += 1;
+        ctx.now_ms += 600;
+        assert!(
+            matches!(state.decide(&ctx, &config, &view), RuleDecision::Offer(spec)
             if spec.tag() == ActionTag::EventChoice && spec.input_command() == &InputCommand::Tap(LogicalPoint::new(640, 575)))
         );
     }
@@ -2864,9 +3030,15 @@ mod neutral_event_tests {
         );
         assert_eq!(
             state.decide(&frame(PageId::Event, 3, 1_800), &cfg, &view),
-            RuleDecision::Idle
+            RuleDecision::Recover(Recovery::RecheckFrame)
         );
-        assert!(!state.selection_active());
+        assert!(state.selection_active());
+        view.identity = EventIdentity::Verified;
+        view.board = Some(BoardFingerprint(10));
+        assert!(
+            matches!(state.decide(&frame(PageId::Event,4,2100),&cfg,&view), RuleDecision::Offer(a)
+            if a.tag()==ActionTag::EventConfirm && a.input_command()==&InputCommand::Tap(LogicalPoint::new(640,683)))
+        );
     }
 
     #[test]
