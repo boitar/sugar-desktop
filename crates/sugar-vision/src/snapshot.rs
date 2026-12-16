@@ -45,8 +45,10 @@ impl Observation {
             startup_season_observation: flag("startupSeasonObservation")?,
             route_survey_exit: false,
             nightmare_retry_ready: false,
+            rest_finished: false,
             crystal_spend: evidence.crystal_spend,
             loop_fingerprint: None,
+            shop_loop_art: None,
         };
         let quality = if self.incomplete || flags.overlay_incomplete {
             FrameQuality::Incomplete

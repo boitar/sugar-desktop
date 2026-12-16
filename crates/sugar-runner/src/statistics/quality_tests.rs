@@ -225,6 +225,67 @@ fn comparison_paging_and_start_boundaries_are_independent_of_history_pages() {
 }
 
 #[test]
+fn latest_run_is_empty_until_its_first_record_without_replacing_the_archive() {
+    let row = replay([HIGH, LOW], HIGH, 1, false, Some(StorageResult::Qualified));
+    let old = archive(vec![row; 3]);
+    let mut stats = RunStatistics::default();
+    stats.restore(&old);
+    let ledger = GoalLedger::new(GoalConfig {
+        targets: vec![GoalTarget::cards(&[("新目标".into(), 1, true)]).unwrap()],
+        actor: GoalActor::Middle,
+        section: GoalSection::FullFlow,
+        opening_chapter: false,
+        linked_s3: false,
+        quotas: Default::default(),
+    });
+    let mut round = Round::new(Default::default(), Default::default(), ledger.clone(), 0);
+    stats.start(&round, 0);
+    let first = stats.snapshot(1, 0);
+    assert!(first.same_archive(&old));
+    assert_eq!(first.scoped_page(0, true).total_rounds, 0);
+    round.goals = ledger.restarted();
+    stats.observe(&round, &ledger, 2);
+    let active = stats.snapshot(3, 0);
+    let latest = active.comparison_page(10, true, 4);
+    assert!(latest.latest_only && latest.comparison.is_none());
+    assert_eq!(latest.latest_run_start, Some(4));
+    assert_eq!(latest.active_round, Some(4));
+    assert_eq!(
+        (latest.offset, latest.total_rounds, latest.completed_rounds),
+        (0, 0, 0)
+    );
+    assert!(latest.targets.is_empty());
+    assert_eq!(active.page(0).total_rounds, 3);
+    assert_eq!(
+        json!(active.page(0).comparison),
+        json!(old.page(0).comparison)
+    );
+
+    let reopened = StatisticsSnapshot::from_archive(&active.archive_bytes().unwrap()).unwrap();
+    for history in [reopened, active.offline_history()] {
+        let latest = history.scoped_page(0, true);
+        assert_eq!(latest.total_rounds, 1);
+        assert_eq!(latest.rounds[0].result, RoundResult::Unverified);
+        assert!(latest.comparison.is_none());
+    }
+
+    round.common.flow.storage_result = Some(StorageResult::Kept);
+    stats.finish(&round, &round.goals, 4, RoundResult::Completed, None);
+    let settled = stats.snapshot(4, 0).scoped_page(0, true);
+    assert_eq!(settled.total_rounds, 1);
+    assert_eq!(json!(settled.comparison)["best"]["number"], 4);
+    stats.start(&round, 5);
+    let previous = round.goals.clone();
+    round.goals = previous.restarted();
+    stats.observe(&round, &previous, 6);
+    stats.finish(&round, &round.goals, 7, RoundResult::Stopped, None);
+    let stopped = stats.snapshot(7, 0).scoped_page(0, true);
+    assert_eq!(stopped.total_rounds, 1);
+    assert_eq!(stopped.rounds[0].result, RoundResult::Stopped);
+    assert!(stopped.comparison.is_none());
+}
+
+#[test]
 fn season_and_card_identity_split_otherwise_identical_plans() {
     use sugar_core::{
         MemoryIdentity,

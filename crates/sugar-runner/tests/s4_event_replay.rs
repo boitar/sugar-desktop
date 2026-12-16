@@ -65,7 +65,6 @@ fn replay_s4_event_boards() {
         locale: Some("zh-CN".into()),
         season: Some(4),
         farming_mode: true,
-        ..Default::default()
     });
     let goals = GoalLedger::new(c.goals);
     let mut reflected = 0;

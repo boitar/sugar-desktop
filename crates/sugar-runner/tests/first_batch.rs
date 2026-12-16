@@ -74,6 +74,636 @@ fn image(path: &Path) -> image::RgbaImage {
 }
 
 #[test]
+#[ignore = "requires N15-1 formation captures and the bundled national OCR"]
+fn n15_formation_storage_follows_the_target_mode() {
+    use sugar_core::{
+        PageId,
+        entry::{Chapter, TeamMode},
+    };
+
+    let root = required_path("SUGAR_N15_FORMATION");
+    let mut observer = observer_with(ocr_fixture::models());
+    let normal_pixels = image(&root.join("scene-live-formation.png"));
+    let normal = RgbaFrame::new(normal_pixels.clone().into_raw()).unwrap();
+    let nightmare_pixels = image(&root.join("scene-formation-mode-checked.png"));
+    let nightmare = RgbaFrame::new(nightmare_pixels.clone().into_raw()).unwrap();
+    let full_pixels = image(&required_path("SUGAR_N15_STORAGE_FULL"));
+    let full = RgbaFrame::new(full_pixels.clone().into_raw()).unwrap();
+    let mut normal_full = normal_pixels.clone();
+    let mut unread = normal_pixels;
+    for y in 575..602 {
+        for x in 915..1110 {
+            normal_full.put_pixel(x, y, *full_pixels.get_pixel(x, y));
+            unread.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+        }
+    }
+    // The storage icon carries the old mode probe. Match the disabled icon color
+    // so this composite exercises the switch as the independent mode evidence.
+    for y in 574..579 {
+        for x in 895..900 {
+            normal_full.put_pixel(x, y, *full_pixels.get_pixel(x, y));
+            unread.put_pixel(x, y, *full_pixels.get_pixel(x, y));
+        }
+    }
+    let normal_full = RgbaFrame::new(normal_full.into_raw()).unwrap();
+    let unread = RgbaFrame::new(unread.into_raw()).unwrap();
+
+    let enter = Some(ActionTag::TeamEnter);
+    let switch = Some(ActionTag::TeamModeSwitch);
+    let normal_ready = (&normal, TeamMode::Normal, Some(true), enter);
+    let nightmare_ready = (&nightmare, TeamMode::Nightmare, Some(true), enter);
+    let cases = [
+        (TeamMode::Nightmare, vec![nightmare_ready]),
+        (TeamMode::Normal, vec![normal_ready]),
+        (
+            TeamMode::Normal,
+            vec![
+                (&nightmare, TeamMode::Nightmare, Some(true), switch),
+                normal_ready,
+            ],
+        ),
+        (
+            TeamMode::Nightmare,
+            vec![
+                (&normal, TeamMode::Normal, Some(true), switch),
+                nightmare_ready,
+            ],
+        ),
+        (
+            TeamMode::Nightmare,
+            vec![(&full, TeamMode::Nightmare, Some(false), None)],
+        ),
+        (
+            TeamMode::Normal,
+            vec![(&normal_full, TeamMode::Normal, Some(false), None)],
+        ),
+        (
+            TeamMode::Normal,
+            vec![(&unread, TeamMode::Normal, None, None)],
+        ),
+        (
+            TeamMode::Nightmare,
+            vec![(&unread, TeamMode::Normal, None, switch), nightmare_ready],
+        ),
+        (
+            TeamMode::Normal,
+            vec![
+                (&full, TeamMode::Nightmare, Some(false), switch),
+                normal_ready,
+            ],
+        ),
+    ];
+    for (target, frames) in cases {
+        let mut compiled = compile(&mut observer, |_| {});
+        compiled.round.entry.chapter = Chapter::Season;
+        compiled.round.entry.mode = target;
+        compiled.round.entry.enabled = true;
+        compiled.round.entry.requires_storage = true;
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round.clone(),
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let mut sequence = 0;
+        for (pixels, current, storage, expected) in frames {
+            let mut outcome = None;
+            let start = sequence * 250;
+            for _ in 0..30 {
+                sequence += 1;
+                let now = sequence * 250;
+                let seen = observer
+                    .observe(pixels, sequence, &compiled.round, &round.goals)
+                    .unwrap();
+                assert_eq!(seen.diagnosis.frame.page, PageId::Formation);
+                assert_eq!(seen.rules.entry.mode, Some(current));
+                assert_eq!(seen.rules.entry.team_storage, storage);
+                match round
+                    .on_frame(now, seen.diagnosis.frame, &seen.rules)
+                    .engine
+                {
+                    EngineStep::Act(action) => {
+                        outcome = Some(Ok(action.action));
+                        round.control(
+                            now + 1,
+                            EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                        );
+                        break;
+                    }
+                    EngineStep::HoldForUser(reason) => {
+                        if storage.is_none() {
+                            assert!((6_000..=7_000).contains(&(now - start)));
+                        }
+                        outcome = Some(Err(reason));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            eprintln!("{current:?} → {target:?}: storage={storage:?}, result={outcome:?}");
+            assert_eq!(
+                outcome,
+                Some(expected.ok_or(PauseReason::ActionNeedsUser)),
+                "{current:?} → {target:?}, storage={storage:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires R01 shelf captures and the bundled national OCR"]
+fn n08_r01_partial_shelf_evidence_does_not_hide_a_shop_cancel_loop() {
+    use sugar_core::{
+        BoardFingerprint, GoalTarget, PageId, Recovery,
+        modal::ModalMeaning,
+        round::RoundObservation,
+        route_shop::{RefreshPrice, ShelfCategory, ShelfMargin, ShopItem},
+    };
+    let root = required_path("SUGAR_D6_IMAGES").join("v0220/s4");
+    let full = image(&root.join("003617-detail22.png"));
+    let mut partial = full.clone();
+    for x in 54..236 {
+        for y in 464..495 {
+            partial.put_pixel(x, y, image::Rgba([32, 32, 32, 255]));
+        }
+    }
+    let mut observer = observer_with(ocr_fixture::models());
+    let mut cfg = compile(&mut observer, |_| {});
+    cfg.round.routes.shop.enabled = true;
+    cfg.round.routes.shop.removal_allowed = false;
+    cfg.round.routes.shop.refresh_minimum = None;
+    cfg.goals.targets = vec![GoalTarget::cards(&[("梦之边境".into(), 1, true)]).unwrap()];
+    let goals = GoalLedger::new(cfg.goals);
+    let mut extract = |image: image::RgbaImage, seq| {
+        let mut view = observer
+            .observe(
+                &RgbaFrame::new(image.into_raw()).unwrap(),
+                seq,
+                &cfg.round,
+                &goals,
+            )
+            .unwrap();
+        assert_eq!(view.diagnosis.frame.page, PageId::Shop);
+        // Reuse the real name/art evidence. Drive a safely refused paid refresh
+        // so the same shelf is revisited; the test never approves a payment.
+        view.rules.route.shop.items = [ShopItem {
+            category: Some(ShelfCategory::Other),
+            margin: Some(ShelfMargin::Available),
+            ..Default::default()
+        }; 5];
+        view.rules.route.shop.refresh_price = Some(RefreshPrice::Paid);
+        view.rules.route.shop.refresh_available = Some(true);
+        (view.diagnosis.frame, view.rules)
+    };
+    let (shelf, complete) = extract(full, 1);
+    let (_, incomplete) = extract(partial, 2);
+    assert!(complete.route.shop.stock.is_some());
+    assert!(incomplete.route.shop.stock.is_none());
+    assert_eq!(
+        complete.route.shop.shelf_art,
+        incomplete.route.shop.shelf_art
+    );
+    assert!(incomplete.route.shop.shelf_art.is_some());
+    let mut cancel = RoundObservation::default();
+    cancel.common.modal.ocr_meaning = Some(ModalMeaning::Risky);
+    cancel.common.modal.ocr_body_fingerprint = Some(44);
+    for changed in [false, true] {
+        let mut round = Round::new(cfg.engine, cfg.round.clone(), goals.clone(), 0);
+        let mut actions = Vec::new();
+        let mut sequence = 0;
+        let mut recovered_at = None;
+        'cycles: for visit in 0..6 {
+            let on_shelf = visit % 2 == 0;
+            let mut current = complete.clone();
+            if changed && visit >= 2 {
+                current.route.shop.stock = Some(BoardFingerprint(50 + visit));
+            }
+            for i in 0..20 {
+                sequence += 1;
+                let now = 1 + visit * 4200 + i * 175;
+                let frame = if on_shelf {
+                    sugar_core::FrameSnapshot { sequence, ..shelf }
+                } else {
+                    sugar_core::FrameSnapshot {
+                        subtype: Some(0),
+                        ..sugar_core::FrameSnapshot::known(sequence, PageId::Confirmation)
+                    }
+                };
+                let view = if !on_shelf {
+                    &cancel
+                } else if !changed && visit == 2 && i == 1 {
+                    &incomplete
+                } else {
+                    &current
+                };
+                match round.on_frame(now, frame, view).engine {
+                    EngineStep::Act(intent) => {
+                        assert_eq!(
+                            intent.action,
+                            if on_shelf {
+                                ActionTag::ShopRefresh
+                            } else {
+                                ActionTag::DismissModal
+                            }
+                        );
+                        if !on_shelf {
+                            assert!(
+                                matches!(intent.input,sugar_core::InputCommand::Tap(point) if point.0[0]<640)
+                            );
+                        }
+                        actions.push(intent.action);
+                        round.control(
+                            now + 1,
+                            EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                        );
+                        break;
+                    }
+                    EngineStep::Recover(intent) if intent.reason == Recovery::RepeatedPageLoop => {
+                        assert!(round.engine.take_repeated_page_loop().is_some());
+                        recovered_at = Some(visit);
+                        break 'cycles;
+                    }
+                    EngineStep::Wait(_) => {}
+                    other => panic!("{visit}: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(recovered_at, (!changed).then_some(5), "{actions:?}");
+        assert_eq!(actions.len(), if changed { 6 } else { 5 });
+    }
+}
+
+#[test]
+#[ignore = "requires local post-settlement captures"]
+fn b12_collapsed_marks_move_as_a_whole_without_changing_slot_ownership() {
+    let root = required_path("SUGAR_D6_IMAGES");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let mut seq = 0;
+    let mut misses = vec![];
+    for (name, slots) in [
+        ("v0219/live/zero/011652-p41.png", [true, false, false]),
+        ("v0219/live/zero/011666-p41.png", [true, false, false]),
+        ("v0219/live/s3check/s3/010520-p41.png", [true, false, false]),
+        ("v0219/live/s3check/s3/010534-p41.png", [true, false, false]),
+        ("v0219/live/s4check/s4/013059-p41.png", [true, false, false]),
+        ("v0219/live/s4check/s4/013073-p41.png", [true, false, false]),
+        ("v0219/live/s5check/s5/008666-p41.png", [true, false, true]),
+        ("v0220/s4/010106-p41.png", [true, false, true]),
+        ("v0220/s4/010121-p41.png", [true, false, true]),
+        ("f041-live/s4/stored.png", [false, true, false]),
+        ("v0216/stability/01-s5/008547-p41.png", [false; 3]),
+    ] {
+        let source = image(&root.join(name));
+        for (actor, collapsed) in slots.into_iter().enumerate() {
+            let cfg = compile(&mut observer, |v| v["values"]["c2"] = actor.into());
+            let goals = GoalLedger::new(cfg.goals);
+            let x = [105, 512, 916][actor];
+            let mut original = None;
+            for offset in [0, -1, 1] {
+                let mut pixels = source.clone();
+                for y in 452u32..495 {
+                    for col in x - 20..x + 21 {
+                        pixels.put_pixel(
+                            col,
+                            y,
+                            *source.get_pixel(col, y.checked_add_signed(offset).unwrap()),
+                        );
+                    }
+                }
+                seq += 1;
+                let seen = observer
+                    .observe(
+                        &RgbaFrame::new(pixels.into_raw()).unwrap(),
+                        seq,
+                        &cfg.round,
+                        &goals,
+                    )
+                    .unwrap();
+                assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::StorageList);
+                let storage = seen.rules.common.storage;
+                assert_eq!(storage.cultivation_slot as usize, actor);
+                if storage.cultivation_collapsed != collapsed
+                    || storage.removable != *original.get_or_insert(storage.removable)
+                {
+                    misses.push((name, actor, offset));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+#[ignore = "requires F04-1 safety and rest confirmation frames"]
+fn b10_rest_exit_on_a_verified_return() {
+    let base = required_path("SUGAR_D6_IMAGES").join("f041-live");
+    let mut obs =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+
+    for (dir, start, done) in [
+        ("s5", 5718, 5726),
+        ("s5", 8614, 8622),
+        ("s3", 1817, 1824),
+        ("s3", 2700, 2708),
+        ("s3", 2948, 2956),
+        ("s3", 3816, 3824),
+        ("zero5b", 382, 390),
+        ("zero5b", 614, 621),
+        ("zero5b", 2205, 2212),
+    ] {
+        let root = base.join(dir);
+        let mut cfg = compile(&mut obs, |_| {});
+        cfg.round.routes.safety = sugar_core::route_safety::SafetyConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        let read = |n, tag| {
+            RgbaFrame::new(image(&root.join(format!("{n:06}-{tag}.png"))).into_raw()).unwrap()
+        };
+        let first = read(start, "SafetyRest");
+        // Reuse the clear rest modal. Several action captures show the tap over its confirm button.
+        let dialog = RgbaFrame::new(image(&base.join("s3/001820-p3.png")).into_raw()).unwrap();
+        // The orange exit is already visible while the healing animation still blocks input.
+        let healing = read(done, "p21");
+        let after = read(done + 4, "p21");
+
+        let mut actions = Vec::new();
+        for (i, (ms, frame)) in [
+            (0, &first),
+            (250, &first),
+            (1100, &first),
+            (1400, &dialog),
+            (1700, &dialog),
+            (2000, &healing),
+            (2250, &healing),
+            (2500, &after),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut seen = obs
+                .observe(frame, i as u64 + 1, &round.config, &round.goals)
+                .unwrap();
+            // Start after returning from the shop.
+            seen.rules.route.safety.shop_present = Some(false);
+            let safety = &seen.rules.route.safety;
+            let step = round.on_frame(ms, seen.diagnosis.frame, &seen.rules);
+            if ms == 2250 {
+                assert!(
+                    matches!(step.engine, EngineStep::Wait(_)),
+                    "{dir}/{done}: early exit"
+                );
+            }
+            if ms == 2500 {
+                assert!(safety.exit_ready && safety.rest_unavailable == Some(true));
+            }
+            if let EngineStep::Act(intent) = step.engine {
+                actions.push(intent.action);
+                round.control(
+                    ms + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+
+        assert_eq!(
+            actions,
+            [
+                ActionTag::SafetyRest,
+                ActionTag::DismissModal,
+                ActionTag::SafetySkip
+            ],
+            "{dir}/{start}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires local removal and flash captures"]
+fn r10_removal_digits_and_flash_corners_tolerate_local_offsets() {
+    let root = required_path("SUGAR_D6_IMAGES").join("v0219/live");
+    let mut obs =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let cfg = compile(&mut obs, |_| {});
+    let goals = GoalLedger::new(cfg.goals);
+    let mut errors = Vec::new();
+    let mut seq = 0;
+    for (file, count) in [
+        ("zero/001207-p33.png", 1),
+        ("s4check/s4/008164-p33.png", 2),
+        ("s3check/s3/001965-p26.png", 0),
+        ("s3check/s3/001332-p26.png", 0),
+    ] {
+        let source = image(&root.join(file));
+        let offsets = (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| Some((dx, dy))));
+        for offset in offsets.chain([None]) {
+            let mut frame = source.clone();
+            let blank = offset.is_none();
+            let (xs, ys) = if count == 0 {
+                (165..1120, 174..204)
+            } else {
+                (196..221, 19..51)
+            };
+            for x in xs {
+                for y in ys.clone() {
+                    frame.put_pixel(
+                        x,
+                        y,
+                        offset.map_or(image::Rgba([0, 0, 0, 255]), |(dx, dy)| {
+                            *source.get_pixel(
+                                x.checked_add_signed(dx).unwrap(),
+                                y.checked_add_signed(dy).unwrap(),
+                            )
+                        }),
+                    );
+                }
+            }
+            seq += 1;
+            let seen = obs
+                .observe(
+                    &RgbaFrame::new(frame.into_raw()).unwrap(),
+                    seq,
+                    &cfg.round,
+                    &goals,
+                )
+                .unwrap();
+            let cards = seen.rules.cards;
+            let actual = cards.deck.as_ref().and_then(|deck| deck.removal_required);
+            if count == 0 {
+                assert_eq!(
+                    seen.diagnosis.frame.page,
+                    sugar_core::PageId::CharacterFlash
+                );
+                if cards.flash_actor_dimmed != [false, !blank && file.contains("001965"), false] {
+                    errors.push((file, offset));
+                }
+            } else {
+                assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::Removal);
+                if actual != (!blank).then_some(count) {
+                    errors.push((file, offset));
+                }
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+#[ignore = "requires local season details and bundled OCR"]
+fn z04_engine_observation_timeout_and_unread_deadline_respect_exclusions() {
+    use ActionTag::{RecoveryBack, SeasonEnter, SeasonObservation};
+    let root = required_path("SUGAR_S5_CHECK").join("s5");
+    let source = image(&root.join("000059-p55.png"));
+    let mut blocked = source.clone();
+    for y in 554..591 {
+        for x in 892..1042 {
+            blocked.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+        }
+    }
+    let mut shifted = blocked.clone();
+    for y in 356..382 {
+        for x in 907..973 {
+            shifted.put_pixel(x, y, *source.get_pixel(x + 1, y));
+        }
+    }
+    let mut unread = source.clone();
+    image::imageops::replace(
+        &mut unread,
+        &image::imageops::crop_imm(&shifted, 907, 356, 66, 26).to_image(),
+        907,
+        356,
+    );
+    let frames = [
+        source,
+        blocked,
+        shifted,
+        image(&root.join("008717-p55.png")),
+        unread,
+    ]
+    .map(|im| RgbaFrame::new(im.into_raw()).unwrap());
+    let mut observed = Vec::new();
+    for case in [
+        "sent", "unknown", "deadline", "back", "late", "unread", "changed", "clear", "not_sent",
+        "good", "retry",
+    ] {
+        let mut obs = observer_with(ocr_fixture::models());
+        let cfg = compile(&mut obs, |v| {
+            v["values"]["c22"] = 0.into();
+            v["seasonOptions"]["useCurrentDifficulty"] = true.into();
+            v["runOptions"]["seasonAffixExclusions"] = serde_json::json!({"anxiety":1});
+        });
+        let mut r = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        for now in (0..=7000).step_by(250) {
+            let index = match case {
+                "good" if now >= 2500 => 3,
+                "retry" if now >= 2250 => 0,
+                "not_sent" | "good" | "retry" if now >= 1500 => 4,
+                "clear" => 3,
+                "changed" if now >= 1750 => 3,
+                "unread" => 2,
+                "deadline" if now == 6750 => 2,
+                "back" | "deadline" => 1,
+                "late" if now < 6250 => 1,
+                _ => 0,
+            };
+            let seen = obs
+                .observe(&frames[index], now / 250 + 1, &r.config, &r.goals)
+                .unwrap();
+            if let EngineStep::Act(a) = r.on_frame(now, seen.diagnosis.frame, &seen.rules).engine {
+                observed.push((case, now, a.action));
+                if a.action != SeasonObservation || case == "late" || case == "retry" && now > 1250
+                {
+                    break;
+                }
+                let report = if matches!(case, "not_sent" | "good" | "retry") {
+                    DeliveryReport::NotSent
+                } else if case == "unknown" {
+                    DeliveryReport::DeliveryUnknown
+                } else {
+                    DeliveryReport::Sent
+                };
+                r.control(now + 1, EngineEvent::Delivery(a.attempt, report));
+            }
+        }
+    }
+    assert_eq!(
+        observed,
+        [
+            ("sent", 1250, SeasonObservation),
+            ("sent", 4500, RecoveryBack),
+            ("unknown", 1250, SeasonObservation),
+            ("unknown", 4500, RecoveryBack),
+            ("deadline", 6750, RecoveryBack),
+            ("back", 6750, RecoveryBack),
+            ("late", 6250, SeasonObservation),
+            ("unread", 6750, SeasonEnter),
+            ("changed", 1250, SeasonObservation),
+            ("changed", 3000, SeasonEnter),
+            ("clear", 1250, SeasonEnter),
+            ("not_sent", 1250, SeasonObservation),
+            ("not_sent", 7000, RecoveryBack),
+            ("good", 1250, SeasonObservation),
+            ("good", 2750, SeasonEnter),
+            ("retry", 1250, SeasonObservation),
+            ("retry", 2250, SeasonObservation),
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires SUGAR_S5_CHECK season detail"]
+fn z04_season_refresh_uses_the_whole_button_at_one_offset() {
+    use sugar_core::codex_affixes::{AffixExclusions, AffixFamily};
+    let mut obs =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let mut cfg = compile(&mut obs, |_| {});
+    cfg.round.codex.season_exclusions = AffixExclusions::new([(AffixFamily::Elite, 1)]);
+    let goals = GoalLedger::new(cfg.goals);
+    let source = image(&required_path("SUGAR_S5_CHECK").join("s5/000059-p55.png"));
+    for (seq, offset) in [
+        Some((0, 0)),
+        Some((1, 0)),
+        Some((-1, 0)),
+        Some((0, 1)),
+        Some((0, -1)),
+        None,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut shifted = source.clone();
+        for y in 554..591 {
+            for x in 892..1042 {
+                let color = offset.map_or(image::Rgba([0, 0, 0, 255]), |(dx, dy)| {
+                    *source.get_pixel((x as i32 - dx) as u32, (y as i32 - dy) as u32)
+                });
+                shifted.put_pixel(x, y, color);
+            }
+        }
+        let seen = obs
+            .observe(
+                &RgbaFrame::new(shifted.into_raw()).unwrap(),
+                seq as u64 + 1,
+                &cfg.round,
+                &goals,
+            )
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::SeasonList);
+        assert_eq!(
+            seen.rules.codex.season_refresh_ready,
+            Some(offset.is_some()),
+            "{offset:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "requires the local runtime assets and flash notification patterns"]
 fn flash_notice_pattern_replays_through_live_observer_and_waits_before_closing() {
     use sugar_core::{
@@ -736,19 +1366,18 @@ fn f05_regular_safety_remains_actionable_after_meditation() {
         assert_eq!(row.diagnosis.frame.page, PageId::Safety);
         if seq == 0 {
             assert!(!row.rules.route.safety.meditation_disabled);
+            assert!(!row.rules.route.safety.exit_ready);
             continue;
         }
         assert!(row.rules.route.safety.meditation_disabled);
+        assert!(row.rules.route.safety.exit_ready, "{file}");
         row.rules.route.safety.returned_from_shop = true;
         if let EngineStep::Act(intent) = round
             .on_frame(seq as u64 * 600, row.diagnosis.frame, &row.rules)
             .engine
         {
             println!("{:?}", intent.action);
-            assert!(matches!(
-                intent.action,
-                ActionTag::SafetyRest | ActionTag::SafetyTrain | ActionTag::SafetySkip
-            ));
+            assert_eq!(intent.action, ActionTag::SafetySkip, "{file}");
             advanced = true;
         }
     }
@@ -757,7 +1386,7 @@ fn f05_regular_safety_remains_actionable_after_meditation() {
 
 #[test]
 #[ignore = "requires F04-1 S4 post-settlement storage and collapse captures"]
-fn f041_collapsed_cultivation_save_is_retained_without_treatment() {
+fn f041_completed_cultivation_save_pauses_before_gold_treatment() {
     use sugar_core::{
         GoalActor, GoalFact, GoalReceipt, GoalStatus, GoalTarget, PageId,
         rules_common::{ClinicMode, StorageDisposition},
@@ -826,19 +1455,29 @@ fn f041_collapsed_cultivation_save_is_retained_without_treatment() {
         round.common.storage_disposition(),
         Some(StorageDisposition::Keep)
     );
-    play(
-        &mut observer,
-        &mut round,
-        image(&root.join("manual-leave.png")),
-        &mut seq,
-        7000,
-        ActionTag::CollapseContinue,
-    );
+    let collapse = RgbaFrame::new(image(&root.join("manual-leave.png")).into_raw()).unwrap();
+    for now in (7000..=9000).step_by(200) {
+        seq += 1;
+        let seen = observer
+            .observe(&collapse, seq, &round.config, &round.goals)
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, PageId::CollapseNotice);
+        match round
+            .on_frame(now, seen.diagnosis.frame, &seen.rules)
+            .engine
+        {
+            EngineStep::HoldForUser(sugar_core::PauseReason::QualifiedCollapse) => return,
+            EngineStep::Wait(_) => {}
+            other => panic!("unexpected input before handoff: {other:?}"),
+        }
+    }
+    panic!("did not stop before removing the verified save");
 }
 
 #[test]
 #[ignore = "requires local three-slot capture, active settings and hybrid OCR"]
-fn e06_current_three_saves_are_not_owned_on_cold_start() {
+fn e06_cold_start_keeps_the_configured_actor_and_only_deletes_other_slots() {
+    use sugar_core::InputCommand;
     let mut observer = observer_with(hybrid_models());
     let compiled = compile(&mut observer, |settings| {
         *settings = serde_json::from_slice(&fs::read(required_path("SUGAR_E06_SETTINGS")).unwrap())
@@ -857,13 +1496,20 @@ fn e06_current_three_saves_are_not_owned_on_cold_start() {
         .unwrap();
     assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::StorageList);
     assert_eq!(seen.rules.common.storage.removable, [Some(true); 3]);
-    play(
+    let cultivation = usize::from(seen.rules.common.storage.cultivation_slot);
+    let first = play(
         &mut observer,
         &mut round,
         pixels,
         &mut 1,
         0,
-        ActionTag::StorageContinue,
+        ActionTag::StorageDelete,
+    );
+    assert_eq!(
+        first.input,
+        InputCommand::Tap(
+            seen.rules.common.storage.delete_points[usize::from(cultivation == 0)].unwrap()
+        )
     );
     assert_eq!(round.qualified_saves(), 0);
 }
@@ -1394,23 +2040,28 @@ fn real_dice_refill_frame_can_only_offer_crystal_cancel() {
     let mut observer =
         LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
             .unwrap();
-    let compiled = compile(&mut observer, |_| {});
-    let mut round = Round::new(
-        compiled.engine,
-        compiled.round,
-        GoalLedger::new(compiled.goals),
-        0,
-    );
-    let pixels = image(&required_path("SUGAR_AUDIT_DICE_REFILL"));
-    let cancel = play(
-        &mut observer,
-        &mut round,
-        pixels,
-        &mut 0,
-        0,
-        ActionTag::CrystalCancel,
-    );
-    assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(448, 570)));
+    let original = image(&required_path("SUGAR_AUDIT_DICE_REFILL"));
+    for (dx, dy) in [(0, 0), (-3, 0), (0, 2)] {
+        observer.clear();
+        let compiled = compile(&mut observer, |_| {});
+        let mut round = Round::new(
+            compiled.engine,
+            compiled.round,
+            GoalLedger::new(compiled.goals),
+            0,
+        );
+        let mut pixels = original.clone();
+        image::imageops::replace(&mut pixels, &original, dx, dy);
+        let cancel = play(
+            &mut observer,
+            &mut round,
+            pixels,
+            &mut 0,
+            0,
+            ActionTag::CrystalCancel,
+        );
+        assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(448, 570)));
+    }
 }
 
 #[test]
@@ -2842,6 +3493,27 @@ fn e02_shelf_respects_both_ds1_weapon_orders_at_the_original_coordinates() {
             .unwrap();
         assert_eq!(seen.rules.shop_item_names[2], Some(dagger.into()));
         assert_eq!(seen.rules.shop_item_names[4], Some(tooth.into()));
+        // 只移动两件武器下沿的窄条，价签、名称和刻印保持原位。
+        for dy in [-2, 2] {
+            let mut shifted = capture.clone();
+            for (x, y) in [(599, 569), (1099, 537)] {
+                for row in 0_i32..10 {
+                    let source = y + (row - dy).clamp(0, 9) as u32;
+                    for col in x..x + 125 {
+                        shifted.put_pixel(col, y + row as u32, *capture.get_pixel(col, source));
+                    }
+                }
+            }
+            let frame = RgbaFrame::new(shifted.into_raw()).unwrap();
+            let moved = observer
+                .observe(&frame, 1, &round.config, &round.goals)
+                .unwrap();
+            assert_eq!(
+                moved.rules.route.shop.items, seen.rules.route.shop.items,
+                "dy={dy}"
+            );
+            assert_eq!(moved.rules.shop_item_names, seen.rules.shop_item_names);
+        }
         let click = play(
             &mut observer,
             &mut round,
@@ -2904,6 +3576,63 @@ fn s5_red_prices_skip_only_unaffordable_services() {
     );
 }
 
+#[test]
+#[ignore = "requires S4 safety captures with white skip buttons and local OCR"]
+fn b09_white_skip_uses_the_meditation_label_to_choose_the_next_service() {
+    let root = required_path("SUGAR_D6_IMAGES").join("v0220");
+    let mut observer = observer_with(hybrid_models());
+    for (file, expected) in [
+        ("000888-SafetyMeditation.png", ActionTag::SafetyRest),
+        ("002748-SafetyMeditation.png", ActionTag::SafetyMeditation),
+    ] {
+        let cfg = compile(&mut observer, |settings| {
+            *settings = serde_json::from_slice(&fs::read(root.join("data/settings.json")).unwrap())
+                .unwrap();
+            settings["runOptions"]["meditationMinimum"] = 0.into();
+        });
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        play(
+            &mut observer,
+            &mut round,
+            image(&root.join("s4").join(file)),
+            &mut 0,
+            0,
+            expected,
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires SUGAR_H02_LIVE S4 safety captures and local OCR"]
+fn b09_s4_rests_on_the_first_actionable_frame_with_a_faint_disabled_label() {
+    let root = required_path("SUGAR_H02_LIVE");
+    let mut observer = observer_with(hybrid_models());
+    let cfg = compile(&mut observer, |settings| {
+        *settings =
+            serde_json::from_slice(&fs::read(root.join("s4left-settings.json")).unwrap()).unwrap();
+    });
+    let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+    for (seq, ms, name) in [
+        (629, 0, "000629-p21.png"),
+        (633, 1028, "000633-p21.png"),
+        (637, 2056, "000637-SafetyMeditation.png"),
+    ] {
+        let frame = RgbaFrame::new(image(&root.join("s4left").join(name)).into_raw()).unwrap();
+        let seen = observer
+            .observe(&frame, seq, &round.config, &round.goals)
+            .unwrap();
+        let step = round.on_frame(ms, seen.diagnosis.frame, &seen.rules);
+        if seq == 637 {
+            let EngineStep::Act(intent) = step.engine else {
+                panic!("expected rest on frame 637");
+            };
+            assert_eq!(intent.action, ActionTag::SafetyRest);
+        } else {
+            assert!(!matches!(step.engine, EngineStep::Act(_)));
+        }
+    }
+}
+
 fn check_meditation_frames(root: PathBuf, frames: &[(&str, sugar_core::PageId)]) {
     let mut observer =
         LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
@@ -2916,7 +3645,22 @@ fn check_meditation_frames(root: PathBuf, frames: &[(&str, sugar_core::PageId)])
             .observe(&frame, n as u64 + 1, &cfg.round, &goals)
             .unwrap();
         assert_eq!(seen.diagnosis.frame.page, expected, "{file}");
+        assert_eq!(
+            seen.rules.route.safety.exit_ready,
+            n + 1 == frames.len(),
+            "{file}"
+        );
     }
+}
+
+#[test]
+#[ignore = "requires S5 captures with the orange exit before and after input unlocks"]
+fn meditation_exit_waits_for_the_unlocked_controls() {
+    use sugar_core::PageId::Safety;
+    check_meditation_frames(
+        required_path("SUGAR_D6_IMAGES").join("f041-live/s5"),
+        &[("003473-p21.png", Safety), ("003499-p21.png", Safety)],
+    );
 }
 
 #[test]
@@ -2949,6 +3693,35 @@ fn zero_meditation_reveal_hides_safety_until_the_card_is_gone() {
             ("010462-p21.png", PageId::Safety),
         ],
     );
+}
+
+#[test]
+#[ignore = "requires the 0.2.19 Zero free equipment captures"]
+fn free_equipment_waits_while_the_refine_bar_is_sliding_in() {
+    let root = required_path("SUGAR_ZERO_CROWN").join("zero");
+    let mut observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let cfg = compile(&mut observer, |_| {});
+    let goals = GoalLedger::new(cfg.goals);
+    for (seq, file, complete) in [
+        (8390, "008390-p36.png", false),
+        (8399, "008399-SelectCard.png", true),
+    ] {
+        let frame = RgbaFrame::new(image(&root.join(file)).into_raw()).unwrap();
+        let seen = observer.observe(&frame, seq, &cfg.round, &goals).unwrap();
+        assert_eq!(
+            seen.diagnosis.frame.page,
+            sugar_core::PageId::EquipmentRecipient
+        );
+        assert!(seen.diagnosis.frame.is_complete());
+        assert_eq!(
+            seen.rules.equipment.recipient.identity
+                != sugar_core::reward_equipment::GearIdentity::Pending,
+            complete,
+            "{file}"
+        );
+    }
 }
 
 #[test]
@@ -3418,6 +4191,59 @@ fn hybrid_models() -> ModelConfig {
 }
 
 #[test]
+#[ignore = "requires local CN event frames and the portable OCR models"]
+fn event_header_replay_preserves_first_choice_and_real_title_reveal() {
+    use sugar_core::{InputCommand, LogicalPoint};
+    let mut observer = observer_with(ocr_fixture::models());
+    for (path, action, x, y) in [
+        (
+            "素材库/原图/事件/S3/晚钟湿壁画/uk_402_s01_18a/晚钟湿壁画_3e82455b8a4a.png",
+            ActionTag::EventChoice,
+            645,
+            575,
+        ),
+        (
+            "素材库/原图/事件/裁决之沼/记忆之根/uk_905_s02_17a/记忆之根_0ed29cd4fc4619c3.png",
+            ActionTag::EventChoice,
+            975,
+            575,
+        ),
+        (
+            "../checks/evidence/20261125-v3-018-test-collection/cn/1795598312-7ececa67/事件_标题与完整选项/000196-010882.png",
+            ActionTag::EventChoice,
+            305,
+            575,
+        ),
+        (
+            "回归样本/事件/messenger-two-pain/opening-7065.png",
+            ActionTag::EventTitleReveal,
+            43,
+            164,
+        ),
+    ] {
+        observer.clear();
+        let cfg = compile(&mut observer, |_| {});
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        round.config.routes.event.enabled = true;
+        let mut seq = 0;
+        let first = play(
+            &mut observer,
+            &mut round,
+            fixture(path),
+            &mut seq,
+            0,
+            action,
+        );
+        assert_eq!(
+            first.input,
+            InputCommand::Tap(LogicalPoint::new(x, y)),
+            "{path}"
+        );
+        assert_eq!(seq, 4, "{path}");
+    }
+}
+
+#[test]
 #[ignore = "requires local D6 conversion, reward skip prompt and result captures"]
 fn d6_conversion_skips_and_confirms_on_the_next_prompt() {
     use sugar_core::{InputCommand, LogicalPoint, PageId};
@@ -3740,6 +4566,9 @@ fn story_incident_continues_with_the_animated_arrow_but_not_when_covered() {
                     pixels.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
                 }
             }
+        } else if i == 2 {
+            let footer = image::imageops::crop_imm(&original, 850, 581, 430, 139).to_image();
+            image::imageops::replace(&mut pixels, &footer, 850, 580);
         } else if i == 3 {
             pixels.put_pixel(300, 601, image::Rgba([255; 4]));
         }
@@ -3934,13 +4763,112 @@ fn live_observer_round_equipment_incident() {
 }
 
 #[test]
+#[ignore = "requires the local settings catalog"]
+fn zero_codex_slots_survive_legacy_import_ds1_and_season_switches() {
+    use sugar_core::{codex_entry::CodexSlot, entry::SeasonDifficulty};
+
+    let observer =
+        LiveObserver::load_local(required_path("SUGAR_AUDIT_ASSETS"), Config::default(), None)
+            .unwrap();
+    let catalog = SettingsCatalog::new(observer.assets()).unwrap();
+    let defaults = SugarSettings::defaults(&catalog)
+        .unwrap()
+        .encode_active()
+        .unwrap();
+    let mut record: serde_json::Value = serde_json::from_slice(&defaults).unwrap();
+    record["values"]["c22"] = 1.into();
+    record["values"]["c40"] = 0.into();
+    for (index, expected) in [
+        CodexSlot::Fixed(0),
+        CodexSlot::Fixed(1),
+        CodexSlot::Fixed(2),
+        CodexSlot::Current,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        record["values"]["c23"] = index.into();
+        let legacy = serde_json::to_vec(&record["values"]).unwrap();
+        let settings = SugarSettings::migrate_legacy(&legacy, &catalog).unwrap();
+        assert_eq!(
+            settings.compile(&catalog, false).unwrap().round.codex.slot,
+            expected
+        );
+        let code = SettingsProfile::new("零式", settings)
+            .unwrap()
+            .export_ds1()
+            .unwrap();
+        let saved = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+        let mut active: serde_json::Value =
+            serde_json::from_slice(&saved.settings().encode_active().unwrap()).unwrap();
+        active["seasonOptions"]["useCurrentDifficulty"] = false.into();
+        for difficulty in [0, 10] {
+            active["modeChoices"][0] = difficulty.to_string().into();
+            for chapter in [0usize, 1] {
+                active["values"]["c22"] = chapter.into();
+                active["values"]["c23"] = active["modeChoices"][chapter].clone();
+                let settings =
+                    SugarSettings::decode_active(&serde_json::to_vec(&active).unwrap(), &catalog)
+                        .unwrap();
+                let round = settings.compile(&catalog, false).unwrap().round;
+                if chapter == 0 {
+                    assert_eq!(round.entry.difficulty, SeasonDifficulty::Index(difficulty));
+                    assert_eq!(round.codex.slot, CodexSlot::Current);
+                } else {
+                    assert_eq!(round.codex.slot, expected);
+                }
+            }
+        }
+    }
+    record["values"]["c23"] = 4.into();
+    record["modeChoices"][1] = "4".into();
+    assert!(SugarSettings::decode_active(&serde_json::to_vec(&record).unwrap(), &catalog).is_err());
+}
+
+#[test]
+#[ignore = "requires the local CN entry fixtures and OCR"]
+fn shifted_entry_titles_keep_their_panel_readings() {
+    use sugar_core::PageId;
+
+    let mut observer = observer();
+    let cfg = compile(&mut observer, |_| {});
+    let goals = GoalLedger::new(cfg.goals);
+    for (path, page) in [
+        (
+            "回归样本/入口/法典槽位/codex-slot-1-1.png",
+            PageId::CodexSlot,
+        ),
+        (
+            "回归样本/入口/命运/fate-single-default.png",
+            PageId::OpeningDestiny,
+        ),
+    ] {
+        let original = fixture(path);
+        let mut observe = |dx, dy| {
+            observer.clear();
+            let mut pixels = original.clone();
+            image::imageops::replace(&mut pixels, &original, dx, dy);
+            let frame = RgbaFrame::new(pixels.into_raw()).unwrap();
+            let seen = observer.observe(&frame, 1, &cfg.round, &goals).unwrap();
+            assert_eq!(seen.diagnosis.frame.page, page);
+            (seen.rules.codex, seen.rules.cards.destiny)
+        };
+        let baseline = observe(0, 0);
+        for (dx, dy) in [(1, 0), (0, -2), (-2, 2)] {
+            assert_eq!(observe(dx, dy), baseline);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the original CN saved codex and formation frames and local OCR"]
 fn codex_actual_element_reaches_round_and_changed_start_leaves_old_formation() {
     let mut observer = observer();
     let compiled = compile(&mut observer, |v| {
         v["values"]["c22"] = serde_json::json!(1);
         v["values"]["c40"] = serde_json::json!(0);
-        v["values"]["c23"] = serde_json::json!(0);
+        v["values"]["c23"] = 3.into();
+        v["modeChoices"][1] = "3".into();
         v["seasonOptions"]["codexSeason"] = serde_json::json!(5);
     });
     let mut round = Round::new(
@@ -4003,7 +4931,8 @@ fn a_verified_no_element_codex_does_not_inherit_an_old_s5_selection() {
     let compiled = compile(&mut observer, |v| {
         v["values"]["c22"] = serde_json::json!(1);
         v["values"]["c40"] = serde_json::json!(0);
-        v["values"]["c23"] = serde_json::json!(0);
+        v["values"]["c23"] = 3.into();
+        v["modeChoices"][1] = "3".into();
         v["seasonOptions"]["codexSeason"] = serde_json::json!(5);
         v["seasonOptions"]["memory"] = serde_json::json!(19);
         v["seasonOptions"]["season"] = serde_json::json!(5);
@@ -4071,7 +5000,8 @@ fn existing_codex_s3_overrides_s5_cohort_and_survives_a_same_config_start() {
     let compiled = compile(&mut observer, |values| {
         values["values"]["c22"] = serde_json::json!(1);
         values["values"]["c40"] = serde_json::json!(0);
-        values["values"]["c23"] = serde_json::json!(0);
+        values["values"]["c23"] = 3.into();
+        values["modeChoices"][1] = "3".into();
         values["seasonOptions"]["codexSeason"] = serde_json::json!(5);
         values["seasonOptions"]["engravingEventsFirst"] = serde_json::json!(true);
         values["seasonOptions"]["targetEnabled"] =
@@ -4514,6 +5444,22 @@ fn s4_round(
 #[test]
 #[ignore = "requires S4 shop inheritance captures, local OCR and runtime bundle"]
 fn s4_shop_inheritance_without_skip_keeps_the_named_base() {
+    replay_shop_inheritance(None);
+}
+
+#[test]
+#[ignore = "requires S4 shop inheritance captures, local OCR and runtime bundle"]
+fn s4_shop_inheritance_reselects_the_same_base_after_a_lost_tap() {
+    replay_shop_inheritance(Some(ActionTag::DesireActor));
+}
+
+#[test]
+#[ignore = "requires S4 shop inheritance captures, local OCR and runtime bundle"]
+fn s4_shop_inheritance_reconfirms_after_a_lost_tap_and_one_unread_frame() {
+    replay_shop_inheritance(Some(ActionTag::DesireConfirm));
+}
+
+fn replay_shop_inheritance(missed: Option<ActionTag>) {
     use sugar_core::{InputCommand, LogicalPoint, PageId};
     let root = required_path("SUGAR_D6_IMAGES").join("v0220");
     let mut observer = observer_with(ocr_fixture::models());
@@ -4585,6 +5531,7 @@ fn s4_shop_inheritance_without_skip_keeps_the_named_base() {
             EngineStep::Act(_)
         ));
     }
+    let mut delay = 0;
     for (file, at, action, point) in [
         (
             "s4/008733-hold5.png",
@@ -4605,10 +5552,56 @@ fn s4_shop_inheritance_without_skip_keeps_the_named_base() {
             &mut round,
             image(&root.join(file)),
             &mut seq,
-            at,
+            at + delay,
             action,
         );
         assert_eq!(intent.input, InputCommand::Tap(LogicalPoint(point)));
+        // Only show the resulting highlight or receipt once the correct retry was sent.
+        if missed == Some(action) {
+            let retry_at = if action == ActionTag::DesireConfirm {
+                let original = image(&root.join(file));
+                let mut shifted = original.clone();
+                image::imageops::replace(&mut shifted, &original, 2, 0);
+                seq += 1;
+                let seen = observer
+                    .observe(
+                        &RgbaFrame::new(shifted.into_raw()).unwrap(),
+                        seq,
+                        &round.config,
+                        &round.goals,
+                    )
+                    .unwrap();
+                assert_eq!(seen.rules.season.s4.highlighted[1], Some(true));
+                assert_ne!(seen.rules.season.s4.confirm_ready, Some(true));
+                let step = round.on_frame(11500, seen.diagnosis.frame, &seen.rules);
+                assert!(
+                    matches!(step.engine, EngineStep::Wait(_)),
+                    "{:?}",
+                    step.engine
+                );
+                11750
+            } else {
+                at + 1000
+            };
+            let before_retry = seq;
+            let retry = play(
+                &mut observer,
+                &mut round,
+                image(&root.join(file)),
+                &mut seq,
+                retry_at,
+                action,
+            );
+            assert_eq!(retry.input, intent.input);
+            if action == ActionTag::DesireConfirm {
+                assert_eq!(seq, before_retry + 1);
+            }
+            delay = if action == ActionTag::DesireActor {
+                2000
+            } else {
+                4000
+            };
+        }
     }
     let back = RgbaFrame::new(image(&root.join("s4/008741-p22.png")).into_raw()).unwrap();
     for at in [10400, 10650, 10900] {
@@ -4616,20 +5609,26 @@ fn s4_shop_inheritance_without_skip_keeps_the_named_base() {
         let seen = observer
             .observe(&back, seq, &round.config, &round.goals)
             .unwrap();
-        round.on_frame(at, seen.diagnosis.frame, &seen.rules);
+        round.on_frame(at + delay, seen.diagnosis.frame, &seen.rules);
     }
     assert_eq!(
         round.season.s4.targets(&round.config.season.s4.target),
         [sugar_core::season_s4::DesireKind::Possession]
     );
     assert_eq!(round.goals.item(GoalKind::Desire).unwrap().remaining(), 1);
+    assert_eq!(
+        round
+            .goals
+            .target_receipt_count(GoalKind::Desire, &"斩断尘缘".into()),
+        0
+    );
     // The shop already showed 黄金之巢 was available to this actor.
     let choice = play(
         &mut observer,
         &mut round,
         image(&root.join("s4/009808-p59.png")),
         &mut seq,
-        12500,
+        12500 + delay,
         ActionTag::DesireActor,
     );
     assert_eq!(choice.input, InputCommand::Tap(LogicalPoint([1000, 339])));
@@ -5029,6 +6028,128 @@ fn replay_named_s4_levels(observer: &mut LiveObserver<sugar_ocr_onnx::LocalOcr>,
 }
 
 #[test]
+#[ignore = "requires local S5 memory offer and bundled OCR"]
+fn s5_title_glyph_recovers_a_broken_stroke_but_not_a_hidden_card() {
+    let mut observer = observer_with(ocr_fixture::models());
+    let root = required_path("SUGAR_ZERO_CROWN").join("s5check");
+    let cfg = compile(&mut observer, |v| {
+        *v = serde_json::from_slice(&fs::read(root.join("data/settings.json")).unwrap()).unwrap();
+    });
+    let goals = GoalLedger::new(cfg.goals);
+    let original = image(&root.join("s5/003967-detail60.png"));
+    for (x, width, expected) in [(338, 2, Some("王国")), (248, 185, None)] {
+        let mut frame = original.clone();
+        let cover = image::RgbaImage::from_pixel(width, 29, image::Rgba([90, 90, 90, 255]));
+        image::imageops::replace(&mut frame, &cover, x, 160);
+        let seen = observer
+            .observe(
+                &RgbaFrame::new(frame.into_raw()).unwrap(),
+                1,
+                &cfg.round,
+                &goals,
+            )
+            .unwrap();
+        let cards = &seen.rules.power.candidates;
+        assert_eq!(cards[0].title.as_ref().map(|s| s.as_str()), expected);
+        assert_eq!(cards[1].title.as_ref().unwrap().as_str(), "女子");
+        assert_eq!(cards[2].title.as_ref().unwrap().as_str(), "丧失");
+    }
+}
+
+#[test]
+#[ignore = "requires S5 s5check memory offers, settings and bundled OCR"]
+fn s51_memory_target_survives_a_missing_cost_corner_on_any_card() {
+    use sugar_core::{InputCommand, LogicalPoint};
+    let root = required_path("SUGAR_ZERO_CROWN").join("s5check");
+    let settings = fs::read(root.join("data/settings.json")).unwrap();
+    let mut observer = observer_with(hybrid_models());
+    for x in [205, 527, 849] {
+        let cfg = compile(&mut observer, |v| {
+            *v = serde_json::from_slice(&settings).unwrap()
+        });
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        let mut offer = image(&root.join("s5/003967-detail60.png"));
+        let cover = image::RgbaImage::from_pixel(36, 50, image::Rgba([25, 25, 25, 255]));
+        image::imageops::replace(&mut offer, &cover, x, 157);
+        let mut seq = 0;
+        let selected = play(
+            &mut observer,
+            &mut round,
+            offer,
+            &mut seq,
+            0,
+            ActionTag::SelectCard,
+        );
+        assert_eq!(seq, 6);
+        assert_eq!(
+            selected.input,
+            InputCommand::Tap(LogicalPoint::new(646, 311))
+        );
+        play(
+            &mut observer,
+            &mut round,
+            image(&root.join("s5/003970-MemoryConfirm.png")),
+            &mut seq,
+            1500,
+            ActionTag::MemoryConfirm,
+        );
+        assert!(round.goals.wants(GoalKind::Memory, None));
+    }
+}
+
+#[test]
+#[ignore = "requires local S5 offer frames and bundled OCR"]
+fn s52_memory_offer_tracks_title_and_button_offsets_with_and_without_selection() {
+    let mut observer = observer_with(ocr_fixture::models());
+    let compiled = compile(&mut observer, |v| {
+        v["values"]["c22"] = 0.into();
+        v["seasonOptions"]["season"] = 5.into();
+        v["values"]["c21"] = 10.into();
+        v["seasonOptions"]["memory"] = 10.into();
+    });
+    let goals = GoalLedger::new(compiled.goals);
+    let root = required_path("SUGAR_D6_IMAGES").join("v0219/live/s5check/s5");
+    for (name, selected) in [
+        ("003967-detail60.png", false),
+        ("003970-MemoryConfirm.png", true),
+    ] {
+        let original = image(&root.join(name));
+        for (dx, dy) in [
+            (2, 0),
+            (-2, 2),
+            (-2, -2),
+            (2, 2),
+            (2, -2),
+            (0, -3),
+            (0, 3),
+            (0, 0),
+        ] {
+            let mut shifted = original.clone();
+            image::imageops::replace(&mut shifted, &original, dx, dy);
+            let seen = observer
+                .observe(
+                    &RgbaFrame::new(shifted.into_raw()).unwrap(),
+                    1,
+                    &compiled.round,
+                    &goals,
+                )
+                .unwrap();
+            assert_eq!(
+                seen.diagnosis.frame.page,
+                sugar_core::PageId::MemoryOffer,
+                "{name} {dx}/{dy}"
+            );
+            assert_eq!(
+                seen.rules.power.confirmation_ready,
+                Some(selected),
+                "{name} {dx}/{dy}"
+            );
+            assert_eq!(seen.rules.power.selected_center, selected.then_some(640));
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires F04-1 CN memory assignment and obtained-card captures"]
 fn f041_s5_assigned_memory_credits_its_own_card_notice() {
     let mut observer = observer_with(ocr_fixture::models());
@@ -5175,7 +6296,26 @@ fn promise_memory_uses_compiled_ds1_identity_on_a_real_offer() {
             selected_offer.put_pixel(x, outer, image::Rgba([221, 135, 35, 255]));
         }
     }
-    enable_confirm(&mut selected_offer);
+    image::imageops::replace(
+        &mut selected_offer,
+        &image::RgbaImage::from_pixel(220, 44, image::Rgba([238, 127, 36, 255])),
+        1030,
+        648,
+    );
+    for dy in [-2, 2] {
+        let mut shifted = offer.clone();
+        image::imageops::replace(&mut shifted, &selected_offer, 0, dy);
+        let seen = observer
+            .observe(
+                &RgbaFrame::new(shifted.into_raw()).unwrap(),
+                seq,
+                &round.config,
+                &round.goals,
+            )
+            .unwrap();
+        assert_eq!(seen.diagnosis.frame.page, sugar_core::PageId::MemoryOffer);
+        assert_eq!(seen.rules.power.selected_center, Some(318));
+    }
     play(
         &mut observer,
         &mut round,
@@ -5423,6 +6563,106 @@ fn visually_unread_equipment_leaves_through_the_verified_refine_button() {
         0,
         ActionTag::RefineFreeEquipment,
     );
+}
+
+#[test]
+#[ignore = "requires S3 nav3 engraving captures, s3check settings and local OCR"]
+fn s31_mask_refresh_follows_the_whole_button_across_a_one_pixel_shift() {
+    use image::imageops::{crop_imm, replace};
+    let root = required_path("SUGAR_H02_LIVE").join("nav3");
+    let settings =
+        fs::read(required_path("SUGAR_ZERO_CROWN").join("s3check/data/settings.json")).unwrap();
+    let mut observer = observer_with(hybrid_models());
+    let mut start = |target: &str| {
+        let cfg = compile(&mut observer, |v| {
+            *v = serde_json::from_slice(&settings).unwrap();
+            v["seasonOptions"]["s3"]["marks"][0] = target.into();
+        });
+        Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0)
+    };
+    let mut refresh = start("光之庇佑");
+    let mut covered = start("光之庇佑");
+    let mut hit = start("被丢启动");
+    let mut seq = 0;
+    let mut offer = image(&root.join("009008-p58.png"));
+    let button = crop_imm(&offer, 1028, 455, 87, 53).to_image();
+    replace(&mut offer, &button, 1029, 455);
+    for (ms, frame, action) in [
+        (
+            0,
+            image(&root.join("009001-p58.png")),
+            ActionTag::MaskRefresh,
+        ),
+        (500, offer.clone(), ActionTag::MaskRefresh),
+        (
+            2500,
+            image(&root.join("009018-p58.png")),
+            ActionTag::SkipReward,
+        ),
+    ] {
+        play(&mut observer, &mut refresh, frame, &mut seq, ms, action);
+    }
+    play(
+        &mut observer,
+        &mut hit,
+        offer.clone(),
+        &mut seq,
+        0,
+        ActionTag::MaskEngravingConfirm,
+    );
+    replace(
+        &mut offer,
+        &image::RgbaImage::from_pixel(57, 26, image::Rgba([72, 72, 72, 255])),
+        1039,
+        470,
+    );
+    play(
+        &mut observer,
+        &mut covered,
+        offer,
+        &mut seq,
+        0,
+        ActionTag::SkipReward,
+    );
+}
+
+#[test]
+#[ignore = "requires D6.3 engraving captures, s3check settings and local OCR"]
+fn s32_mask_offer_survives_a_single_button_edge_pixel_and_credits_once() {
+    let root = required_path("SUGAR_D6_IMAGES").join("d63-live");
+    let settings = required_path("SUGAR_ZERO_CROWN").join("s3check/data/settings.json");
+    let mut observer = observer_with(hybrid_models());
+    let cfg = compile(&mut observer, |v| {
+        *v = serde_json::from_slice(&fs::read(settings).unwrap()).unwrap();
+    });
+    let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+    let mut offer = image(&root.join("001600-1334-page-58.png"));
+    offer.put_pixel(1054, 676, *offer.get_pixel(1054, 677));
+    let mut seq = 0;
+    play(
+        &mut observer,
+        &mut round,
+        offer,
+        &mut seq,
+        0,
+        ActionTag::MaskEngravingConfirm,
+    );
+    assert_eq!(seq, 2);
+    let receipts = |round: &Round| {
+        round
+            .goals
+            .target_receipt_count(GoalKind::MaskEngraving, &"自身增伤".into())
+    };
+    assert_eq!(receipts(&round), 0);
+    play(
+        &mut observer,
+        &mut round,
+        image(&root.join("001600-1353-CloseNotice.png")),
+        &mut seq,
+        500,
+        ActionTag::CloseNotice,
+    );
+    assert_eq!(receipts(&round), 1);
 }
 
 #[test]
@@ -5973,6 +7213,7 @@ fn raised_event_keeps_verified_name_for_the_same_confirmed_choice() {
     });
     let mut run = Round::new(cfg.engine, cfg.round.clone(), GoalLedger::new(cfg.goals), 0);
     let mut picked = false;
+    let mut revealed = false;
     for n in 1..=15 {
         let name = if picked {
             "008448-EventChoice.png"
@@ -6001,6 +7242,16 @@ fn raised_event_keeps_verified_name_for_the_same_confirmed_choice() {
         let EngineStep::Act(act) = step.engine else {
             continue;
         };
+        // Frame 8445 starts with only the folded icon, before the first choice.
+        if act.action == ActionTag::EventTitleReveal {
+            assert!(!revealed && !picked && screen.rules.route.event.title_folded);
+            revealed = true;
+            run.control(
+                now + 1,
+                EngineEvent::Delivery(act.attempt, DeliveryReport::Sent),
+            );
+            continue;
+        }
         let shown = step.event_decision.unwrap();
         let choice = shown.choice.as_ref().unwrap();
         assert_eq!(choice.ordinal, 1);
@@ -6164,5 +7415,109 @@ fn raised_event_frames_keep_the_original_choice_across_sampling_rates() {
             ]);
             assert_eq!(actions, expected, "{dir}/{plain} {dt} {delay} {sticky}");
         }
+    }
+}
+
+#[test]
+#[ignore = "requires CN fate frames and local OCR"]
+fn destiny_art_survives_title_flash_and_uses_ocr_only_for_obscured_art() {
+    use sugar_core::reward_cards::DestinySlot::Present;
+    let mut observer = observer_with(ocr_fixture::models());
+    let cfg = compile(&mut observer, |_| {});
+    let goals = GoalLedger::new(cfg.goals);
+    let path = required_path("SUGAR_H02_LIVE").join("zero5b/001292-p25.png");
+    for hide_center in [false, true] {
+        let mut original = image(&path);
+        if hide_center {
+            // Only the middle illustration and its corner are covered. A click
+            // already obscures the left title in the original capture.
+            for y in 80..358 {
+                for x in 510..770 {
+                    original.put_pixel(x, y, image::Rgba([100, 100, 100, 255]));
+                }
+            }
+        }
+        observer.clear();
+        let frame = RgbaFrame::new(original.into_raw()).unwrap();
+        let view = observer.observe(&frame, 1, &cfg.round, &goals).unwrap();
+        assert_eq!(
+            view.rules.cards.destiny,
+            ["主宰", "嫉妒", "欢愉"].map(|name| Present(Some(name.into())))
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires the CN S4 offer and local OCR"]
+fn the_active_round_alone_selects_seasonal_reward_recognition() {
+    use sugar_core::{PageId, codex_entry::CodexDetails, season_s4::DesireStage};
+    let image = image(&required_path("SUGAR_D6_IMAGES").join("v0220/s4/006698-detail59.png"));
+    let screen = RgbaFrame::new(image.into_raw()).unwrap();
+    let mut observer = observer_with(ocr_fixture::models());
+    let (mut s4, _) = named_s4_round(&mut observer);
+    // The connection outlives both the settings dialog and individual codices.
+    // Leave its initial vision preset at S3 while changing the active task.
+    let s3 = compile(&mut observer, |v| {
+        v["values"]["c22"] = 1.into();
+        v["values"]["c23"] = 0.into();
+        v["values"]["c40"] = 4.into();
+        v["values"]["c42"] = 3.into();
+    });
+    assert_eq!(s3.round.run_element(), Some(3));
+    let goals = GoalLedger::new(s3.goals);
+    let seen = observer.observe(&screen, 1, &s3.round, &goals).unwrap();
+    assert_eq!(seen.rules.season.s4.stage, None);
+    for (seq, element) in [None, Some(3), Some(4), Some(5), Some(0), None]
+        .into_iter()
+        .enumerate()
+    {
+        s4.config.entered_codex = Some(CodexDetails {
+            map: Some(4),
+            element,
+        });
+        let seen = observer
+            .observe(&screen, (seq + 2) as u64, &s4.config, &s4.goals)
+            .unwrap();
+        let active = element.unwrap_or(4) == 4;
+        assert_eq!(
+            seen.rules.season.s4.stage,
+            active.then_some(DesireStage::Offer)
+        );
+        assert_eq!(seen.diagnosis.frame.page == PageId::DesireReward, active);
+    }
+    s4.config.entered_codex = None;
+    let seen = observer.observe(&screen, 8, &s4.config, &s4.goals).unwrap();
+    assert_eq!(seen.rules.season.s4.stage, Some(DesireStage::Offer));
+}
+
+#[test]
+#[ignore = "requires S5 s5check memory offers, settings and bundled OCR"]
+fn memory_refresh_still_uses_a_known_miss_if_another_card_loses_both_corner_and_title() {
+    use sugar_core::{InputCommand, LogicalPoint};
+    let root = required_path("SUGAR_ZERO_CROWN").join("s5check");
+    let settings = fs::read(root.join("data/settings.json")).unwrap();
+    let mut observer = observer_with(hybrid_models());
+    for (x, refresh_x) in [(205, 639), (527, 317), (849, 317)] {
+        let cfg = compile(&mut observer, |v| {
+            *v = serde_json::from_slice(&settings).unwrap()
+        });
+        let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+        let mut offer = image(&root.join("s5/003888-detail60.png"));
+        let cover = image::RgbaImage::from_pixel(228, 50, image::Rgba([25, 25, 25, 255]));
+        image::imageops::replace(&mut offer, &cover, x, 157);
+        let mut seq = 0;
+        let refreshed = play(
+            &mut observer,
+            &mut round,
+            offer,
+            &mut seq,
+            0,
+            ActionTag::MemoryRefresh,
+        );
+        assert_eq!(
+            refreshed.input,
+            InputCommand::Tap(LogicalPoint::new(refresh_x, 593))
+        );
+        assert!(round.goals.wants(GoalKind::Memory, None));
     }
 }

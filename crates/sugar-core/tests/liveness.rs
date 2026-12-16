@@ -260,6 +260,101 @@ fn static_unknown_recovers_after_input_releases_even_if_a_result_is_pending() {
 }
 
 #[test]
+fn pause_watchdog_allows_business_retries_then_stops_without_unknown_inputs() {
+    let mut engine = Engine::new(
+        EngineConfig {
+            watchdog: Watchdog::Pause,
+            ..Default::default()
+        },
+        0,
+    );
+    let route = |seq| frame(seq, PageId::Route, None);
+    let action = || {
+        RuleDecision::Offer(
+            ActionSpec::input(ActionTag::RouteSelect, POINT, Completion::Departed).unwrap(),
+        )
+    };
+    engine.on_frame(100, route(1), |_| action());
+    let attempt = match engine.on_frame(200, route(2), |_| action()) {
+        EngineStep::Act(intent) => intent.attempt,
+        other => panic!("{other:?}"),
+    };
+    engine.step(201, EngineEvent::Delivery(attempt, DeliveryReport::NotSent));
+    let retry = match engine.on_frame(450, route(3), |_| action()) {
+        EngineStep::Act(intent) => intent.attempt,
+        other => panic!("{other:?}"),
+    };
+    engine.step(451, EngineEvent::Delivery(retry, DeliveryReport::Sent));
+    for i in 1..=50 {
+        let now = 450 + i * 1000;
+        assert_eq!(
+            engine.on_frame(now, frame(3 + i, PageId::Unknown, Some(1)), |_| panic!(
+                "unknown frame"
+            )),
+            EngineStep::Wait(WaitReason::Unknown)
+        );
+    }
+    let stalled = engine.on_frame(51_450, frame(54, PageId::Unknown, Some(1)), |_| {
+        panic!("no recovery input")
+    });
+    assert_eq!(
+        stalled,
+        EngineStep::HoldForUser(PauseReason::ActionNeedsUser)
+    );
+    assert_eq!(
+        engine.on_frame(52_450, route(55), |_| panic!("user must resume")),
+        EngineStep::HoldForUser(PauseReason::ActionNeedsUser)
+    );
+}
+
+#[test]
+fn a_single_recognition_candidate_does_not_restart_unknown_recovery() {
+    let mut engine = Engine::new(EngineConfig::default(), 0);
+    let route = |seq| frame(seq, PageId::Route, None);
+    for seq in 1..=2 {
+        engine.on_frame(seq * 100, route(seq), |_| RuleDecision::Idle);
+    }
+    let mut actual = Vec::new();
+    for tick in 1..=17 {
+        let seq = tick + 2;
+        let picture = if tick == 14 {
+            frame(seq, PageId::Safety, None)
+        } else {
+            frame(seq, PageId::Unknown, Some(1))
+        };
+        let at = 200 + tick * 1_000;
+        let result = engine.on_frame(at, picture, |_| RuleDecision::Idle);
+        match result {
+            EngineStep::Recover(RecoveryIntent {
+                reason: Recovery::ClearRecognition,
+                ..
+            }) => actual.push((tick, "clear")),
+            EngineStep::Act(intent) => {
+                assert_eq!(intent.action, ActionTag::UnknownSafeTap);
+                actual.push((tick, "tap"));
+                engine.step(
+                    at + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(actual, [(11, "clear"), (16, "tap")]);
+    let known = |seq| frame(seq, PageId::Safety, None);
+    assert_eq!(
+        engine.on_frame(17_450, known(20), |_| panic!("candidate is unverified")),
+        EngineStep::Wait(WaitReason::Confirming)
+    );
+    let step = engine.on_frame(17_700, known(21), |_| {
+        RuleDecision::Offer(
+            ActionSpec::input(ActionTag::SafetySkip, POINT, Completion::Departed).unwrap(),
+        )
+    });
+    assert!(matches!(step, EngineStep::Act(intent) if intent.action == ActionTag::SafetySkip));
+}
+
+#[test]
 fn late_recovery_requires_consecutive_playable_frames_and_cancels_next_stop() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     let EngineStep::Recover(RecoveryIntent {
@@ -524,6 +619,34 @@ fn visible_crystal_cancel_with_permanent_pre_send_failure_stops() {
 }
 
 #[test]
+fn notice_after_a_charge_cancel_is_not_a_failed_charge_cancel() {
+    let mut engine = Engine::new(EngineConfig::default(), 0);
+    let mut cancels = 0;
+    for seq in 1..=2 {
+        let mut frame = FrameSnapshot::known(seq, PageId::Confirmation);
+        frame.flags.crystal_spend = Some(CrystalSpend::Cancel([448, 570].into()));
+        if let EngineStep::Act(intent) = engine.on_frame(seq * 100, frame, |_| unreachable!()) {
+            assert_eq!(intent.action, ActionTag::CrystalCancel);
+            cancels += 1;
+            engine.step(
+                210,
+                EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(cancels, 1);
+    let mut visited = false;
+    for seq in 3..=10 {
+        let step = engine.on_frame(seq * 800, FrameSnapshot::known(seq, PageId::Notice), |_| {
+            visited = true;
+            RuleDecision::Idle
+        });
+        assert!(!matches!(step, EngineStep::HoldForUser(_)));
+    }
+    assert!(visited);
+}
+
+#[test]
 fn crystal_cancel_requires_fresh_evidence_and_a_persistent_dialog_stops() {
     let mut engine = Engine::new(EngineConfig::default(), 0);
     let cancel = LogicalPoint::new(423, 484);
@@ -563,13 +686,61 @@ fn crystal_cancel_requires_fresh_evidence_and_a_persistent_dialog_stops() {
         EngineStep::Wait(WaitReason::Confirming)
     );
     assert_eq!(
-        engine.on_frame(2_007, FrameSnapshot::known(9, PageId::Route), never),
-        EngineStep::Wait(WaitReason::Confirming)
-    );
-    assert_eq!(
-        engine.on_frame(2_008, FrameSnapshot::known(10, PageId::Route), |_| {
+        engine.on_frame(2_007, FrameSnapshot::known(9, PageId::Route), |_| {
             RuleDecision::Idle
         }),
         EngineStep::Wait(WaitReason::Idle)
     );
+}
+
+#[test]
+fn stalled_non_spending_entry_or_route_can_exit_when_the_button_survives_its_last_retry() {
+    for (page, tag) in [
+        (PageId::Formation, ActionTag::TeamEnter),
+        (PageId::Route, ActionTag::RouteSelect),
+        (PageId::CodexSlot, ActionTag::CodexOpen),
+        (PageId::CodexSlot, ActionTag::CodexReplace),
+    ] {
+        for watchdog in [Watchdog::Recover, Watchdog::Disabled] {
+            let mut engine = Engine::new(
+                EngineConfig {
+                    watchdog,
+                    ..Default::default()
+                },
+                0,
+            );
+            let spec = ActionSpec::input(tag, POINT, Completion::Departed).unwrap();
+            let mut sends = 0;
+            let mut exited = false;
+            for n in 1..=64 {
+                let now = n * 250;
+                let step = engine.on_frame(now, frame(n, page, None), |_| {
+                    RuleDecision::Offer(spec.clone())
+                });
+                match step {
+                    EngineStep::Act(intent) if intent.action == tag => {
+                        sends += 1;
+                        engine.step(
+                            now + 2,
+                            EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                        );
+                    }
+                    EngineStep::Act(intent) if intent.action == ActionTag::RecoveryBack => {
+                        assert_eq!(watchdog, Watchdog::Recover);
+                        exited = true;
+                        break;
+                    }
+                    EngineStep::HoldForUser(PauseReason::ActionNeedsUser) => {
+                        assert_eq!(watchdog, Watchdog::Disabled);
+                        exited = true;
+                        break;
+                    }
+                    EngineStep::Wait(_) => (),
+                    other => panic!("{tag:?}: {other:?}"),
+                }
+            }
+            assert!(exited, "stuck on {tag:?}");
+            assert_eq!(sends, 2);
+        }
+    }
 }

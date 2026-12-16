@@ -99,3 +99,21 @@ fn same_page_inputs_have_no_postcondition_and_cool_down_after_delivery() {
     ));
     assert_eq!(engine.pending_attempt(), None);
 }
+
+#[test]
+fn same_page_change_is_only_confirmed_after_the_second_frame() {
+    let mut engine = Engine::new(EngineConfig::default(), 0);
+    for (seq, board, expected) in [
+        (1, 10, false),
+        (2, 10, true),
+        (3, 11, false),
+        (4, 10, true),
+        (5, 11, false),
+        (6, 11, true),
+    ] {
+        let f = FrameSnapshot::known(seq, PageId::Event).with_board(BoardFingerprint(board));
+        engine.on_frame(seq * 200, f, |_| RuleDecision::Idle);
+        assert_eq!(engine.frame_confirmed(f), expected);
+        assert!(!engine.frame_confirmed(FrameSnapshot::known(seq - 1, PageId::Event)));
+    }
+}

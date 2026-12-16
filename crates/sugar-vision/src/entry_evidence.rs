@@ -104,10 +104,10 @@ impl EntryDetector {
     fn detect_storage(&self, pixels: Pixels<'_>) -> Option<bool> {
         let area = self.storage_box?;
         let crop = pixels.crop(area)?;
-        for (available, model) in [(false, &self.storage_red), (true, &self.storage_white)] {
-            let count = usize::try_from(area.w.checked_mul(area.h)?).ok()?;
+        let count = usize::try_from(area.w.checked_mul(area.h)?).ok()?;
+        let matches_ink = |model: &[u8], ink: fn([i32; 3]) -> bool| {
             if model.len() != count || count == 0 {
-                continue;
+                return false;
             }
             let allowed = count * 3 / 100;
             let mut missed = 0;
@@ -118,21 +118,37 @@ impl EntryDetector {
                         (index / area.w as usize) as i32,
                     )
                     .map(i32::from);
-                let lit = if available {
-                    r.min(g).min(b) >= 145 && r.max(g).max(b) - r.min(g).min(b) <= 50
-                } else {
-                    r >= 140 && r > g + 35 && r > b + 15
-                };
-                missed += usize::from(lit != (bit == b'1'));
+                missed += usize::from(ink([r, g, b]) != (bit == b'1'));
                 if missed > allowed {
-                    break;
+                    return false;
                 }
             }
-            if missed <= allowed {
-                return Some(available);
-            }
+            true
+        };
+        if matches_ink(&self.storage_red, |[r, g, b]| {
+            r >= 140 && r > g + 35 && r > b + 15
+        }) {
+            return Some(false);
         }
-        None
+        if matches_ink(&self.storage_white, |[r, g, b]| {
+            r.min(g).min(b) >= 145 && r.max(g).max(b) - r.min(g).min(b) <= 50
+        }) {
+            return Some(true);
+        }
+        // The normal formation panel draws the same lettering in dark ink on a light background.
+        let light_panel = [
+            (0, 0),
+            (area.w - 1, 0),
+            (0, area.h - 1),
+            (area.w - 1, area.h - 1),
+        ]
+        .into_iter()
+        .all(|(x, y)| crop.rgb(x, y).into_iter().all(|channel| channel >= 200));
+        (light_panel
+            && matches_ink(&self.storage_white, |[r, g, b]| {
+                r.max(g).max(b) <= 175 && r.max(g).max(b) - r.min(g).min(b) <= 50
+            }))
+        .then_some(true)
     }
 
     fn difficulty_rows(&self, pixels: Pixels<'_>) -> [Option<Vec<u16>>; 11] {
@@ -194,6 +210,30 @@ impl Recognizer<'_> {
                     .probe("判据_编队卡厄思模式相位", &[])
                     .and_then(|value| u8::try_from(value).ok())
                     .filter(|phase| *phase <= 1);
+                // The storage icon loses its mode color when storage is unavailable.
+                // A visible switch can still tell us which mode needs to be changed.
+                if out.mode.is_none()
+                    && let Some(phase) = out.mode_phase
+                {
+                    let right = [1235, 1055][usize::from(phase)];
+                    let rows = [30, 34, 38];
+                    if rows.into_iter().all(|y| {
+                        pixels
+                            .absolute(right, y)
+                            .is_some_and(|[r, g, b]| r >= 245 && g >= 220 && b >= 245)
+                    }) {
+                        out.mode = Some(TeamMode::Nightmare);
+                    } else if rows.into_iter().all(|y| {
+                        pixels
+                            .absolute(right, y)
+                            .is_some_and(|rgb| rgb.into_iter().all(|v| (185..=225).contains(&v)))
+                            && pixels.absolute(right - 48, y).is_some_and(|[r, g, b]| {
+                                b.saturating_sub(r) >= 40 && b.saturating_sub(g) >= 60
+                            })
+                    }) {
+                        out.mode = Some(TeamMode::Normal);
+                    }
+                }
                 out.mode_unavailable = observation
                     .markers
                     .get("teamModeUnavailable")
@@ -204,13 +244,7 @@ impl Recognizer<'_> {
                     .get("teamEntryReady")
                     .and_then(Value::as_bool)
                     == Some(true);
-                out.team_storage = if config.locale.as_deref() == Some("zh-TW")
-                    && self.rule_mask(pixels, "teamStorageWhiteTW", 220, true)
-                {
-                    Some(true)
-                } else {
-                    self.entry_detector().detect_storage(pixels)
-                };
+                out.team_storage = self.entry_detector().detect_storage(pixels);
             }
             Some(PageId::NightmarePrompt) => {
                 out.nightmare_checked = match eval.probe("判据_噩梦模式不再显示", &[]) {

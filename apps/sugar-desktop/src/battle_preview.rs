@@ -190,7 +190,6 @@ impl<'a> Reader<'a> {
             session: Session::default(),
             vision: Config {
                 locale: Some("zh-CN".into()),
-                region: 0,
                 farming_mode: true,
                 season: None,
             },

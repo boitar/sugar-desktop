@@ -364,6 +364,15 @@ impl SortieState {
             | PageId::CodexChoice
             | PageId::CodexReward
             | PageId::StorageList
+            | PageId::Waypoint44
+            | PageId::Waypoint45
+            | PageId::Waypoint46
+            | PageId::Waypoint47
+            | PageId::Waypoint48
+            | PageId::Waypoint49
+            | PageId::Waypoint50
+            | PageId::ClinicReport
+            | PageId::Clinic
             | PageId::Settlement
             | PageId::PowerNotice
             | PageId::CollapseNotice

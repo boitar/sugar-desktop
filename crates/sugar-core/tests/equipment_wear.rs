@@ -150,6 +150,28 @@ fn send_assignment(
 }
 
 #[test]
+fn r04_free_gear_needs_one_clear_recipient_even_if_other_rows_are_unread() {
+    let mut round = game(false);
+    let mut obs = view(BEST, EngravingRead::Blank);
+    let mut tick = |at, obs: &RoundObservation| {
+        step(
+            &mut round,
+            at,
+            PageId::EquipmentRecipient,
+            obs,
+            DeliveryReport::Sent,
+        )
+    };
+    tick(0, &obs);
+    assert_eq!(tick(250, &obs), Some(ActionTag::SelectCard));
+    obs.recipient.free_ready = Some(true);
+    obs.recipient.selected = [Some(true), Some(true), None];
+    assert_eq!(tick(1000, &obs), None);
+    obs.recipient.selected[1] = None;
+    assert_eq!(tick(1250, &obs), Some(ActionTag::FreeRewardConfirm));
+}
+
+#[test]
 fn free_gear_survives_the_event_loading_transition_only_until_a_real_result() {
     // S3 frames 7574–7627: confirmation, fade, loading, then settlement.
     for case in ["settled", "cancelled", "uncertain", "expired", "notice"] {
@@ -1426,7 +1448,7 @@ fn bounded_refresh(page: PageId) {
             step(&mut r, at, page, &v, DeliveryReport::Sent).map(|tag| (at, tag))
         });
         if late_button {
-            assert_eq!(first, Some((1250, ActionTag::SimpleRewardConfirm)));
+            assert_eq!(first, Some((1250, ActionTag::FreeEquipmentRefresh)));
             continue;
         }
         assert!(
@@ -1550,22 +1572,48 @@ fn f02_octopus_mark_can_arrive_after_the_refresh_button() {
     }
 }
 
-#[test]
-fn f02_octopus_refresh_on_same_page_gives_new_mark_time_to_appear() {
-    let mut r = octopus_plan();
+fn refreshable_octopus() -> RoundObservation {
     let mut v = e061_view(GearSlot::Weapon, "混沌之识", EngravingRead::Blank);
     v.equipment.offer = [
         v.equipment.recipient.clone(),
         view("普通防具", EngravingRead::Blank).equipment.recipient,
     ];
     v.equipment.refresh = FreeEquipmentRefresh::Available(sugar_core::LogicalPoint::new(910, 600));
+    v
+}
+
+#[test]
+fn f02_octopus_refresh_on_same_page_gives_new_mark_time_to_appear() {
+    assert_octopus_offer(2250, 4250, 4250);
+}
+
+#[test]
+fn r08_octopus_refresh_does_not_spend_offer_confirmation_attempts() {
+    for (arrival, select) in [
+        // Release a successful refresh once the new board is stable and the mark is visible.
+        (750, 1250),
+        (2250, 2750),
+        (3500, 4000),
+        (4250, 4750),
+        (6500, 7000),
+    ] {
+        assert_octopus_offer(arrival, arrival + 500, select);
+    }
+}
+
+fn assert_octopus_offer(arrival: u64, mark_at: u64, select: u64) {
+    use ActionTag::{FreeEquipmentRefresh as Refresh, SelectCard, SimpleRewardConfirm};
+    let slot = GearSlot::Weapon;
+    let name = "乱世之触";
+    let mut r = octopus_plan();
+    let mut v = refreshable_octopus();
     let mut actions = vec![];
-    for t in (0..=6000).step_by(250) {
-        if t == 2250 {
-            v.equipment.offer[0] = e061_view(GearSlot::Weapon, "乱世之触", EngravingRead::Unread)
+    for t in (0..=select + 750).step_by(250) {
+        if t == arrival {
+            v.equipment.offer[0] = e061_view(slot, name, EngravingRead::Unread)
                 .equipment
                 .recipient;
-        } else if t == 4250 {
+        } else if t == mark_at {
             v.equipment.offer[0].mark = EngravingRead::Known(MARK.into());
         }
         if let EngineStep::Act(i) = r
@@ -1577,18 +1625,80 @@ fn f02_octopus_refresh_on_same_page_gives_new_mark_time_to_appear() {
                 t + 1,
                 EngineEvent::Delivery(i.attempt, DeliveryReport::Sent),
             );
-            if i.action == ActionTag::SelectCard {
-                break;
-            }
         }
     }
+    let mut expected = vec![(250, Refresh, point(910, 600))];
+    if arrival > 3250 {
+        expected.push((3250, Refresh, point(910, 600)));
+    }
+    expected.extend([
+        (select, SelectCard, point(401, 166)),
+        (select + 750, SimpleRewardConfirm, point(1130, 669)),
+    ]);
+    assert_eq!(actions, expected, "target appeared at {arrival}");
+
+    let gear = e061_view(slot, name, EngravingRead::Known(MARK.into()));
+    send_assignment(&mut r, select + 1000, gear, DeliveryReport::Sent);
+    assert!(r.goals.worn_gear(slot).is_none());
+    assert!(r.goals.slot_engraving(slot).is_none());
+    let mut receipt = RoundObservation::default();
+    receipt.recipient.readback.purchase_gear = Some((slot, name.into()));
+    for dt in [2250, 2500, 2750] {
+        step(
+            &mut r,
+            select + dt,
+            PageId::ItemReceipt,
+            &receipt,
+            DeliveryReport::Sent,
+        );
+    }
+    assert_eq!(r.goals.worn_gear(slot).unwrap().name.as_str(), name);
+    assert_eq!(r.goals.slot_engraving(slot), Some(&MARK.into()));
     assert_eq!(
-        actions,
-        [
-            (250, ActionTag::SimpleRewardConfirm, point(910, 600)),
-            (4250, ActionTag::SelectCard, point(401, 166))
-        ]
+        r.goals
+            .target_receipt_count(GoalKind::Gear(slot), &name.into()),
+        1
     );
+    assert_eq!(
+        r.goals
+            .target_receipt_count(GoalKind::Engraving, &MARK.into()),
+        1
+    );
+}
+
+#[test]
+fn r08_free_refresh_only_refunds_an_unsent_attempt() {
+    use DeliveryReport::{DeliveryUnknown, NotSent, Sent};
+    let v = refreshable_octopus();
+    for page in [PageId::EquipmentOffer, PageId::EquipmentRecipient] {
+        for (first, expected) in [
+            (Sent, &[250, 3250][..]),
+            (NotSent, &[250, 500, 3500]),
+            (DeliveryUnknown, &[250]),
+        ] {
+            let mut r = octopus_plan();
+            let mut times = Vec::new();
+            for t in (0..=20_000).step_by(250) {
+                let result = r.on_frame(t, FrameSnapshot::known(t + 1, page), &v).engine;
+                match result {
+                    EngineStep::Act(i) => {
+                        assert_eq!(i.action, ActionTag::FreeEquipmentRefresh);
+                        assert_eq!(i.input, point(910, 600));
+                        let report = if times.is_empty() { first } else { Sent };
+                        r.control(t + 1, EngineEvent::Delivery(i.attempt, report));
+                        times.push(t);
+                    }
+                    EngineStep::Wait(_) => {}
+                    EngineStep::Recover(intent) if first == DeliveryUnknown && t == 3250 => {
+                        assert_eq!(intent.reason, sugar_core::Recovery::RecheckFrame);
+                    }
+                    other => panic!("{page:?} {first:?} {t} {other:?}"),
+                }
+            }
+            assert_eq!(times, expected, "{page:?} {first:?}");
+            assert!(r.goals.worn_gear(GearSlot::Weapon).is_none());
+        }
+    }
 }
 
 #[test]
@@ -2169,4 +2279,125 @@ fn extra_copy_of_a_strict_name_may_yield_while_the_last_copy_survives() {
         r.goals.item(GoalKind::Engraving).unwrap().pending(),
         &[sugar_core::GoalName::from(MARK)]
     );
+}
+
+#[test]
+fn a_changed_gear_offer_must_not_confirm_the_old_slot() {
+    let mut r = game(false);
+    let mut v = RoundObservation::default();
+    v.equipment.offer =
+        [BEST, NEXT].map(|name| view(name, EngravingRead::Blank).equipment.recipient);
+    let mut taps = Vec::new();
+    for t in (0..=2000).step_by(250) {
+        if t == 500 {
+            v.equipment.offer.swap(0, 1);
+        }
+        if let EngineStep::Act(a) = r
+            .on_frame(t, FrameSnapshot::known(t + 1, PageId::EquipmentOffer), &v)
+            .engine
+        {
+            taps.push((a.action, a.input));
+            r.control(
+                t + 1,
+                EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+            );
+        }
+    }
+    assert_eq!(
+        taps,
+        [
+            (ActionTag::SelectCard, point(401, 166)),
+            (ActionTag::SelectCard, point(401, 406)),
+            (ActionTag::SimpleRewardConfirm, point(1130, 669))
+        ]
+    );
+}
+
+#[test]
+fn a_fading_unselected_offer_does_not_cancel_the_current_choice() {
+    let mut r = game(false);
+    let mut v = RoundObservation::default();
+    v.equipment.offer =
+        [BEST, NEXT].map(|name| view(name, EngravingRead::Blank).equipment.recipient);
+    let mut taps = Vec::new();
+    for t in (0..=2000).step_by(250) {
+        if t == 500 {
+            v.equipment.offer[1] = GearEvidence::default();
+        }
+        if let Some(tag) = step(&mut r, t, PageId::EquipmentOffer, &v, DeliveryReport::Sent) {
+            taps.push((t, tag));
+        }
+    }
+    assert_eq!(
+        taps,
+        [
+            (250, ActionTag::SelectCard),
+            (1000, ActionTag::SimpleRewardConfirm)
+        ]
+    );
+}
+
+#[test]
+fn one_frame_of_gear_noise_does_not_end_a_refresh_or_grant_new_attempts() {
+    let mut r = octopus_plan();
+    let current = refreshable_octopus();
+    let mut glimpse = current.clone();
+    glimpse.equipment.offer[0] = e061_view(
+        GearSlot::Weapon,
+        "乱世之触",
+        EngravingRead::Known(MARK.into()),
+    )
+    .equipment
+    .recipient;
+    let mut actions = vec![];
+    for t in (0..=6000).step_by(250) {
+        let v = if t == 1000 || t == 4000 {
+            &glimpse
+        } else {
+            &current
+        };
+        if let Some(tag) = step(&mut r, t, PageId::EquipmentOffer, v, DeliveryReport::Sent) {
+            actions.push((t, tag));
+        }
+    }
+    assert_eq!(
+        actions,
+        [
+            (250, ActionTag::FreeEquipmentRefresh),
+            (3250, ActionTag::FreeEquipmentRefresh)
+        ]
+    );
+    assert!(r.goals.worn_gear(GearSlot::Weapon).is_none());
+}
+
+#[test]
+fn covered_controls_do_not_authorize_payment_or_an_early_return() {
+    for reveals_button in [true, false] {
+        let mut r = game(false);
+        let mut obs = view(BEST, EngravingRead::Blank);
+        obs.equipment.refine_ready = false;
+        obs.recipient.free_leave_ready = false;
+        obs.recipient.free_ready = Some(false);
+        obs.recipient.selected[0] = Some(true);
+        let mut tick = |at, obs: &RoundObservation| {
+            step(
+                &mut r,
+                at,
+                PageId::EquipmentRecipient,
+                obs,
+                DeliveryReport::Sent,
+            )
+        };
+        tick(0, &obs);
+        assert_eq!(tick(250, &obs), Some(ActionTag::SelectCard));
+        for t in (500..=3_500).step_by(250) {
+            assert_eq!(tick(t, &obs), None, "at {t}");
+        }
+        if reveals_button {
+            obs.recipient.free_ready = Some(true);
+            assert_eq!(tick(3750, &obs), Some(ActionTag::FreeRewardConfirm));
+        } else {
+            assert_eq!(tick(5250, &obs), Some(ActionTag::RecoveryBack));
+        }
+    }
 }

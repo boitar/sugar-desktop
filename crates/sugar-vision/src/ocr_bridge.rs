@@ -1,11 +1,10 @@
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use regex::{Regex, RegexSet};
-use sugar_assets::{Asset, Assets};
 use sugar_core::{GoalKind, GoalName, PageId, round::RoundObservation};
 
 use crate::{
-    Config, OcrLine, OcrProbe, OcrProvider, OcrResult, Pixels, Rect,
+    OcrLine, OcrProbe, OcrProvider, OcrResult, Pixels, Rect,
     m3_evidence::RoundVisionContext,
     mask_ocr_patterns::PATTERNS,
     power_evidence::{latest_mask_receipt, mark_slots},
@@ -27,9 +26,7 @@ static MARKS: LazyLock<RegexSet> = LazyLock::new(|| {
 });
 
 pub(crate) fn supplement(
-    assets: &Assets,
     pixels: Pixels<'_>,
-    config: &Config,
     context: &RoundVisionContext<'_>,
     page: PageId,
     subtype: Option<u16>,
@@ -38,8 +35,7 @@ pub(crate) fn supplement(
     let Some(provider) = context.ocr.filter(|provider| provider.available()) else {
         return;
     };
-    let locale = config.locale.as_deref().unwrap_or("zh-CN");
-    let item_titles = locale != "zh-TW" && provider.supports(crate::OcrSite::ItemTitle);
+    let item_titles = provider.supports(crate::OcrSite::ItemTitle);
     match page {
         PageId::EquipmentOffer | PageId::EquipmentRecipient
             if context.config.equipment.octopus_retry
@@ -57,7 +53,7 @@ pub(crate) fn supplement(
             for (index, candidate) in out.power.candidates.iter_mut().enumerate() {
                 let index = index as u8;
                 if candidate.title.is_none() {
-                    candidate.title = memory_title(assets, locale, pixels, provider, page, index);
+                    candidate.title = memory_title(pixels, provider, page, index);
                 }
                 if page == PageId::MemoryOffer
                     && candidate.refresh_available == Some(false)
@@ -77,7 +73,7 @@ pub(crate) fn supplement(
                 && context.goals.wants(GoalKind::Memory, None)
                 && out.recipient.memory_title.is_none() =>
         {
-            out.recipient.memory_title = memory_title(assets, locale, pixels, provider, page, 0);
+            out.recipient.memory_title = memory_title(pixels, provider, page, 0);
         }
         PageId::MaskEngraving if !item_titles && context.config.power.mask_mark_enabled => {
             if out
@@ -133,8 +129,6 @@ fn within(line: &OcrLine, width: f64, height: f64) -> Option<[f64; 4]> {
 }
 
 fn memory_title(
-    assets: &Assets,
-    locale: &str,
     pixels: Pixels<'_>,
     provider: &dyn OcrProvider,
     page: PageId,
@@ -152,10 +146,6 @@ fn memory_title(
         .filter(|line| within(line, 185.0, 29.0).is_some())
         .map(|line| engraving_text(&line.text))
         .collect();
-    let labels = match assets.entries.get("target_names_tw.json") {
-        Some(Asset::TargetNames(labels)) if locale == "zh-TW" => Some(labels),
-        _ => None,
-    };
     let mut names = [
         "丧失",
         "强制",
@@ -170,13 +160,7 @@ fn memory_title(
         "约定",
     ]
     .into_iter()
-    .filter(|name| {
-        let key = format!("记忆：{name}");
-        let title = labels.map_or(Some(key.as_str()), |labels| {
-            labels.get(&key).map(String::as_str)
-        });
-        title.is_some_and(|title| words.contains(&engraving_text(title)))
-    });
+    .filter(|name| words.contains(&engraving_text(&format!("记忆：{name}"))));
     let name = names.next()?;
     names.next().is_none().then(|| name.into())
 }
@@ -205,18 +189,7 @@ fn mask_name(lines: Vec<OcrLine>) -> Option<GoalName> {
         text.extend(group.iter().map(|(_, text)| text.as_str()));
         offset += length;
     }
-    let traditional = "層傷總張啟動護獲賦敵標記隨機擊費減數丟棄過遲續態處選擇並將為於應變發";
-    let simplified = "层伤总张启动护获赋敌标记随机击费减数丢弃过迟续态处选择并将为于应变发";
-    let mapped = text
-        .chars()
-        .map(|ch| {
-            traditional
-                .chars()
-                .zip(simplified.chars())
-                .find_map(|(a, b)| (ch == a).then_some(b))
-                .unwrap_or(ch)
-        })
-        .collect::<String>();
+    let mapped: String = text.chars().map(crate::item_ocr::simplified_char).collect();
     let text = engraving_text(&NUMBERS.replace_all(&mapped, "$1"));
     let matches = MARKS.matches(text.trim_matches(|c| "○●◇◆◉◈✦".contains(c)));
     let mut matches = matches.into_iter();

@@ -46,8 +46,16 @@ pub struct RewardReadback {
     pub copy_notice: bool,
     pub removal_modal: Option<RemovalModal>,
     pub desire_stage_verified: bool,
+    pub desire_receipt: Option<DesireReceipt>,
     pub treasury: Option<TreasuryWitness>,
     pub codex_modal: Option<crate::codex_entry::CodexModal>,
+}
+
+/// Evidence on this frame only. A fading or incomplete receipt gives neither.
+#[derive(Clone, Debug)]
+pub enum DesireReceipt {
+    Complete(GoalName),
+    Conflict,
 }
 
 impl RewardReadback {
@@ -70,6 +78,9 @@ impl RewardReadback {
         self.copy_notice |= evidence.copy_notice;
         self.removal_modal = self.removal_modal.or(evidence.removal_modal);
         self.desire_stage_verified |= evidence.desire_stage_verified;
+        if self.desire_receipt.is_none() {
+            self.desire_receipt.clone_from(&evidence.desire_receipt);
+        }
         self.treasury = self.treasury.or(evidence.treasury);
         self.codex_modal = self.codex_modal.or(evidence.codex_modal);
     }
@@ -80,6 +91,8 @@ pub(crate) const GATE_RECHECK_MS: u64 = 2_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RewardProof {
     Pages(&'static [PageId]),
+    /// An unnamed notice interrupted a sent, named memory assignment.
+    MemoryNotice(&'static [PageId]),
     BoardChanged,
     NamedReward,
     NamedRewardOrPages(&'static [PageId]),
@@ -93,6 +106,11 @@ pub enum RewardProof {
     PaidPurchase,
     /// The same marked item and the intended wearer were both verified at checkout.
     PaidEngravedGear,
+    /// A verified free card and recipient can outlive the close button's input timeout.
+    AssignedDesireReceipt {
+        pages: &'static [PageId],
+        incomplete: bool,
+    },
     OwnedDesireReceipt,
     PaidDesire,
     CodexTransition {
@@ -116,6 +134,7 @@ pub struct RewardCommit {
     pub assignment: Option<(crate::GoalKind, crate::TransactionId)>,
     /// Index in the configured card list, never in the shrinking list of missing copies.
     pub card_target: Option<usize>,
+    pub replaces_free_card: Option<crate::TransactionId>,
     pub memory_exhausted: bool,
     pub workshop_finished: bool,
 }
@@ -198,9 +217,55 @@ pub(crate) struct RewardFollowup {
     pub(crate) paid_desire_target: Option<GoalName>,
     treasury_absence: Option<(TreasuryWitness, u64)>,
     fitting: ShopFitting,
+    pub(crate) confirmed_checkout: Option<crate::PageVisit>,
+}
+
+/// Acknowledging an intermediate step (e.g. a partial removal prompt)
+/// must not apply the proposed goal changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiptMatch {
+    Acknowledge,
+    Credit,
+}
+
+/// A single confirmed observation. No action or timer is owned by the reward rule.
+pub(crate) struct ReceiptCheck<'a> {
+    pub frame: FrameSnapshot,
+    pub origin: FrameKey,
+    pub readback: &'a RewardReadback,
+    pub visit: crate::PageVisit,
+    pub released: bool,
+    pub sent: bool,
 }
 
 impl RewardFollowup {
+    pub(crate) fn assigned_memory(&self) -> bool {
+        self.actor.is_some()
+            && matches!(
+                self.facts.as_slice(),
+                [GoalFact::Memory {
+                    card_name: Some(_),
+                    ..
+                }]
+            )
+    }
+
+    pub(crate) fn needs_desire_page(&self) -> bool {
+        self.proof == RewardProof::PaidDesire
+    }
+
+    pub(crate) fn assigned_desire(&self) -> bool {
+        matches!(self.proof, RewardProof::AssignedDesireReceipt { .. })
+    }
+
+    pub(crate) fn repeats_desire(&self, previous: &Self) -> bool {
+        self.assigned_desire()
+            && previous.assigned_desire()
+            && self.actor == previous.actor
+            && !previous.facts.is_empty()
+            && (self.facts.is_empty() || self.facts == previous.facts)
+    }
+
     pub(crate) fn awaits_shop_mark(&self) -> bool {
         self.proof == RewardProof::PaidEngravedGear
     }
@@ -213,15 +278,34 @@ impl RewardFollowup {
             paid_desire_target: None,
             treasury_absence: None,
             fitting: ShopFitting::None,
+            confirmed_checkout: None,
         }
     }
 
-    pub(crate) fn verified_facts(&self, readback: &RewardReadback) -> Vec<GoalFact> {
-        self.facts
-            .iter()
-            .filter(|fact| self.proof_variant_allows_fact(fact, readback))
-            .cloned()
-            .collect()
+    pub(crate) fn result(
+        &self,
+        outcome: ReceiptMatch,
+        page: PageId,
+        readback: &RewardReadback,
+    ) -> VerifiedReward {
+        let facts = match outcome {
+            ReceiptMatch::Acknowledge => Vec::new(),
+            ReceiptMatch::Credit => self
+                .facts
+                .iter()
+                .filter(|fact| self.proof_variant_allows_fact(fact, readback))
+                .cloned()
+                .collect(),
+        };
+        VerifiedReward {
+            facts,
+            actor: self.actor,
+            desire_target: if page == PageId::DesireReward {
+                self.paid_desire_target.clone()
+            } else {
+                None
+            },
+        }
     }
 
     fn proof_variant_allows_fact(&self, fact: &GoalFact, readback: &RewardReadback) -> bool {
@@ -243,41 +327,20 @@ impl RewardFollowup {
                 .is_some_and(|(expected, actual)| expected == actual)
     }
 
-    // Some(false) acknowledges a cancellation/partial prompt without awarding the proposed facts.
-    pub(crate) fn verify(
-        &mut self,
-        frame: FrameSnapshot,
-        origin: FrameKey,
-        readback: &RewardReadback,
-        released: bool,
-        sent: bool,
-    ) -> Option<bool> {
+    pub(crate) fn verify(&mut self, check: &ReceiptCheck<'_>) -> Option<ReceiptMatch> {
         use PageId::*;
+        use ReceiptMatch::{Acknowledge, Credit};
+        let ReceiptCheck {
+            frame,
+            origin,
+            readback,
+            released,
+            sent,
+            ..
+        } = *check;
         let page = frame.page;
-        // The shop can equip directly without a notice. Observe only the original
-        // checkout, never a later visit, and let the existing return end the action.
-        if self.fitting != ShopFitting::None && sent {
-            if !released
-                && page == EquipmentRecipient
-                && frame.subtype == Some(1)
-                && let Some(worn) = &readback.shop_wear
-                && self.actor == Some(worn.actor)
-                && self.facts.iter().any(|fact| {
-                    matches!(fact, GoalFact::WornEquipment { slot, name, unknown: false, .. }
-                        if *slot == worn.slot && *name == worn.name)
-                })
-                && (worn.mark.is_some() || self.fitting == ShopFitting::Preview)
-            {
-                let mark_verified = self.awaits_shop_mark()
-                    && self.facts.iter().any(|fact| {
-                        matches!(fact, GoalFact::Engraving { slot, name, .. }
-                        if *slot == worn.slot && worn.mark.as_ref() == Some(name))
-                    });
-                self.fitting = ShopFitting::Worn { mark_verified };
-            }
-            if page == Shop && matches!(self.fitting, ShopFitting::Worn { .. }) {
-                return Some(true);
-            }
+        if self.checkout_completed(check) {
+            return Some(Credit);
         }
         let reached = |pages: &[PageId]| page != origin.page && pages.contains(&page);
         let named = || {
@@ -302,27 +365,8 @@ impl RewardFollowup {
                                 if expected == slot && title == name))
                         }))
             }
-            RewardProof::Pages(pages) => {
-                // The card banner can become legible after it releases the input.
-                if page == Notice
-                    && let [
-                        GoalFact::Memory {
-                            card_name: Some(card),
-                            ..
-                        },
-                    ] = self.facts.as_slice()
-                {
-                    sent && readback.notice_name.as_ref().and_then(memory_card_name)
-                        == Some(card.as_str())
-                } else {
-                    !released
-                        && reached(pages)
-                        && (sent
-                            || !self
-                                .facts
-                                .iter()
-                                .any(|fact| matches!(fact, GoalFact::Memory { .. })))
-                }
+            RewardProof::Pages(pages) | RewardProof::MemoryNotice(pages) => {
+                self.assignment_completed(check, pages)
             }
             RewardProof::BoardChanged => !released && origin.board_changed(frame.key()),
             RewardProof::NamedReward => named(),
@@ -353,7 +397,7 @@ impl RewardFollowup {
                             && !matches!(origin.page, Confirmation | NetworkDialog)
                             && readback.removal_modal == Some(RemovalModal::Partial))
                 {
-                    return Some(false);
+                    return Some(Acknowledge);
                 }
                 matches!(page, Notice | ItemReceipt | Removal)
                     && (readback.removal_count == Some(count)
@@ -362,12 +406,12 @@ impl RewardFollowup {
             RewardProof::RemovalPartialPrompt => {
                 return (frame.is_confirmation_dialog()
                     && readback.removal_modal == Some(RemovalModal::Partial))
-                .then_some(false);
+                .then_some(Acknowledge);
             }
             RewardProof::RemovalMemoryLimit => {
                 return (frame.is_confirmation_dialog()
                     && readback.removal_modal == Some(RemovalModal::MemoryLimit))
-                .then_some(false);
+                .then_some(Acknowledge);
             }
             RewardProof::PaidPurchase => {
                 matches!(page, Notice | ItemReceipt)
@@ -404,10 +448,25 @@ impl RewardFollowup {
                         }
                     })
             }
-            // This action closes a result whose card identity was already read on page 59.
+            RewardProof::AssignedDesireReceipt { pages, incomplete } => {
+                // The attributes may finish rendering after the close was sent.
+                // Complete only the active receipt; credit still requires leaving it.
+                if incomplete && sent && !released && origin == frame.key() {
+                    match &readback.desire_receipt {
+                        Some(DesireReceipt::Complete(name)) if self.facts.is_empty() => {
+                            self.facts.push(GoalFact::Desire(name.clone()));
+                        }
+                        Some(DesireReceipt::Conflict) => self.facts.clear(),
+                        _ => {}
+                    }
+                }
+                reached(pages) && (!released || sent && !self.facts.is_empty())
+            }
+            // A purchased card still requires the return to the shop.
             RewardProof::OwnedDesireReceipt => page == Shop,
             RewardProof::PaidDesire => {
-                return (page == DesireReward && readback.desire_stage_verified).then_some(false);
+                return (page == DesireReward && readback.desire_stage_verified)
+                    .then_some(Acknowledge);
             }
             RewardProof::CodexTransition {
                 pages,
@@ -453,7 +512,99 @@ impl RewardFollowup {
                 }
             }
         };
-        verified.then_some(true)
+        verified.then_some(Credit)
+    }
+
+    fn checkout_completed(&mut self, check: &ReceiptCheck<'_>) -> bool {
+        use PageId::*;
+        let ReceiptCheck {
+            frame,
+            readback,
+            visit,
+            released,
+            sent,
+            ..
+        } = *check;
+        let page = frame.page;
+        // The shop can equip directly without a notice. Observe only the original
+        // checkout, never a later visit, and let the existing return end the action.
+        if self.fitting != ShopFitting::None && sent {
+            if (!released || self.confirmed_checkout == Some(visit))
+                && page == EquipmentRecipient
+                && frame.subtype == Some(1)
+                && let Some(worn) = &readback.shop_wear
+                && self.actor == Some(worn.actor)
+                && self.facts.iter().any(|fact| {
+                    matches!(fact, GoalFact::WornEquipment { slot, name, unknown: false, .. }
+                        if *slot == worn.slot && *name == worn.name)
+                })
+                && (worn.mark.is_some() || self.fitting == ShopFitting::Preview)
+            {
+                let mark_verified = self.awaits_shop_mark()
+                    && self.facts.iter().any(|fact| {
+                        matches!(fact, GoalFact::Engraving { slot, name, .. }
+                        if *slot == worn.slot && worn.mark.as_ref() == Some(name))
+                    });
+                self.fitting = ShopFitting::Worn { mark_verified };
+            }
+            if page == Shop && matches!(self.fitting, ShopFitting::Worn { .. }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn assignment_completed(&mut self, check: &ReceiptCheck<'_>, pages: &'static [PageId]) -> bool {
+        let ReceiptCheck {
+            frame,
+            origin,
+            readback,
+            released,
+            sent,
+            ..
+        } = *check;
+        let reached = frame.page != origin.page && pages.contains(&frame.page);
+        let [
+            GoalFact::Memory {
+                card_name: Some(card),
+                ..
+            },
+        ] = self.facts.as_slice()
+        else {
+            return !released
+                && reached
+                && (sent
+                    || !self
+                        .facts
+                        .iter()
+                        .any(|f| matches!(f, GoalFact::Memory { .. })));
+        };
+        if !sent {
+            return false;
+        }
+        if frame.page == PageId::Notice {
+            // Copied cards share the banner. A conflict breaks the assignment;
+            // an unread title can still be followed by a normal transition.
+            if readback.notice_name.as_ref().and_then(memory_card_name) == Some(card.as_str()) {
+                return true;
+            }
+            if readback.notice_name.is_some()
+                || readback.fact.is_some()
+                || readback.purchase_gear.is_some()
+            {
+                self.facts.clear();
+            } else if !released && origin.page == PageId::CardRecipient && self.actor.is_some() {
+                self.proof = RewardProof::MemoryNotice(pages);
+            }
+            return false;
+        }
+        if matches!(self.proof, RewardProof::MemoryNotice(_)) {
+            if !reached {
+                self.facts.clear();
+            }
+            return reached;
+        }
+        !released && reached
     }
 }
 

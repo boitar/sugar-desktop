@@ -302,10 +302,12 @@ impl CombatState {
                 self.progress = self.progress.saturating_add(1);
                 self.describe(
                     "重新规划",
-                    if verdict == Feedback::AdvancedWithoutReceipt {
-                        "看不出这张牌是否打出，暂不计数"
-                    } else {
-                        "战况有变，重新选牌"
+                    match (verdict, effect) {
+                        (Feedback::AdvancedWithoutReceipt, Effect::Auto(false)) => {
+                            "出现选牌框，选完再核对自律开关"
+                        }
+                        (Feedback::AdvancedWithoutReceipt, _) => "看不出这张牌是否打出，暂不计数",
+                        _ => "战况有变，重新选牌",
                     },
                 );
                 Some(RuleDecision::Milestone(crate::ProgressMark(self.progress)))

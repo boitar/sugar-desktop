@@ -1,6 +1,7 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -10,11 +11,14 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sugar_core::{ActionTag, PageId};
 use sugar_runner::{DiagnosticIncident, FrameTiming, RouteSurveyFrame};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 use super::{
-    diagnostics::frame_description, io::encode_png, model::RuntimeEvent,
+    diagnostics::frame_description,
+    io::encode_png,
+    model::{action_label, page_name},
     route_diagnostics::frame_description as route_frame_description,
 };
 
@@ -36,13 +40,6 @@ pub(super) enum Evidence {
 }
 
 impl Evidence {
-    pub(super) fn recovery_ticket(&self) -> Option<u64> {
-        match self {
-            Self::Scene(scene) => scene.details["ticket"].as_u64(),
-            Self::Survey(_) => None,
-        }
-    }
-
     pub fn timing(&self) -> Option<&FrameTiming> {
         let diagnosis = match self {
             Self::Scene(scene) => &scene.frames.last()?.diagnosis,
@@ -55,19 +52,20 @@ impl Evidence {
         match self {
             Self::Scene(scene) => {
                 let mut details = scene.details.clone();
-                if details["ticket"].is_u64()
-                    && let Some(session) = timeline["sessionId"].as_str()
-                {
-                    details["sessionId"] = json!(session);
+                if let Some(action) = timeline["lastInput"]["action"].as_str() {
+                    details["lastAction"] = json!(action);
                 }
-                store.record(&scene.key, &scene.title, time, details, |directory| {
+                let episode = details["recoveryEpisode"] == true;
+                let key = archive_key(&scene.key, &mut details, &timeline);
+                store.record_capture(&key, &scene.title, time, details, |directory, saved| {
                     write_evidence(
                         directory,
                         &timeline,
+                        saved,
                         scene
                             .frames
                             .iter()
-                            .take(3)
+                            .take(if episode { 4 } else { 3 })
                             .map(|frame| (&frame.image, frame_description(&frame.diagnosis))),
                     )
                 })
@@ -78,15 +76,24 @@ impl Evidence {
                 };
                 let decision = &last.decision;
                 let key = format!("route-survey:{:?}:{}", decision.season, decision.reason);
+                let mut details = json!({
+                    "kind": "routeSurveyFailed",
+                    "reason": decision.reason,
+                    "task": {"season": format!("{:?}", decision.season), "map": timeline["map"]},
+                    "runStartUs": timeline["runStartUs"],
+                    "pageId": last.diagnosis.frame.page.raw(),
+                });
+                let key = archive_key(&key, &mut details, &timeline);
                 store.record(
                     &key,
                     "天使导航扫图失败",
                     time,
-                    json!({"reason": decision.reason, "season": format!("{:?}", decision.season)}),
+                    details,
                     |directory| {
                         write_evidence(
                             directory,
                             &timeline,
+                            None,
                             frames
                                 .iter()
                                 .take(12)
@@ -99,18 +106,51 @@ impl Evidence {
     }
 }
 
+fn archive_key(key: &str, details: &mut Value, timeline: &Value) -> String {
+    let session = timeline["sessionId"].as_str();
+    if let Some(session) = session {
+        if matches!(
+            details["kind"].as_str(),
+            Some("collectionSample" | "eventSample")
+        ) {
+            details
+                .as_object_mut()
+                .expect("diagnostic details")
+                .remove("runStartUs");
+        } else if let Some(start) = details["runStartUs"].as_u64() {
+            details["sessionId"] = json!(session);
+            return format!("{session}:{start}:{key}");
+        } else if details["recoveryEpisode"] == true || details["ticket"].is_u64() {
+            details["sessionId"] = json!(session);
+        }
+    }
+    if details["recoveryEpisode"] == true {
+        format!("{}:{key}", session.unwrap_or("local"))
+    } else {
+        key.to_owned()
+    }
+}
+
 fn write_evidence<'a>(
     directory: &Path,
     timeline: &Value,
+    saved: Option<usize>,
     frames: impl Iterator<Item = (&'a sugar_vision::RgbaFrame, Value)>,
 ) -> Result<usize> {
-    write_json(&directory.join("timeline.json"), timeline)?;
-    let mut count = 0;
-    for (image, description) in frames {
+    let timeline_path = directory.join("timeline.json");
+    let mut count = saved.unwrap_or_default();
+    for (image, description) in frames.skip(count) {
         let png = encode_png(image.bytes(), image.source_size())?;
         fs::write(directory.join(image_name(count)), png)?;
         write_json(&directory.join(frame_name(count)), &description)?;
         count += 1;
+    }
+    if saved.is_some() {
+        let mut original: Value = serde_json::from_reader(File::open(&timeline_path)?)?;
+        original["recovery"] = timeline.clone();
+        write_json(&timeline_path, &original)?;
+    } else {
+        write_json(&timeline_path, timeline)?;
     }
     Ok(count)
 }
@@ -166,6 +206,114 @@ impl Record {
                 Some("foldedTitle" | "confirmation")
             )
     }
+
+    fn summary(&self) -> Value {
+        let first = &self.first_details;
+        let last = &self.last_details;
+        let task = first.get("task").unwrap_or(&last["task"]);
+        let season = task["season"].as_str().or_else(|| first["season"].as_str());
+        let mut attempts = Vec::new();
+        for attempt in last["recoveryAttempts"].as_array().into_iter().flatten() {
+            let Some(label) = recovery_attempt(attempt) else {
+                continue;
+            };
+            if let Some((previous, count)) = attempts.last_mut()
+                && *previous == label
+            {
+                *count += 1;
+            } else {
+                attempts.push((label, 1));
+            }
+        }
+        let evidence = &last["evidenceFrames"];
+        json!({
+            "problem": self.problem(),
+            "map": task["map"],
+            "season": match season { Some("Unspecified") => Some("常规"), other => other },
+            "page": self.incident_page().map(page_name),
+            "operation": readable_action(first["action"].as_str().or_else(|| first["lastAction"].as_str())),
+            "attempts": attempts,
+            "roles": evidence,
+            "recovering": last["recoveryEpisode"] == true && !last["finishedMs"].is_u64(),
+            "technical": {
+                "kind": self.kind(), "reason": first["reason"], "endReason": last["endReason"],
+                "action": first["action"].as_str().or_else(|| first["lastAction"].as_str()),
+                "recoveryAttempts": last["recoveryAttempts"],
+            },
+        })
+    }
+
+    fn incident_page(&self) -> Option<PageId> {
+        let first = &self.first_details;
+        [
+            &first["evidenceFrames"]["failure"]["pageId"],
+            &first["fromPageId"],
+            &first["pageId"],
+            &first["evidenceFrames"]["before"]["pageId"],
+        ]
+        .into_iter()
+        .filter_map(|value| PageId::from_raw(value.as_u64()?.try_into().ok()?))
+        .find(|page| *page != PageId::Unknown)
+    }
+
+    fn problem(&self) -> &str {
+        match self.first_details["reason"].as_str() {
+            Some("Watchdog" | "StalledInDebug" | "ActionNeedsUser") => "画面或操作长时间没有推进",
+            Some("StaticUnknown" | "UnknownInDebug") => "无法识别当前画面",
+            Some("RepeatedPageLoop") => "页面反复往返",
+            Some("RecoveryExhausted") => "多次脱困后仍无法继续",
+            _ => &self.title,
+        }
+    }
+
+    fn run_scope(&self) -> Option<(&str, u64)> {
+        let first = &self.first_details;
+        Some((first["sessionId"].as_str()?, first["runStartUs"].as_u64()?))
+    }
+}
+
+fn readable_action(tag: Option<&str>) -> Option<&'static str> {
+    let tag = tag?;
+    ActionTag::ALL
+        .iter()
+        .copied()
+        .find(|action| format!("{action:?}") == tag)
+        .map(action_label)
+}
+
+fn recovery_attempt(attempt: &Value) -> Option<String> {
+    if let Some(action) = readable_action(attempt["action"].as_str()) {
+        let delivery = match attempt["delivery"].as_str() {
+            Some("Sent") => "（已送达）",
+            Some("NotSent") => "（未送达）",
+            Some("DeliveryUnknown") => "（送达未核实）",
+            Some("TimedOut") => "（送达超时，结果未核实）",
+            _ => "",
+        };
+        return Some(format!("{action}{delivery}"));
+    }
+    if let Some(reason) = attempt["reason"].as_str() {
+        return Some(
+            match reason {
+                "ClearRecognition" | "RecheckFrame" => "重新识别画面",
+                _ => "尝试自动脱困",
+            }
+            .into(),
+        );
+    }
+    if attempt["handlerAvailable"] == false {
+        return Some("当前无法自动重启游戏".into());
+    }
+    if attempt["launchReported"] == true {
+        return Some("游戏已启动，等待核实能否继续".into());
+    }
+    if attempt["gameClosed"] == true {
+        return Some("已关闭游戏，尝试重新启动".into());
+    }
+    if attempt["retryScheduled"] == true {
+        return Some("准备再次尝试重启游戏".into());
+    }
+    None
 }
 
 impl Store {
@@ -183,12 +331,34 @@ impl Store {
         details: Value,
         write_evidence: impl FnOnce(&Path) -> Result<usize>,
     ) -> Result<Record> {
+        self.record_capture(key, title, time, details, |directory, _| {
+            write_evidence(directory)
+        })
+    }
+
+    fn record_capture(
+        &self,
+        key: &str,
+        title: &str,
+        time: u64,
+        details: Value,
+        write_evidence: impl FnOnce(&Path, Option<usize>) -> Result<usize>,
+    ) -> Result<Record> {
         fs::create_dir_all(&self.directory)?;
         let _guard = self.lock()?;
         let id = format!("{:x}", Sha256::digest(key.as_bytes()))[..32].to_owned();
         let destination = self.directory.join(&id);
         if destination.exists() {
             let mut record = self.read(&id)?;
+            if details["recoveryEpisode"] == true {
+                record.image_count = write_evidence(&destination, Some(record.image_count))?;
+                record.bytes = evidence_bytes(&destination)?;
+                record.last_at = record.last_at.max(time);
+                record.last_details = details;
+                write_json(&destination.join(MANIFEST), &record)?;
+                self.trim(&record)?;
+                return Ok(record);
+            }
             let previous_kind = record.kind().map(str::to_owned);
             record.count = record.count.saturating_add(1);
             if time >= record.last_at {
@@ -206,10 +376,8 @@ impl Store {
         let staged = tempfile::Builder::new()
             .prefix("pending-")
             .tempdir_in(&self.directory)?;
-        let image_count = write_evidence(staged.path())?;
-        let bytes = fs::read_dir(staged.path())?.try_fold(0, |total, file| {
-            Ok::<_, io::Error>(total + file?.metadata()?.len())
-        })?;
+        let image_count = write_evidence(staged.path(), None)?;
+        let bytes = evidence_bytes(staged.path())?;
         let record = Record {
             id,
             title: title.into(),
@@ -232,40 +400,6 @@ impl Store {
         Ok(record)
     }
 
-    pub(super) fn record_recovery_result(
-        &self,
-        id: &str,
-        capture_at: u64,
-        occurrence: u64,
-        ticket: u64,
-        result: &RuntimeEvent,
-    ) -> Result<bool> {
-        let _guard = self.lock()?;
-        let mut record = self.read(id)?;
-        let matching_request = |details: &Value| {
-            details["ticket"].as_u64() == Some(ticket)
-                && details["sessionId"].as_str() == result.session_id.as_deref()
-        };
-        let first = occurrence == 1
-            && record.first_at == capture_at
-            && matching_request(&record.first_details);
-        let latest = record.count == occurrence
-            && record.last_at == capture_at
-            && matching_request(&record.last_details);
-        if !first && !latest {
-            return Ok(false);
-        }
-        let result = serde_json::to_value(result)?;
-        if first {
-            record.first_recovery_result = Some(result.clone());
-        }
-        if latest {
-            record.last_recovery_result = Some(result);
-        }
-        write_json(&self.directory.join(id).join(MANIFEST), &record)?;
-        Ok(true)
-    }
-
     pub(crate) fn list(&self) -> Result<Value> {
         let entries: Vec<_> = if self.directory.is_dir() {
             let _guard = self.lock()?;
@@ -276,12 +410,22 @@ impl Store {
                 "category": record.first_details.get("category"),
                 "pageId": record.first_details.get("pageId"),
                 "firstAt": record.first_at, "lastAt": record.last_at, "imageCount": record.image_count,
-                "recoveryOutcome": record.last_recovery_result.as_ref().and_then(|result| result["detail"].as_str()),
+                "canExportRun": record.run_scope().is_some() && !record.is_collection(),
+                "summary": (!record.is_collection()).then(|| record.summary()),
+                "recoveryOutcome": recovery_label(&record.last_details).or_else(|| record.last_recovery_result.as_ref().and_then(|result| result["detail"].as_str())),
             })).collect()
         } else {
             Vec::new()
         };
         Ok(json!(entries))
+    }
+
+    pub(crate) fn stability(&self) -> Result<Value> {
+        if !self.directory.is_dir() {
+            return Ok(stability_summary(&[]));
+        }
+        let _guard = self.lock()?;
+        Ok(stability_summary(&self.records()?))
     }
 
     pub(crate) fn preview(&self, id: &str, index: usize) -> Result<Value> {
@@ -290,14 +434,47 @@ impl Store {
         if index >= record.image_count {
             bail!("该诊断没有这张原图");
         }
-        let image = fs::read(self.directory.join(id).join(image_name(index)))?;
-        Ok(json!({"image": format!("data:image/png;base64,{}", STANDARD.encode(image))}))
+        let source = self.directory.join(id);
+        let image = fs::read(source.join(image_name(index)))?;
+        let details = File::open(source.join(frame_name(index)))
+            .ok()
+            .and_then(|file| serde_json::from_reader::<_, Value>(file).ok());
+        Ok(
+            json!({"image": format!("data:image/png;base64,{}", STANDARD.encode(image)), "details": details}),
+        )
     }
 
     pub(crate) fn export(&self, id: &str) -> Result<PathBuf> {
         let _guard = self.lock()?;
         let record = self.read(id)?;
-        let source = self.directory.join(id);
+        self.export_zip(&format!("Sugar-diagnostic-{id}"), &[record], false)
+    }
+
+    pub(crate) fn export_run(&self, id: &str) -> Result<PathBuf> {
+        let _guard = self.lock()?;
+        let record = self.read(id)?;
+        let scope = record
+            .run_scope()
+            .filter(|_| !record.is_collection())
+            .ok_or_else(|| anyhow::anyhow!("这条诊断没有可核实的运行归属，可单独导出。"))?;
+        let mut records = self.records()?;
+        records.retain(|record| {
+            record.run_scope() == Some(scope)
+                && !record.is_collection()
+                && !record.is_normal_event_sample()
+        });
+        records.reverse();
+        let first = records
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("这次运行没有保留的异常记录。"))?;
+        self.export_zip(
+            &format!("Sugar-diagnostic-run-{}", first.id),
+            &records,
+            true,
+        )
+    }
+
+    fn export_zip(&self, name: &str, records: &[Record], run: bool) -> Result<PathBuf> {
         let exports = self
             .directory
             .parent()
@@ -308,18 +485,52 @@ impl Store {
         let mut writer = ZipWriter::new(staged.as_file_mut());
         let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         let png = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
-        for file in [MANIFEST.to_owned(), "timeline.json".to_owned()]
-            .into_iter()
-            .chain((0..record.image_count).flat_map(|index| [image_name(index), frame_name(index)]))
-        {
-            let options = if file.ends_with(".png") { png } else { plain };
-            let mut file_data = File::open(source.join(&file))?;
-            writer.start_file(file, options)?;
-            io::copy(&mut file_data, &mut writer)?;
+        if run {
+            writer.start_file("run.json", plain)?;
+            serde_json::to_writer_pretty(
+                &mut writer,
+                &json!({
+                    "scope": "retainedIncidents",
+                    "incidentCount": records.len(),
+                    "incidents": records.iter().map(|record| &record.id).collect::<Vec<_>>(),
+                    "logs": "incident timelines",
+                }),
+            )?;
+        }
+        for record in records {
+            let source = self.directory.join(&record.id);
+            let prefix = if run {
+                format!("{}/", record.id)
+            } else {
+                String::new()
+            };
+            for file in [MANIFEST.to_owned(), "timeline.json".to_owned()]
+                .into_iter()
+                .chain(
+                    (0..record.image_count)
+                        .flat_map(|index| [image_name(index), frame_name(index)]),
+                )
+            {
+                let path = source.join(&file);
+                if !fs::symlink_metadata(&path)?.file_type().is_file() {
+                    bail!("诊断附件不是普通文件");
+                }
+                let mut file_data = File::open(path)?;
+                if file.ends_with(".png") {
+                    writer.start_file(format!("{prefix}{file}"), png)?;
+                    io::copy(&mut file_data, &mut writer)?;
+                } else {
+                    let mut value = serde_json::from_reader(file_data)?;
+                    scrub_export(&mut value);
+                    writer.start_file(format!("{prefix}{file}"), plain)?;
+                    serde_json::to_writer_pretty(&mut writer, &value)?;
+                    writer.write_all(b"\n")?;
+                }
+            }
         }
         writer.finish()?;
         staged.as_file().sync_all()?;
-        let target = exports.join(format!("Sugar-diagnostic-{id}.zip"));
+        let target = exports.join(format!("{name}.zip"));
         staged.persist(&target)?;
         Ok(target)
     }
@@ -394,6 +605,113 @@ impl Store {
     }
 }
 
+fn scrub_export(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for field in [
+                "driverError",
+                "rejection",
+                "serial",
+                "adbSerial",
+                "deviceSerial",
+                "deviceAddress",
+                "adbPath",
+                "localPath",
+                "privatePath",
+            ] {
+                fields.remove(field);
+            }
+            if matches!(
+                fields.get("kind").and_then(Value::as_str),
+                Some("connection" | "control" | "error" | "diagnostic")
+            ) {
+                fields.remove("detail");
+            }
+            fields.values_mut().for_each(scrub_export);
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub_export),
+        Value::String(value)
+            if value.as_bytes().windows(3).any(|part| {
+                part[0].is_ascii_alphabetic() && part[1] == b':' && matches!(part[2], b'\\' | b'/')
+            }) || [
+                "\\\\",
+                "file://",
+                "/home/",
+                "/Users/",
+                "/data/",
+                "127.0.0.1:",
+            ]
+            .iter()
+            .any(|path| value.contains(path)) =>
+        {
+            *value = "已省略本机信息".into();
+        }
+        _ => {}
+    }
+}
+
+fn stability_summary(records: &[Record]) -> Value {
+    let mut episodes = 0u64;
+    let mut automatic = 0u64;
+    let mut automatic_verified = 0u64;
+    let mut automatic_resolved = 0u64;
+    let mut elapsed = 0u64;
+    let mut elapsed_count = 0u64;
+    let mut outcomes = [0u64; 5];
+    let mut hotspots = BTreeMap::new();
+    for record in records {
+        let details = &record.last_details;
+        if details["recoveryEpisode"] != true {
+            continue;
+        }
+        episodes += 1;
+        let attempted = details["recoveryAttempts"]
+            .as_array()
+            .is_some_and(|attempts| {
+                attempts.iter().any(|attempt| {
+                    attempt["action"].is_string()
+                        || attempt["reason"].is_string()
+                        || attempt["ticket"].is_u64()
+                })
+            });
+        automatic += u64::from(attempted);
+        let outcome = match details["recoveryOutcome"].as_str() {
+            Some("resumedOriginalRound") => 0,
+            Some("roundRestarted") => 1,
+            Some("gameRestarted") => 2,
+            Some("manualTakeover") => 3,
+            _ => 4,
+        };
+        outcomes[outcome] += 1;
+        automatic_verified += u64::from(attempted && outcome < 4);
+        automatic_resolved += u64::from(attempted && outcome < 3);
+        if let Some(ms) = details["elapsedMs"].as_u64() {
+            elapsed = elapsed.saturating_add(ms);
+            elapsed_count += 1;
+        }
+        let page = record.incident_page().map_or("未知画面", page_name);
+        *hotspots.entry((page, record.problem())).or_insert(0u64) += 1;
+    }
+    let hotspot = hotspots
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|((page, reason), count)| json!({"page": page, "reason": reason, "count": count}));
+    json!({
+        "episodes": episodes,
+        "automatic": automatic,
+        "automaticVerified": automatic_verified,
+        "automaticResolved": automatic_resolved,
+        "resumed": outcomes[0],
+        "roundRestarts": outcomes[1],
+        "gameRestarts": outcomes[2],
+        "manualTakeovers": outcomes[3],
+        "unknown": outcomes[4],
+        "elapsedMs": (elapsed_count > 0).then_some(elapsed),
+        "elapsedCount": elapsed_count,
+        "hotspot": hotspot,
+    })
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 32
         && id
@@ -406,12 +724,39 @@ fn portable_build() -> Value {
         let file = File::open(exe.with_file_name("release.json")).ok()?;
         serde_json::from_reader::<_, Value>(file).ok()
     });
-    release.map_or(Value::Null, |release| {
-        json!({
-            "channel": release["channel"], "testBuild": release["test_build"],
-            "baseCommit": release["base_commit"], "worktreeSha256": release["worktree_sha256"],
-            "exeSha256": release["exe_sha256"],
-        })
+    let release = release.unwrap_or_default();
+    let commit = release["commit"]
+        .as_str()
+        .or(option_env!("SUGAR_APP_COMMIT"));
+    if release.is_null() && commit.is_none() {
+        return Value::Null;
+    }
+    json!({
+        "channel": release["channel"], "testBuild": release["test_build"],
+        "commit": commit, "baseCommit": release["base_commit"], "worktreeSha256": release["worktree_sha256"],
+        "exeSha256": release["exe_sha256"],
+    })
+}
+
+fn evidence_bytes(directory: &Path) -> io::Result<u64> {
+    fs::read_dir(directory)?.try_fold(0, |total, file| {
+        let file = file?;
+        if file.file_name() == MANIFEST {
+            Ok(total)
+        } else {
+            Ok(total + file.metadata()?.len())
+        }
+    })
+}
+
+pub(super) fn recovery_label(details: &Value) -> Option<&'static str> {
+    Some(match details["recoveryOutcome"].as_str()? {
+        "resumedOriginalRound" => "已恢复原局",
+        "roundRestarted" => "已重新开局",
+        "gameRestarted" => "重启游戏后已恢复刷档",
+        "manualTakeover" => "已暂停，等待接管",
+        "unknown" => "恢复结果未知",
+        _ => return None,
     })
 }
 
@@ -431,6 +776,206 @@ fn frame_name(index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::RuntimeEvent;
+
+    #[test]
+    fn diagnostic_list_describes_context_operations_and_evidence_roles() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into());
+        let record = store.record("first", "卡点已请求自动恢复", 1, json!({
+            "kind": "repeatedPageLoop",
+            "reason": "RepeatedPageLoop",
+            "recoveryEpisode": true,
+            "task": {"map": "裁决之沼泽", "season": "S3"},
+            "lastAction": "ShopRefresh",
+            "evidenceFrames": {"failure": {"pageId": 5, "index": 1}, "before": {"pageId":22,"index":0}},
+        }), |_| Ok(0)).unwrap();
+        store.record("first", "页面反复往返", 2, json!({
+            "kind": "repeatedPageLoop",
+            "recoveryEpisode": true,
+            "finishedMs": 1000,
+            "recoveryOutcome": "resumedOriginalRound",
+            "task": {"map": "changed"},
+            "evidenceFrames": {"before": {"index":0}, "failure":{"index":1}, "after":{"index":2}},
+            "recoveryAttempts": [
+                {"action":"RecoveryBack", "delivery":"Sent"}, {"action":"RecoveryBack", "delivery":"Sent"},
+                {"action":"RecoveryBack", "delivery":"DeliveryUnknown"}, {"action":"RecoveryBack", "delivery":"TimedOut"},
+            ],
+        }), |_| Ok(0)).unwrap();
+        let entries = store.list().unwrap();
+        let row = &entries[0];
+        assert_eq!(row["id"], record.id);
+        assert_eq!(row["count"], 1);
+        assert_eq!(row["recoveryOutcome"], "已恢复原局");
+        assert_eq!(row["summary"]["problem"], "页面反复往返");
+        assert_eq!(row["summary"]["page"], "商店");
+        assert_eq!(row["summary"]["map"], "裁决之沼泽");
+        assert_eq!(row["summary"]["season"], "S3");
+        assert_eq!(
+            row["summary"]["operation"],
+            action_label(ActionTag::ShopRefresh)
+        );
+        assert_eq!(
+            row["summary"]["attempts"],
+            json!([
+                ["尝试返回（已送达）", 2],
+                ["尝试返回（送达未核实）", 1],
+                ["尝试返回（送达超时，结果未核实）", 1]
+            ])
+        );
+        assert_eq!(row["summary"]["roles"]["after"]["index"], 2);
+    }
+
+    #[test]
+    fn stability_counts_episodes_once_with_distinct_results_and_rate_basis() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into());
+        let put =
+            |key, outcome, elapsed, attempts| {
+                store.record(key, "反复往返", 1, json!({
+                "recoveryEpisode": true, "recoveryOutcome": outcome, "elapsedMs": elapsed,
+                "fromPageId": 22, "recoveryAttempts": attempts,
+            }), |_| Ok(0)).unwrap();
+            };
+        let automatic = json!([{"action": "RecoveryBack", "delivery": "Sent"}]);
+        put("a", "unknown", None, automatic.clone());
+        put("a", "resumedOriginalRound", Some(1000), automatic.clone());
+        put("b", "roundRestarted", Some(2000), automatic.clone());
+        put("c", "gameRestarted", Some(3000), automatic.clone());
+        put("d", "manualTakeover", Some(4000), json!([]));
+        put("e", "unknown", None, automatic.clone());
+        put("f", "manualTakeover", Some(5000), automatic);
+        for kind in [
+            "collectionSample",
+            "eventSample",
+            "ocrFallback",
+            "qualifiedStop",
+            "userPause",
+        ] {
+            store
+                .record(kind, kind, 1, json!({"kind":kind}), |_| Ok(0))
+                .unwrap();
+        }
+        let summary = store.stability().unwrap();
+        assert_eq!(
+            summary,
+            json!({
+                "episodes": 6, "automatic": 5, "automaticVerified": 4, "automaticResolved": 3,
+                "resumed": 1, "roundRestarts": 1, "gameRestarts": 1, "manualTakeovers": 2,
+                "unknown": 1, "elapsedMs": 15000, "elapsedCount": 5,
+                "hotspot": {"page":"商店","reason":"反复往返","count":6},
+            })
+        );
+    }
+
+    #[test]
+    fn run_export_includes_only_that_start_and_scrubs_transport_details() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().into());
+        let archive = |session, run_start, key: &str, kind, outcome| {
+            Evidence::Scene(Arc::new(DiagnosticIncident {
+                key: key.into(),
+                title: "卡点".into(),
+                frames: vec![],
+                details: json!({
+                    "kind": kind, "runStartUs": run_start, "recoveryEpisode": kind == "pause",
+                    "recoveryOutcome": outcome, "task": {"map": "裁决之沼泽", "season": "S3"},
+                }),
+            })).archive(&store, 1, json!({
+                "sessionId":session, "environment":{"ocrBackend":"CPU"},
+                "lastInput":{"action":"RecoveryBack", "report":"NotSent",
+                    "driverError":r"C:\Users\Player\secret.txt",
+                    "serial":"private-device", "reason":"transport 127.0.0.1:16384"},
+                "recentSessionEvents":[{"kind":"connection","detail":"private-device","data":{"deviceSerial":"private-device"}}],
+            })).unwrap()
+        };
+        let selected = archive("a", Some(10), "same", "pause", "unknown");
+        let updated = archive("a", Some(10), "same", "pause", "resumedOriginalRound");
+        let second = archive("a", Some(10), "other", "recoveryRequested", "unknown");
+        let other_run = archive("a", Some(20), "same", "pause", "unknown");
+        let other_connection = archive("b", Some(10), "same", "pause", "unknown");
+        let sample = archive("a", Some(10), "sample", "collectionSample", "unknown");
+        let older = archive("a", None, "legacy", "pause", "unknown");
+        assert_eq!(selected.id, updated.id);
+        assert_eq!(updated.count, 1);
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["id"] == older.id)
+                .unwrap()["canExportRun"],
+            false
+        );
+        assert!(store.export_run(&older.id).is_err());
+        assert!(store.export_run(&sample.id).is_err());
+        let path = store.export_run(&selected.id).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let index: Value = serde_json::from_reader(zip.by_name("run.json").unwrap()).unwrap();
+        let ids = index["incidents"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&json!(selected.id)) && ids.contains(&json!(second.id)));
+        assert!(
+            [other_run.id, other_connection.id, sample.id, older.id]
+                .iter()
+                .all(|id| !ids.contains(&json!(id)))
+        );
+        assert_eq!(zip.len(), 5);
+        let timeline: Value = serde_json::from_reader(
+            zip.by_name(&format!("{}/timeline.json", selected.id))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(timeline["environment"]["ocrBackend"], "CPU");
+        assert_eq!(timeline["lastInput"]["report"], "NotSent");
+        for secret in ["secret.txt", "private-device", "16384"] {
+            assert!(!timeline.to_string().contains(secret));
+        }
+        let manifest: Record = serde_json::from_reader(
+            zip.by_name(&format!("{}/manifest.json", selected.id))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            manifest.last_details["recoveryOutcome"],
+            "resumedOriginalRound"
+        );
+        assert_eq!(manifest.first_details["task"]["season"], "S3");
+    }
+
+    #[test]
+    fn previously_saved_recovery_result_can_still_be_listed_and_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::new(root.path().to_owned());
+        let mut record = store
+            .record(
+                "legacy recovery",
+                "过去的卡点",
+                10,
+                json!({"kind":"recoveryRequested"}),
+                |directory| {
+                    write_json(
+                        &directory.join("timeline.json"),
+                        &json!({"capture":"historical"}),
+                    )?;
+                    Ok(0)
+                },
+            )
+            .unwrap();
+        let result =
+            json!({"detail":"恢复已提交","sessionId":"historical","data":{"succeeded":true}});
+        record.first_recovery_result = Some(result.clone());
+        record.last_recovery_result = Some(result.clone());
+        write_json(&store.directory.join(&record.id).join(MANIFEST), &record).unwrap();
+        assert_eq!(store.list().unwrap()[0]["recoveryOutcome"], "恢复已提交");
+        let mut zip =
+            zip::ZipArchive::new(File::open(store.export(&record.id).unwrap()).unwrap()).unwrap();
+        let saved: Value = serde_json::from_reader(zip.by_name(MANIFEST).unwrap()).unwrap();
+        assert_eq!(saved["firstRecoveryResult"], result);
+        assert_eq!(saved["lastRecoveryResult"], result);
+    }
 
     #[test]
     fn takeover_log_and_saved_frame_keep_the_specific_combat_reason() {

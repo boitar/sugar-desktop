@@ -1,6 +1,5 @@
 //! Normalize before confirmation, then finish the engine's actual step.
 use super::*;
-use crate::notice::NoticeReceipt;
 use crate::reward_flow::VerifiedReward;
 
 pub(super) struct FrameInput<'a> {
@@ -12,9 +11,7 @@ pub(super) struct FrameInput<'a> {
     pub(super) codex_modal: Option<CodexModal>,
     pub(super) modal_page: bool,
     pub(super) on_notice: bool,
-    pub(super) notice_receipt: Option<NoticeReceipt>,
     pub(super) readback: RewardReadback,
-    pub(super) last_exhausted: Option<(ActionTag, crate::PageVisit)>,
     pub(super) id: Option<TransactionId>,
 }
 
@@ -69,6 +66,9 @@ impl Round {
             .last_frame
             .is_some_and(|anchor| anchor.page == PageId::Dice);
         frame = original.season.normalize(dice.normalize(frame));
+        frame.flags.rest_finished = frame.page == PageId::Safety
+            && original.route.safety.rest_unavailable == Some(true)
+            && original.route.safety.exit_ready;
         frame.flags.nightmare_retry_ready = frame.page == PageId::NightmarePrompt
             && original.entry.nightmare_confirm_ready
             && !frame.flags.blank_flash;
@@ -98,11 +98,20 @@ impl Round {
         }
         frame.flags.blank_flash |= original.cards.flash_blank_candidate
             && matches!(frame.page, PageId::FlashEffect | PageId::FlashEffectNext);
-        let last_exhausted = self.engine.last_exhausted();
         original.route.normalize_treasury(&mut frame);
         let source = self.engine.business_page();
-        let cause = self.modal_tracker.cause(now_ms, &self.engine);
-        let ocr_trigger = self.modal_tracker.ocr_trigger(now_ms, &self.engine);
+        self.modal_tracker
+            .observe_prompt(frame, &mut self.engine, &original.common.modal);
+        let mut modal_page = matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog);
+        // A recognized codex observation can identify an otherwise unknown panel.
+        let cause = if modal_page
+            || frame.flags.network_retry
+            || original.codex.modal == Some(CodexModal::Observation)
+        {
+            self.modal_tracker.cause(now_ms, &self.engine)
+        } else {
+            None
+        };
         let meaning = original.common.modal.ocr_meaning;
         let confirmation = frame.is_confirmation_dialog();
         let codex_modal = match (cause, confirmation, original.codex.modal) {
@@ -127,36 +136,31 @@ impl Round {
         {
             frame.page = PageId::NetworkDialog;
             frame.quality = crate::FrameQuality::Known;
+            modal_page = true;
         }
-        let modal_page = matches!(frame.page, PageId::Confirmation | PageId::NetworkDialog);
-        // History can veto an unowned confirmation, but only live evidence
-        // can assert a charge. An intervening reward may own its own prompt.
-        if modal_page {
-            dice.linked_dice = (dice.linked_dice
-                || source == Some(PageId::Dice)
-                || self.common.linked_page() == Some(PageId::Dice))
-                && !self
-                    .modal_tracker
-                    .owns_interrupt_prompt(now_ms, &self.engine, meaning);
-        }
+        let ocr_trigger = if modal_page && cause.is_none() {
+            self.modal_tracker.ocr_trigger(now_ms, &self.engine)
+        } else {
+            None
+        };
         let modal_decision =
             (modal_page || frame.flags.crystal_spend.is_some() || frame.flags.network_retry)
                 .then(|| self.modal_tracker.trace(now_ms, &self.engine, meaning));
         let on_notice = matches!(frame.page, PageId::Notice | PageId::ItemReceipt);
         let notice_reason = on_notice.then_some("等待通知核对 · 画面或前一个动作尚未核实");
-        let notice_receipt = on_notice
-            .then(|| {
-                self.engine
-                    .active_receipts()
-                    .filter_map(|token| NoticeReceipt::from_action(token.action))
-                    .find(|&kind| {
-                        kind != NoticeReceipt::Removal || self.rewards.cards.removal_submitted()
-                    })
-            })
-            .flatten();
         frame.board = frame
             .board
             .or_else(|| original.codex.source_board(frame.page));
+        let shelf_fingerprint = |stock| {
+            loop_fingerprint((
+                stock,
+                original.route.shop.free_remaining,
+                original.route.shop.credits,
+            ))
+        };
+        if frame.page == PageId::Shop {
+            frame.flags.shop_loop_art = original.route.shop.shelf_art.map(shelf_fingerprint);
+        }
         frame.flags.loop_fingerprint = (match frame.page {
             PageId::Confirmation | PageId::NetworkDialog => original
                 .common
@@ -171,18 +175,7 @@ impl Round {
                         .is_confirmation_dialog()
                         .then(|| crate::page_loop::dialog_fingerprint(frame))
                 }),
-            PageId::Shop => original
-                .route
-                .shop
-                .stock
-                .or(original.route.shop.shelf_art)
-                .map(|stock| {
-                    loop_fingerprint((
-                        stock,
-                        original.route.shop.free_remaining,
-                        original.route.shop.credits,
-                    ))
-                }),
+            PageId::Shop => original.route.shop.stock.map(shelf_fingerprint),
             PageId::CardOffer | PageId::TrainingCard => {
                 let titles = original.cards.offered.each_ref().map(|card| match card {
                     crate::reward_cards::CardIdentity::Named(name) => Some(name.as_str()),
@@ -206,6 +199,23 @@ impl Round {
         }
         if frame.board.is_none() {
             frame.board = match frame.page {
+                // Refresh replaces the candidates without leaving the page. A
+                // loading row, price or late engraving is not a new pair.
+                PageId::EquipmentOffer if self.config.equipment.octopus_retry => {
+                    let previous = self.engine.confirmed_board(frame);
+                    let [a, b] = original.equipment.offer.each_ref().map(|row| {
+                        row.known_name()
+                            .map(|n| crate::reward_equipment::canonical(&self.config.equipment, n))
+                    });
+                    // Acquiring the first title on a partial board doesn't start a new visit.
+                    if previous.is_none() && self.engine.current_page() == Some(frame.page) {
+                        None
+                    } else {
+                        a.zip(b)
+                            .map(|pair| BoardFingerprint(loop_fingerprint(pair)))
+                            .or(previous)
+                    }
+                }
                 PageId::Story => original.common.story_board,
                 PageId::Settlement => original
                     .common
@@ -291,6 +301,12 @@ impl Round {
                 )
             );
         readback.merge(&self.rewards.power.readback(frame, &original.power));
+        if frame.page == PageId::DesireReward
+            && original.season.s4.stage == Some(crate::season_s4::DesireStage::Receipt)
+            && let Some(card) = &original.season.s4.receipt
+        {
+            readback.desire_receipt = self.config.season.s4.target.receipt_match(card);
+        }
         readback.treasury = original.route.event.treasury;
         readback.codex_modal = codex_modal;
         (
@@ -303,9 +319,7 @@ impl Round {
                 codex_modal,
                 modal_page,
                 on_notice,
-                notice_receipt,
                 readback,
-                last_exhausted,
                 id,
             },
             FrameOutput {
@@ -317,18 +331,36 @@ impl Round {
     }
 
     pub(super) fn recover_in_round(&mut self, frame: FrameSnapshot, step: &mut EngineStep) {
+        let EngineStep::Recover(intent) = *step else {
+            return;
+        };
+        let Some(ticket) = intent.ticket else {
+            return;
+        };
+        if !self.restart_round_on_stall || frame.ends_run() {
+            return;
+        }
+        // A missing frame can bypass the escape menu and go straight to the host.
+        if self.protect_qualified_on_stall
+            && self.engine.mode() == crate::RunMode::Formal
+            && self.engine.in_run()
+            && self.goals.qualified_for_stall_protection()
+        {
+            self.modal_tracker.pause();
+            *step = self.engine.hold(crate::PauseReason::QualifiedStall);
+            return;
+        }
         let can_try_back = frame.page == PageId::Unknown
             && frame.motion.is_some()
             && !frame.flags.network_retry
             && !frame.flags.overlay_incomplete
             && !frame.flags.blank_flash;
-        if self.restart_round_on_stall
-            && !frame.ends_run()
-            && (can_try_back
-                || frame.is_complete() && (frame.indicates_run() || frame.is_confirmation_dialog()))
-            && let EngineStep::Recover(intent) = *step
-            && let Some(ticket) = intent.ticket
-            && let Some(local) = self.engine.begin_round_restart(ticket, can_try_back)
+        let stalled = (!self.common.escape_requested).then_some(frame);
+        if (can_try_back
+            || frame.is_complete() && (frame.indicates_run() || frame.is_confirmation_dialog()))
+            && let Some(local) = self
+                .engine
+                .begin_round_restart(ticket, can_try_back, stalled)
         {
             self.modal_tracker.pause();
             *step = local;
@@ -353,7 +385,7 @@ impl Round {
             prepared,
             route_undo: undo,
             flow_undo,
-            rewards,
+            mut rewards,
             equipped_mask,
             began_new_run,
             route_exit,
@@ -361,12 +393,40 @@ impl Round {
             mut notice_reason,
             mut domain,
         } = output;
+        // 进入后等待切页时不会再调用选槽规则，但同槽同图仍可补齐首击漏读的要素。
+        let codex = &original.codex;
+        if frame.page == PageId::CodexSlot
+            && let Some(pending) = self.codex_entry_pending.as_mut()
+            && frame.sequence > pending.sequence
+            && frame.is_complete()
+            && !frame.flags.network_retry
+            && !frame.flags.blank_flash
+            && self.engine.current_page() == Some(frame.page)
+            && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput))
+            && codex.slot_empty == Some(false)
+            && pending.slot.is_some()
+            && pending.slot == codex.selected_slot
+            && pending.details.map.is_some()
+            && pending.details.map == codex.slot_details.map
+        {
+            pending.details.element = pending.details.element.or(codex.slot_details.element);
+        }
         let mut grants: Vec<_> = equipped_mask.into_iter().collect();
         match &step {
             EngineStep::Act(intent) => {
                 self.route_survey.dispatched(intent);
                 if let Some((ctx, common)) = prepared {
                     self.record_dispatch(intent, &ctx, &common, undo);
+                    if intent.action == crate::ActionTag::DismissModal
+                        && let Some(trace) = &modal_decision
+                    {
+                        self.modal_tracker.record_confirmation(
+                            intent,
+                            &ctx,
+                            &common.modal,
+                            trace.kind,
+                        );
+                    }
                     if intent.action == crate::ActionTag::ShopOpen {
                         self.routes.shop.record_name(&original.shop_item_names);
                     }
@@ -378,10 +438,8 @@ impl Round {
                         if let Some(transition) = self.routes.events.take_opening_neutral() {
                             self.rewards.cards.observe_opening_card(transition);
                         }
-                        if self.rewards.cards.restart_opening_card() {
-                            self.common
-                                .withdrawal_reason
-                                .get_or_insert("开局未取得指定中立卡");
+                        if let Some(reason) = self.rewards.cards.opening_restart_reason() {
+                            self.common.withdrawal_reason.get_or_insert(reason);
                         }
                         self.common.withdrawal_reason =
                             crate::strategy::pending_exit_reason(self).or(route_exit);
@@ -399,15 +457,28 @@ impl Round {
                             .record_withdrawal_confirm(intent.attempt, ctx.now_ms);
                     }
                     if intent.action == crate::ActionTag::CodexEnter {
-                        self.codex_entry_pending = Some((
-                            intent.attempt,
-                            ctx.frame.sequence,
-                            self.codex.entry_details(&original.codex),
-                        ));
+                        if self.codex_entry_pending.is_none() && self.save_quota_without_storage() {
+                            notice_reason =
+                                Some("进入神之介入法典 · 无法留档，本局不计入达标留档份数");
+                        }
+                        // 同一法典的补点若被拒发，不能撤销前一次已发送的进入。
+                        self.codex_entry_pending
+                            .get_or_insert_with(|| PendingCodexEntry {
+                                attempt: intent.attempt,
+                                sequence: ctx.frame.sequence,
+                                slot: original.codex.selected_slot,
+                                details: self.codex.entry_details(&original.codex),
+                            });
                         self.entry.accept_verified_team();
                     }
                     if let Some(change) = flow_undo {
                         self.flow_undo.insert(intent.attempt, change);
+                    }
+                    // An input-only close retry owns no new unverified assignment.
+                    if intent.action == ActionTag::DesireReceiptClose
+                        && intent.transaction.is_none()
+                    {
+                        rewards.commit = None;
                     }
                     self.rewards.dispatched(intent.attempt, rewards);
                 }

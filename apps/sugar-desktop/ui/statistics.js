@@ -1,3 +1,5 @@
+import { goalProgress } from "./plan.js";
+
 const byId = (id) => document.getElementById(id);
 const pageSize = 10;
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
@@ -14,13 +16,14 @@ const results = {
 const storageLabels = { qualified: "达标留档", kept: "已保留", discarded: "未留档" };
 const outcomes = { qualified: "达标留档", kept: "其他通关", abandoned: "提前退出", restarted: "重开", failed: "失败", other: "其他" };
 function outcome(row) {
-  if (row.result === "completed") return row.storage === "qualified" ? "qualified" : "kept";
+  if (row.result === "completed") return row.missingGroups === 0 ? "qualified" : "kept";
   return Object.hasOwn(outcomes, row.result) ? row.result : "other";
 }
 
 function storageLabel(round) {
   if (round.result !== "completed") return "";
   if (round.keptUnverified) return "已留档，目标待核实";
+  if (round.storage === "qualified" && round.missingGroups !== 0) return storageLabels.kept;
   return storageLabels[round.storage] || (round.streak ? "本轮无需留档" : "留档未核实");
 }
 
@@ -41,11 +44,11 @@ export async function showLastReview(invoke) {
   }
   const recent = history?.insights?.recent;
   if (!recent?.length || !byId("log-empty") || history.archiveError) return;
-  const { qualifiedRounds, verifiedRounds } = history.storageRate;
+  const { requirementsMet, assessedRounds } = history.insights;
   const abandoned = recent.filter((r) => r.result === "abandoned").length;
-  byId("last-summary").textContent = verifiedRounds
-    ? `累计达标留档 ${qualifiedRounds} 份 · ${percent.format(qualifiedRounds / verifiedRounds)}`
-    : "还没有核实留档结果的通关记录";
+  byId("last-summary").textContent = assessedRounds
+    ? `累计达标留档 ${requirementsMet} 份 · ${percent.format(requirementsMet / assessedRounds)}`
+    : "暂无已核实必达目标的通关记录";
   byId("last-outcomes").replaceChildren(...recent.map((r) => {
     const segment = document.createElement("i");
     segment.dataset.outcome = outcome(r);
@@ -113,6 +116,9 @@ function roundDetail(round) {
   const verdict = round.result === "completed" ? results.completed : "";
   const summaryLine = [verdict, storage, reason, streakLabel(round)].filter(Boolean).join(" · ");
   if (summaryLine) body.append(node("p", summaryLine));
+  if (verdict && (round.groups.length || round.quality) && round.groups.every((g) => g.required != null)) {
+    body.append(node("p", goalSummary(round).join(" · ")));
+  }
   body.append(node("p", [date, `删卡 ${round.removed}，复制 ${round.copied}`].filter(Boolean).join(" · "), "plain"));
   const missing = Object.entries(round.requirements || {}).filter(([, left]) => left > 0);
   if (missing.length) body.append(node("p", `还差 ${missing.map(([key, n]) => n > 1 ? `${key}（剩 ${n}）` : key).join("、")}`, "round-gap"));
@@ -229,11 +235,12 @@ function renderInsights(insights, jump) {
   }
 }
 
-function saveProgress(row, required) {
-  const goals = row.groups.filter((goal) => goal.required === required);
-  const total = goals.reduce((n, goal) => n + goal.total, 0);
-  const done = goals.reduce((n, goal) => n + goal.total - goal.remaining, 0);
-  return { done, text: total ? `${done}/${total}` : "未设置" };
+function goalSummary({ groups }) {
+  return [goalProgress(groups, true).text, goalProgress(groups, false).text].filter(Boolean);
+}
+
+function saveType(row) {
+  return row.groups.some((g) => g.required) ? "达标存档" : "存档";
 }
 
 function saveReason({ best, others, offset, qualified, tied, count }) {
@@ -243,11 +250,11 @@ function saveReason({ best, others, offset, qualified, tied, count }) {
     return `${storageLabels[best.storage]}，还差${gaps.join("、")}。`;
   }
   if (tied > 1) return `有 ${tied} 份存档并列，优先目标完成数和各档装备件数都相同，下面可以逐份对比。`;
-  if (count === 1) return "这是同一方案下唯一可核实的达标存档。";
-  const done = saveProgress(best, false).done;
+  if (count === 1) return `这是同一方案下唯一可核实的${saveType(best)}。`;
+  const done = goalProgress(best.groups, false).done;
   const next = others[0];
   if (!offset && next) {
-    const diff = done - saveProgress(next, false).done;
+    const diff = done - goalProgress(next.groups, false).done;
     if (diff > 0) {
       const extra = best.groups.find((g) => !g.required && g.category === "装备刻印"
         && next.groups.some((other) => !other.required && other.category === g.category
@@ -277,7 +284,7 @@ function saveLine(row, jump) {
   const name = reviewButton(`第 ${row.number} 轮`, () => jump(row.number, row.offset));
   name.title = "查看本轮详情";
   line.append(name, node("span", [row.mode, row.map, duration(row.elapsedMs)].filter(Boolean).join(" · "), "save-location"),
-    node("span", `必达 ${saveProgress(row, true).text}`), node("span", `优先 ${saveProgress(row, false).text}`));
+    ...goalSummary(row).map((text) => node("span", text)));
   return line;
 }
 
@@ -312,7 +319,8 @@ function renderComparison(data, latest, jump, turn) {
   root.replaceChildren();
   root.hidden = false;
   if (!data) {
-    root.append(node("p", "存档对比 · 通关并核实留档结果后，就能比较同一方案的表现。", "plain"));
+    root.append(node("p", latest ? "本次运行尚无可对比的已结算存档。"
+      : "存档对比 · 通关并核实留档结果后，就能比较同一方案的表现。", "plain"));
     return;
   }
   const { best, count, others, offset, qualified } = data;
@@ -327,7 +335,7 @@ function renderComparison(data, latest, jump, turn) {
   if (!others.length) return;
   const panel = node("details", "");
   panel.open = Boolean(open);
-  panel.append(node("summary", `对比其他 ${count - 1} 份达标存档`));
+  panel.append(node("summary", `对比其他 ${count - 1} 份${saveType(best)}`));
   for (const row of others) panel.append(saveLine(row, jump), saveContents(row));
   if (others.length < count - 1) {
     const pager = node("div", "", "save-pager");
@@ -339,6 +347,33 @@ function renderComparison(data, latest, jump, turn) {
     panel.append(pager);
   }
   root.append(panel);
+}
+
+export function renderStability(stability, error) {
+  byId("statistics-stability").hidden = !stability && !error;
+  const count = stability?.episodes || 0;
+  byId("stability-results").hidden = !count;
+  byId("stability-scope").textContent = error || (count
+    ? `按仍保留的 ${count} 次异常诊断统计`
+    : "暂无已留证的运行异常");
+  if (!count) return;
+  for (const [id, value] of Object.entries({
+    automatic: stability.automatic,
+    resumed: stability.resumed,
+    round: stability.roundRestarts,
+    game: stability.gameRestarts,
+    manual: stability.manualTakeovers,
+    unknown: stability.unknown,
+    elapsed: duration(stability.elapsedMs),
+    rate: stability.automaticVerified ? percent.format(stability.automaticResolved / stability.automaticVerified) : "—",
+  })) {
+    byId(`stability-${id}`).textContent = value;
+  }
+  byId("stability-basis").textContent =
+    `${stability.automaticResolved} 次自动恢复 / ${stability.automaticVerified} 次结果已核实的自动处理（含重开、重启） · 耗时覆盖 ${stability.elapsedCount} 次`;
+  const hotspot = stability.hotspot;
+  byId("stability-hotspot").hidden = !hotspot;
+  byId("stability-hotspot").textContent = hotspot ? `最多卡点 · ${hotspot.page} · ${hotspot.reason}（${hotspot.count} 次）` : "";
 }
 
 export function bindStatistics({ invoke, errorText }) {
@@ -366,6 +401,7 @@ export function bindStatistics({ invoke, errorText }) {
   let lastRunStart = null;
 
   function render(page) {
+    renderStability(page.stability, page.stabilityError);
     // Old archives have no Start markers. Keep their totals intact rather
     // than guessing where a batch of runs started from a timestamp gap.
     scope.hidden = page.latestRunStart == null;
@@ -389,11 +425,12 @@ export function bindStatistics({ invoke, errorText }) {
     byId("statistics-elapsed").textContent = duration(page.elapsedMs);
     byId("statistics-average").textContent = duration(page.averageRoundMs);
     byId("statistics-recovery").textContent = `${page.restartedRounds} / ${page.failedRounds}`;
-    const { qualifiedRounds, verifiedRounds } = page.storageRate;
-    byId("statistics-overall").textContent = verifiedRounds ? percent.format(qualifiedRounds / verifiedRounds) : "—";
-    byId("statistics-sample").textContent = verifiedRounds
-      ? `${qualifiedRounds} 份达标留档 / ${verifiedRounds} 轮通关且仓库已核实` : "暂无已核实仓库结果的通关记录";
-    const perHour = page.insights?.qualifiedPerHour;
+    const { requirementsMet, assessedRounds, elapsedMs } = page.insights;
+    byId("statistics-overall").textContent = assessedRounds ? percent.format(requirementsMet / assessedRounds) : "—";
+    byId("statistics-sample").textContent = assessedRounds
+      ? `${requirementsMet} 份达标留档 / ${assessedRounds} 轮必达目标和仓库均已核实的通关记录`
+      : "只统计设有必达目标且已核实留档结果的通关记录";
+    const perHour = assessedRounds && elapsedMs ? requirementsMet * 3600000 / elapsedMs : null;
     byId("statistics-yield").textContent = perHour == null ? "—" : perHour > 0 && perHour < 0.01 ? "< 0.01" : perHour.toFixed(2);
     const range = page.latestOnly ? `从第 ${page.latestRunStart} 轮起 · ` : "";
     byId("statistics-recorded").textContent = totalRounds

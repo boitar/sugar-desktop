@@ -138,13 +138,8 @@ const AFTER_DICE: &[PageId] = &[
 
 /// v3-111 only dismisses an already-present reroll/refill prompt. Its result button advances the event.
 pub fn decide(ctx: &RuleContext, view: &DiceEvidence) -> Option<RuleDecision> {
-    if ctx.frame.flags.network_retry {
+    if ctx.frame.flags.network_retry || ctx.frame.page != PageId::Dice {
         return None;
-    }
-    if ctx.frame.page != PageId::Dice {
-        return (view.linked_dice
-            && matches!(ctx.frame.page, PageId::Confirmation | PageId::NetworkDialog))
-        .then_some(RuleDecision::Idle);
     }
     if !ctx.frame.is_complete() {
         return Some(RuleDecision::Idle);

@@ -122,6 +122,10 @@ pub enum ShopRefreshModal {
 }
 
 impl ShopEvidence {
+    pub(crate) fn removal_stopped(&self, cfg: &ShopConfig) -> bool {
+        cfg.skip_removal_without_preset && self.no_removal_preset
+    }
+
     pub(crate) fn match_names(
         &mut self,
         names: &[Option<GoalName>; 5],
@@ -205,19 +209,37 @@ impl ShopEvidence {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Cursor {
-    stage: u8,
-    index: usize,
-    checked_ahead: [bool; 5],
-    unaffordable: bool,
-}
+impl ShopItem {
+    fn desired(self, cfg: &ShopConfig, mark_seen: bool) -> Option<(ShopItemKind, bool)> {
+        use ShopItemKind::{Card, Desire, Gear, UnreadCard};
+        match self.category? {
+            ShelfCategory::Card => {
+                if cfg.desire_target && self.desire == Some(Match::Yes) {
+                    Some((Desire, false))
+                } else if cfg.neutral_target && self.card == Some(Match::Yes) {
+                    Some((Card, false))
+                } else if cfg.desire_target && self.desire != Some(Match::No)
+                    || cfg.neutral_target && self.card != Some(Match::No)
+                {
+                    Some((UnreadCard, false))
+                } else {
+                    None
+                }
+            }
+            ShelfCategory::Gear => {
+                let mark = cfg.engraving_target && !mark_seen && self.engraving != Some(Match::No);
+                (mark || cfg.gear_target && self.gear != Some(Match::No)).then_some((Gear, mark))
+            }
+            ShelfCategory::Other => None,
+        }
+    }
 
-impl Cursor {
-    fn next_stage(&mut self) {
-        self.stage += 1;
-        self.index = 0;
-        self.checked_ahead = [false; 5];
+    fn named(self, kind: ShopItemKind) -> bool {
+        match kind {
+            ShopItemKind::Gear => matches!(self.gear, Some(Match::Yes | Match::No)),
+            ShopItemKind::UnreadCard => false,
+            _ => true,
+        }
     }
 }
 
@@ -259,13 +281,6 @@ struct Preview {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Probe {
-    Category,
-    Margin,
-    RefreshButton,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PaidRefresh {
     shelf: Option<ShelfKey>,
     credits: Option<u32>,
@@ -281,7 +296,6 @@ struct FreeRefresh {
     attempts: u8,
     origin_sequence: u64,
     confirmed: bool,
-    back_sent: bool,
     progress: Option<(u64, FreeProgress)>,
 }
 
@@ -289,6 +303,19 @@ struct FreeRefresh {
 enum FreeProgress {
     Stock(BoardFingerprint),
     Remaining(u8),
+    LastFree(BoardFingerprint, Option<BoardFingerprint>),
+}
+
+impl FreeProgress {
+    fn stable_with(self, previous: Self) -> bool {
+        match (self, previous) {
+            (Self::LastFree(art, names), Self::LastFree(old_art, old_names)) => {
+                // Compare names when both shelves were fully read, otherwise compare artwork.
+                names.zip(old_names).map_or(art == old_art, |(a, b)| a == b)
+            }
+            _ => self == previous,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -302,11 +329,11 @@ struct RefreshConfirmation {
 
 #[derive(Clone, Debug, Default)]
 pub struct RouteShop {
-    cursor: Cursor,
-    wrong_mark_items: [bool; 5],
+    unaffordable: bool,
+    checked_marks: [bool; 5],
     handled_goods: [bool; 5],
     unread_previews: [bool; 5],
-    unread_probe: Option<(Probe, u64)>,
+    unread_since: Option<u64>,
     credit_retry: Option<u64>,
     credit_blocked: bool,
     removal_credit_retry: Option<u64>,
@@ -345,7 +372,7 @@ impl RouteShop {
     }
 
     pub fn reject_wrong_engraving(&mut self, index: usize) {
-        if let Some(skip) = self.wrong_mark_items.get_mut(index) {
+        if let Some(skip) = self.handled_goods.get_mut(index) {
             *skip = true;
         }
     }
@@ -528,11 +555,7 @@ impl RouteShop {
         cfg: &ShopConfig,
         view: &ShopEvidence,
     ) -> Option<RuleDecision> {
-        if cfg.debug
-            || !cfg.removal_allowed
-            || self.removal_done
-            || (cfg.skip_removal_without_preset && view.no_removal_preset)
-        {
+        if cfg.debug || !cfg.removal_allowed || self.removal_done || view.removal_stopped(cfg) {
             return None;
         }
         if view.removal_unavailable {
@@ -594,90 +617,79 @@ impl RouteShop {
         cfg: &ShopConfig,
         view: &ShopEvidence,
     ) -> Option<RuleDecision> {
-        let engraving_first = cfg.engraving_target && cfg.gear_target;
-        if !engraving_first && self.cursor.stage == 0 {
-            self.cursor.next_stage();
-        }
-        while self.cursor.stage < 3 {
-            let index = self.cursor.index;
-            if self.wrong_mark_items[index]
-                || self.handled_goods[index]
-                || self.cursor.checked_ahead[index]
-            {
-                self.next_item();
+        // Re-evaluate these five slots on each visit. A gap in one slot only
+        // delays a refresh, never a clearly available target elsewhere.
+        let mut incomplete = false;
+        let mut first = None;
+        let mut unread_card = None;
+        for (index, item) in view.items.iter().copied().enumerate() {
+            if self.handled_goods[index] {
                 continue;
             }
-            let item = view.items[index];
-            let engraving_pass = self.cursor.stage == 0;
-            let unread_pass = self.cursor.stage == 2;
             let Some(category) = item.category else {
-                return Some(self.unread_shelf(ctx, cfg, view, Probe::Category));
+                incomplete = true;
+                continue;
             };
-            self.clear_probe(Probe::Category);
             let relevant = match category {
-                ShelfCategory::Card => !engraving_pass && (cfg.neutral_target || cfg.desire_target),
-                ShelfCategory::Gear => !unread_pass && (cfg.engraving_target || cfg.gear_target),
+                ShelfCategory::Card => cfg.neutral_target || cfg.desire_target,
+                ShelfCategory::Gear => cfg.engraving_target || cfg.gear_target,
                 ShelfCategory::Other => false,
             };
             if !relevant {
-                self.next_item();
                 continue;
             }
             let Some(margin) = item.margin else {
-                return Some(self.unread_shelf(ctx, cfg, view, Probe::Margin));
+                incomplete = true;
+                continue;
             };
-            self.clear_probe(Probe::Margin);
-            if margin == ShelfMargin::Unaffordable
-                && (category != ShelfCategory::Card || cfg.neutral_target)
-            {
-                self.cursor.unaffordable = true;
+            if margin != ShelfMargin::Available {
+                self.unaffordable |= margin == ShelfMargin::Unaffordable
+                    && (category != ShelfCategory::Card || cfg.neutral_target);
+                continue;
             }
-            if margin == ShelfMargin::Available {
-                let found = match category {
-                    ShelfCategory::Card => match self.card(cfg, item) {
-                        Ok(found) if !unread_pass => found.map(|kind| (kind, true)),
-                        Err(()) if unread_pass => Some((ShopItemKind::UnreadCard, false)),
-                        _ => None,
-                    },
-                    ShelfCategory::Gear => self
-                        .gear(cfg, item, engraving_first)
-                        .map(|kind| (kind, matches!(item.gear, Some(Match::Yes | Match::No)))),
-                    ShelfCategory::Other => unreachable!(),
-                };
-                if let Some((item, named)) = found {
-                    let index = if item == ShopItemKind::Gear {
-                        self.preferred_gear(view, index, engraving_pass || !cfg.gear_target)
-                    } else {
-                        index
-                    };
-                    if !named && self.unread_previews[index] {
-                        self.next_item();
-                        continue;
-                    }
-                    self.unread_previews[index] |= !named;
-                    self.choice = Some(ShopChoice {
-                        index,
-                        item,
-                        engraving_only: item == ShopItemKind::Gear
-                            && (engraving_pass || !cfg.gear_target && cfg.engraving_target),
-                    });
-                    self.preview = Some(Preview {
-                        visit: ctx.visit,
-                        retry_at: ctx.now_ms.saturating_add(PREVIEW_WAIT_MS),
-                        retried: false,
-                        allow_retry: named,
-                    });
-                    self.choice_name = None;
-                    return Some(offer(
-                        ActionTag::ShopOpen,
-                        GOODS_POINTS[index],
-                        Completion::SamePage,
-                    ));
-                }
+            let Some((kind, engraving_only)) = item.desired(cfg, self.checked_marks[index]) else {
+                continue;
+            };
+            if self.unread_previews[index] && !item.named(kind) {
+                continue;
             }
-            self.next_item();
+            let choice = ShopChoice {
+                index,
+                item: kind,
+                engraving_only,
+            };
+            if engraving_only && cfg.gear_target {
+                first = Some(choice);
+                break;
+            }
+            if kind == ShopItemKind::UnreadCard {
+                unread_card.get_or_insert(choice);
+            } else {
+                first.get_or_insert(choice);
+            }
         }
-        None
+        let Some(mut choice) = first.or(unread_card) else {
+            return incomplete.then(|| self.unread_shelf(ctx, cfg, view));
+        };
+        if choice.item == ShopItemKind::Gear {
+            choice.index = self.preferred_gear(view, choice.index, choice.engraving_only);
+        }
+        let named = view.items[choice.index].named(choice.item);
+        self.unread_since = None;
+        self.unread_previews[choice.index] |= !named;
+        self.choice = Some(choice);
+        self.preview = Some(Preview {
+            visit: ctx.visit,
+            retry_at: ctx.now_ms.saturating_add(PREVIEW_WAIT_MS),
+            retried: false,
+            allow_retry: named,
+        });
+        self.choice_name = None;
+        Some(offer(
+            ActionTag::ShopOpen,
+            GOODS_POINTS[choice.index],
+            Completion::SamePage,
+        ))
     }
 
     // Compare like-for-like mark hints. Detail still verifies the full effect.
@@ -700,8 +712,8 @@ impl RouteShop {
                 (comparable
                     && better
                     && item.margin == Some(ShelfMargin::Available)
-                    && !self.wrong_mark_items[i]
-                    && !self.cursor.checked_ahead[i]
+                    && item.category == Some(ShelfCategory::Gear)
+                    && !(marks && self.checked_marks[i])
                     && !self.handled_goods[i])
                     .then_some((priority, i))
             })
@@ -717,9 +729,6 @@ impl RouteShop {
             self.choice_name = None;
             return None;
         }
-        if ctx.now_ms < preview.retry_at {
-            return Some(RuleDecision::Idle);
-        }
         let item = view.items[choice.index];
         let category = match choice.item {
             ShopItemKind::Gear => ShelfCategory::Gear,
@@ -727,6 +736,22 @@ impl RouteShop {
                 ShelfCategory::Card
             }
         };
+        if !view.blocked
+            && (item.category.is_some_and(|current| current != category)
+                || item
+                    .margin
+                    .is_some_and(|margin| margin != ShelfMargin::Available))
+        {
+            // Selection never opened, and fresh evidence rules out this slot.
+            // Leave it eligible if another observation shows an available item.
+            self.preview = None;
+            self.choice = None;
+            self.choice_name = None;
+            return None;
+        }
+        if ctx.now_ms < preview.retry_at {
+            return Some(RuleDecision::Idle);
+        }
         if preview.allow_retry
             && !preview.retried
             && !view.blocked
@@ -749,60 +774,25 @@ impl RouteShop {
 
     fn finish_preview(&mut self) {
         self.preview = None;
-        if let Some(choice) = self.choice
-            && choice.index != self.cursor.index
-        {
-            // A mark preview does not consume the later body pass.
-            self.cursor.checked_ahead[choice.index] = true;
-            return;
+        if let Some(choice) = self.choice {
+            // Looking at the mark does not consume a later body upgrade.
+            if choice.engraving_only {
+                self.checked_marks[choice.index] = true;
+            } else {
+                self.handled_goods[choice.index] = true;
+            }
         }
-        self.next_item();
-    }
-
-    fn next_item(&mut self) {
-        self.cursor.index += 1;
-        if self.cursor.index == GOODS_POINTS.len() {
-            self.cursor.next_stage();
-        }
-    }
-
-    fn card(&self, cfg: &ShopConfig, item: ShopItem) -> Result<Option<ShopItemKind>, ()> {
-        if cfg.desire_target && item.desire == Some(Match::Yes) {
-            return Ok(Some(ShopItemKind::Desire));
-        }
-        if cfg.neutral_target && item.card == Some(Match::Yes) {
-            return Ok(Some(ShopItemKind::Card));
-        }
-        if cfg.desire_target && matched(item.desire).is_err()
-            || cfg.neutral_target && matched(item.card).is_err()
-        {
-            return Err(());
-        }
-        Ok(None)
     }
 
     fn reset_stock_scan(&mut self) {
-        self.cursor = Cursor::default();
         self.choice = None;
         self.choice_name = None;
-        self.wrong_mark_items = [false; 5];
+        self.unaffordable = false;
+        self.checked_marks = [false; 5];
         self.handled_goods = [false; 5];
         self.unread_previews = [false; 5];
+        self.unread_since = None;
         self.credit_retry = None;
-    }
-
-    fn gear(
-        &self,
-        cfg: &ShopConfig,
-        item: ShopItem,
-        engraving_first: bool,
-    ) -> Option<ShopItemKind> {
-        // The shelf can rule out a candidate, but the detail page verifies any purchase.
-        let check_engraving = self.cursor.stage == 0 || cfg.engraving_target && !engraving_first;
-        let check_gear = self.cursor.stage != 0 && cfg.gear_target;
-        (check_engraving && item.engraving != Some(Match::No)
-            || check_gear && item.gear != Some(Match::No))
-        .then_some(ShopItemKind::Gear)
     }
 
     fn refresh(
@@ -814,9 +804,7 @@ impl RouteShop {
     ) -> RuleDecision {
         let shelf = ShelfKey::read(view, ctx.frame.board);
         let free = view.refresh_price == Some(RefreshPrice::Free);
-        if (!want_gear_or_card && !free)
-            || (!free && self.cursor.unaffordable && !view.retry_at_exit)
-        {
+        if (!want_gear_or_card && !free) || (!free && self.unaffordable && !view.retry_at_exit) {
             return self.depart_after_goods(ctx, cfg, view);
         }
         if !free
@@ -842,9 +830,9 @@ impl RouteShop {
             return self.depart_after_goods(ctx, cfg, view);
         }
         let Some(available) = view.refresh_available else {
-            return self.unread_shelf(ctx, cfg, view, Probe::RefreshButton);
+            return self.unread_shelf(ctx, cfg, view);
         };
-        self.clear_probe(Probe::RefreshButton);
+        self.unread_since = None;
         if !available || view.refresh_price.is_none() {
             return self.depart_after_goods(ctx, cfg, view);
         }
@@ -891,7 +879,6 @@ impl RouteShop {
             attempts,
             origin_sequence: ctx.frame.sequence,
             confirmed: false,
-            back_sent: false,
             progress: None,
         });
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
@@ -920,14 +907,24 @@ impl RouteShop {
             .filter(|remaining| attempt.remaining.is_some_and(|before| *remaining < before))
             .map(FreeProgress::Remaining)
             .or_else(|| {
-                attempt
-                    .stock
-                    .and_then(|stock| stock.changed(view, ctx.frame.board))
-                    .map(FreeProgress::Stock)
+                let stock = attempt.stock?;
+                let changed = stock.changed(view, ctx.frame.board)?;
+                let same_count =
+                    attempt.remaining.is_some() && attempt.remaining == view.free_remaining;
+                match (stock, view.refresh_price) {
+                    (ShelfKey::Art(_), Some(RefreshPrice::Free)) if same_count => None,
+                    (ShelfKey::Art(_), Some(RefreshPrice::Paid)) => {
+                        Some(FreeProgress::LastFree(changed, view.stock))
+                    }
+                    _ => Some(FreeProgress::Stock(changed)),
+                }
             });
-        let verified = progress.is_some_and(|progress| {
-            attempt.progress == ctx.frame.sequence.checked_sub(1).map(|seq| (seq, progress))
-        });
+        let verified = attempt
+            .progress
+            .zip(progress)
+            .is_some_and(|((seq, previous), current)| {
+                Some(seq) == ctx.frame.sequence.checked_sub(1) && current.stable_with(previous)
+            });
         attempt.progress = progress.map(|progress| (ctx.frame.sequence, progress));
         if verified {
             self.free_refresh = None;
@@ -962,19 +959,8 @@ impl RouteShop {
             if ctx.now_ms < self.refresh_at {
                 return RuleDecision::Idle;
             }
-            if attempt.back_sent {
-                return RuleDecision::Recover(crate::Recovery::Watchdog);
-            }
-            attempt.back_sent = true;
-            self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
-            return RuleDecision::Offer(
-                ActionSpec::with_input(
-                    ActionTag::RecoveryBack,
-                    crate::InputCommand::Back,
-                    Completion::Advanced,
-                )
-                .expect("valid shop modal exit"),
-            );
+            // The engine owns the single Back and its exit check.
+            return RuleDecision::Hold(crate::PauseReason::ActionNeedsUser);
         }
         attempt.confirmed = true;
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
@@ -1020,31 +1006,12 @@ impl RouteShop {
         ctx: &RuleContext,
         cfg: &ShopConfig,
         view: &ShopEvidence,
-        probe: Probe,
     ) -> RuleDecision {
-        let since = self
-            .unread_probe
-            .filter(|(key, _)| *key == probe)
-            .map_or(ctx.now_ms, |(_, since)| since);
-        self.unread_probe = Some((probe, since));
-        if !cfg.debug && ctx.now_ms.saturating_sub(since) >= 2_000 {
+        let since = *self.unread_since.get_or_insert(ctx.now_ms);
+        if !cfg.debug && ctx.now_ms.saturating_sub(since) >= LOAD_MS {
             return self.depart(view);
         }
         RuleDecision::Idle
-    }
-
-    fn clear_probe(&mut self, probe: Probe) {
-        if self.unread_probe.is_some_and(|(key, _)| key == probe) {
-            self.unread_probe = None;
-        }
-    }
-}
-
-fn matched(result: Option<Match>) -> Result<bool, ()> {
-    match result {
-        Some(Match::Yes) => Ok(true),
-        Some(Match::No) => Ok(false),
-        _ => Err(()),
     }
 }
 

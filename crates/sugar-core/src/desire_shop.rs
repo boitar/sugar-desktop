@@ -45,16 +45,25 @@ impl DesireShopEvidence {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Selection {
+    slot: usize,
+    other: Option<GoalName>,
+    at: u64,
+    seq: u64,
+    retried: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DesireShopState {
     target: Option<GoalName>,
     inherit_since: Option<u64>,
     receipt_since: Option<u64>,
-    selected: Option<(usize, u64, u64)>,
-    inherit_seen: bool,
+    selected: Option<Selection>,
     inherit_confirmed: bool,
     verified_receipt: bool,
-    verified_card: Option<DesireCard>,
+    // Keep a single complete observation together with its goal verdict.
+    verified_card: Option<(DesireCard, bool)>,
 }
 
 impl DesireShopState {
@@ -83,7 +92,7 @@ impl DesireShopState {
     }
 
     pub fn verified_card(&self) -> Option<&DesireCard> {
-        self.verified_card.as_ref()
+        self.verified_card.as_ref().map(|(card, _)| card)
     }
 
     pub fn decide_with_season(
@@ -111,7 +120,6 @@ impl DesireShopState {
         match view.stage {
             Some(DesireShopStage::Inherit) => {
                 let began = *self.inherit_since.get_or_insert(ctx.now_ms);
-                self.inherit_seen = true;
                 let candidate = if let Some((evidence, policy, _)) = season {
                     (0..2).find(|&slot| {
                         evidence.cards[slot].as_ref().is_some_and(|card| {
@@ -123,41 +131,72 @@ impl DesireShopState {
                         .iter()
                         .position(|name| name.as_ref() == Some(&target))
                 };
-                if !self.inherit_confirmed
-                    && let Some(slot) = candidate
-                {
-                    let x = [398, 883][slot];
-                    match self.selected {
-                        Some((prior, at, seq)) if prior == slot => {
-                            let selected = unique_highlight(&view.highlighted, slot);
-                            if selected
-                                && view.confirm_ready == Some(true)
-                                && ctx.frame.sequence > seq
-                                && ctx.now_ms > at
-                            {
-                                self.inherit_confirmed = true;
-                                return tap(
-                                    ActionTag::DesireConfirm,
-                                    [1130, 669],
-                                    Completion::Advanced,
-                                );
-                            }
+                if let Some(slot) = candidate {
+                    let select = || {
+                        tap(
+                            ActionTag::DesireActor,
+                            [[398, 369], [883, 369]][slot],
+                            Completion::SamePage,
+                        )
+                    };
+                    let other = &view.candidates[1 - slot];
+                    let Some(choice) = &mut self.selected else {
+                        self.selected = Some(Selection {
+                            slot,
+                            other: other.clone(),
+                            at: ctx.now_ms,
+                            seq: ctx.frame.sequence,
+                            retried: false,
+                        });
+                        return select();
+                    };
+                    if choice.slot == slot
+                        && ctx.frame.sequence > choice.seq
+                        && ctx.now_ms > choice.at
+                        && choice
+                            .other
+                            .as_ref()
+                            .zip(other.as_ref())
+                            .is_none_or(|(a, b)| a == b)
+                    {
+                        // The engine owns the confirmation deadline and retry budget.
+                        if unique_highlight(&view.highlighted, slot)
+                            && view.confirm_ready == Some(true)
+                        {
+                            // After delivery the engine waits for the result. Only count
+                            // unread frames once this rule can act again.
+                            self.inherit_confirmed = true;
+                            self.inherit_since = None;
+                            return tap(
+                                ActionTag::DesireConfirm,
+                                [1130, 669],
+                                Completion::Advanced,
+                            );
                         }
-                        Some(_) => {}
-                        None => {
-                            self.selected = Some((slot, ctx.now_ms, ctx.frame.sequence));
-                            return tap(ActionTag::DesireActor, [x, 369], Completion::SamePage);
+                        // SamePage selection has no pending action in the engine.
+                        if !self.inherit_confirmed
+                            && !choice.retried
+                            && ctx.now_ms.saturating_sub(choice.at) >= 1_200
+                            && view.highlighted == [Some(false); 2]
+                            && view.confirm_ready == Some(false)
+                        {
+                            choice.retried = true;
+                            choice.at = ctx.now_ms;
+                            choice.seq = ctx.frame.sequence;
+                            return select();
                         }
                     }
                 }
-                if ctx.now_ms.saturating_sub(began) >= 2_000 && view.skip_ready {
+                if !self.inherit_confirmed
+                    && ctx.now_ms.saturating_sub(began) >= 2_000
+                    && view.skip_ready
+                {
                     return tap(
                         ActionTag::DesireInheritSkip,
                         [915, 669],
                         Completion::Advanced,
                     );
                 }
-                idle()
             }
             Some(DesireShopStage::Receipt) => {
                 let began = *self.receipt_since.get_or_insert(ctx.now_ms);
@@ -168,21 +207,40 @@ impl DesireShopState {
                     view.receipt_name.as_ref() == Some(&target)
                         && policy.incomplete_receipt(ev.receipt.as_ref())
                 });
-                if (view.receipt_name.is_none() || incomplete)
-                    && ctx.now_ms.saturating_sub(began) < 2_000
-                {
+                // A close retry can lose the badge. Never assemble a card from
+                // different frames or carry evidence across purchases.
+                let card = season.and_then(|(ev, _, _)| ev.receipt.as_ref());
+                let reuse = incomplete
+                    && self
+                        .verified_card()
+                        .zip(card)
+                        .is_some_and(|(old, partial)| {
+                            old.name == partial.name
+                                && partial.kind.is_none_or(|kind| old.kind == Some(kind))
+                                && partial.level.is_none_or(|level| old.level == Some(level))
+                                && crate::season_s4::subtract(&partial.attributes, &old.attributes)
+                                    .is_empty()
+                        });
+                let unresolved = view.receipt_name.is_none() || (incomplete && !reuse);
+                if unresolved && ctx.now_ms.saturating_sub(began) < 2_000 {
                     return idle();
                 }
                 let Some(id) = tx else {
                     return idle();
                 };
-                let verified = (!self.inherit_seen || self.inherit_confirmed)
+                let verified = (self.inherit_since.is_none() || self.inherit_confirmed)
                     && view.receipt_name.as_ref() == Some(&target);
                 self.verified_receipt = verified;
-                self.verified_card = verified
-                    .then(|| season.and_then(|(evidence, _, _)| evidence.receipt.clone()))
-                    .flatten();
-                let qualified = verified && season.is_none_or(|(_, _, ready)| ready);
+                if !reuse {
+                    self.verified_card = card
+                        .filter(|_| verified && !incomplete)
+                        .map(|card| (card.clone(), season.is_some_and(|(_, _, ready)| ready)));
+                }
+                let qualified = verified
+                    && self
+                        .verified_card
+                        .as_ref()
+                        .map_or(season.is_none(), |(_, ready)| *ready);
                 let action = ActionSpec::transaction(ActionTag::DesireReceiptClose, [640, 675], id)
                     .expect("pinned desire receipt");
                 let mut plan = RewardPlan::tracked(
@@ -190,12 +248,32 @@ impl DesireShopState {
                     qualified.then_some(GoalFact::Desire(target)),
                     RewardProof::OwnedDesireReceipt,
                 );
-                if incomplete || view.receipt_name.is_none() {
+                if unresolved {
                     plan.commit.assignment = Some((crate::GoalKind::Desire, id));
                 }
-                Some(plan)
+                return Some(plan);
             }
-            _ => idle(),
+            None if season.is_some_and(|(ev, _, _)| {
+                matches!(ev.stage, Some(DesireStage::Offer | DesireStage::Manifest))
+            }) =>
+            {
+                self.clear();
+                return None;
+            }
+            None => {}
         }
+        let since = if self.inherit_confirmed {
+            Some(*self.inherit_since.get_or_insert(ctx.now_ms))
+        } else {
+            self.selected.as_ref().map(|s| s.at).or(self.inherit_since)
+        };
+        if since.is_some_and(|at| {
+            ctx.now_ms.saturating_sub(at) >= ActionTag::DesireActor.policy().timeout_ms
+        }) {
+            return Some(RewardPlan::plain(RuleDecision::Hold(
+                crate::PauseReason::ActionNeedsUser,
+            )));
+        }
+        idle()
     }
 }

@@ -367,7 +367,7 @@ fn s3_pause_requires_verified_mandatory_goals() {
             .decide(&ctx, &cfg, &ev, &goals, None)
             .as_ref()
             .map(RewardPlan::decision),
-        Some(RuleDecision::Hold(sugar_core::PauseReason::ActionNeedsUser))
+        Some(RuleDecision::Hold(sugar_core::PauseReason::S3Qualified))
     ));
     assert!(state.decide(&ctx, &cfg, &ev, &goals, None).is_none());
 }
@@ -1188,6 +1188,133 @@ fn unowned_s4_receipt_requires_both_receipt_stage_and_visible_close() {
 }
 
 #[test]
+fn paid_inheritance_retries_only_the_same_unselected_pair_once_per_purchase() {
+    use sugar_core::{
+        ActionTag, PauseReason,
+        desire_shop::{DesireShopEvidence, DesireShopStage, DesireShopState},
+    };
+    let mut shop = DesireShopState::default();
+    let mut view = DesireShopEvidence {
+        stage: Some(DesireShopStage::Inherit),
+        candidates: [Some("黄金之巢".into()), Some("斩断尘缘".into())],
+        highlighted: [Some(false); 2],
+        confirm_ready: Some(false),
+        ..Default::default()
+    };
+    let decide = |shop: &mut DesireShopState, at, view: &DesireShopEvidence| {
+        shop.decide(&context(PageId::DesireReward, at, at), view, None)
+            .unwrap()
+            .into_decision()
+    };
+    let right = RuleDecision::Offer(
+        sugar_core::ActionSpec::input(
+            ActionTag::DesireActor,
+            [883, 369],
+            sugar_core::Completion::SamePage,
+        )
+        .unwrap(),
+    );
+    shop.begin("斩断尘缘".into());
+    assert_eq!(decide(&mut shop, 100, &view), right);
+    assert_eq!(decide(&mut shop, 1299, &view), RuleDecision::Idle);
+    view.candidates.swap(0, 1);
+    assert_eq!(decide(&mut shop, 1300, &view), RuleDecision::Idle);
+    view.candidates.swap(0, 1);
+    view.candidates[0] = Some("统统归我".into());
+    assert_eq!(decide(&mut shop, 1400, &view), RuleDecision::Idle);
+    view.candidates[0] = Some("黄金之巢".into());
+    view.highlighted[0] = None;
+    assert_eq!(decide(&mut shop, 1500, &view), RuleDecision::Idle);
+    view.highlighted[0] = Some(false);
+    assert_eq!(decide(&mut shop, 1600, &view), right);
+    assert_eq!(decide(&mut shop, 2900, &view), RuleDecision::Idle);
+    view.confirm_ready = Some(true);
+    view.highlighted = [Some(true); 2];
+    assert_eq!(decide(&mut shop, 3000, &view), RuleDecision::Idle);
+    assert_eq!(
+        decide(&mut shop, 4600, &DesireShopEvidence::default()),
+        RuleDecision::Hold(PauseReason::ActionNeedsUser)
+    );
+
+    shop.begin("斩断尘缘".into());
+    view.candidates.swap(0, 1);
+    view.highlighted = [Some(false); 2];
+    view.confirm_ready = Some(false);
+    let left = decide(&mut shop, 4800, &view);
+    assert!(
+        matches!(&left, RuleDecision::Offer(spec) if spec.input_command() == &InputCommand::Tap([398, 369].into()))
+    );
+    assert_eq!(decide(&mut shop, 6000, &view), left);
+}
+
+#[test]
+fn paid_receipt_retry_only_reuses_compatible_evidence_from_this_purchase() {
+    use DesireKind::{Explore, Possession};
+    use sugar_core::desire_shop::{DesireShopEvidence, DesireShopState};
+    let name = "斩断尘缘";
+    let target = DesireTarget::Composition {
+        name: name.into(),
+        attributes: vec![Possession, Possession, Possession],
+        base_first: true,
+    };
+    let complete = DesireCard {
+        name: Some(name.into()),
+        kind: Some(Possession),
+        level: Some(2),
+        attributes: vec![Possession, Possession],
+        ..Default::default()
+    };
+    let close = |shop: &mut DesireShopState, at, card: DesireCard| {
+        let mut ev = SeasonEvidence::default();
+        ev.s4.stage = Some(DesireStage::Receipt);
+        ev.s4.close_ready = true;
+        ev.s4.receipt = Some(card);
+        shop.decide_with_season(
+            &context(PageId::DesireReward, at, at),
+            &DesireShopEvidence::default(),
+            Some(TransactionId(at)),
+            Some((&ev.s4, &target, false)),
+        )
+        .unwrap()
+    };
+    let mut shop = DesireShopState::default();
+    shop.begin(name.into());
+    close(&mut shop, 100, complete.clone());
+    for (title, kind, level, attributes, reuse) in [
+        (name, Possession, None, vec![], true),
+        (name, Possession, Some(2), vec![Possession], true),
+        (name, Explore, None, vec![], false),
+        (name, Possession, Some(3), vec![], false),
+        (name, Possession, None, vec![Explore], false),
+        (name, Possession, None, vec![Possession; 3], false),
+        ("黄金之巢", Possession, None, vec![], false),
+    ] {
+        let mut retry = shop.clone();
+        let partial = DesireCard {
+            name: Some(title.into()),
+            kind: Some(kind),
+            level,
+            attributes,
+            ..Default::default()
+        };
+        let plan = close(&mut retry, 2200, partial);
+        assert_eq!(retry.verified_card() == Some(&complete), reuse);
+        if reuse {
+            assert!(plan.commit.assignment.is_none());
+        }
+    }
+    shop.begin(name.into());
+    let empty = DesireCard {
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    close(&mut shop, 3000, empty.clone());
+    let plan = close(&mut shop, 5200, empty);
+    assert!(plan.commit.assignment.is_some());
+    assert_ne!(shop.verified_card(), Some(&complete));
+}
+
+#[test]
 fn paid_desire_preserves_inheritance_scope_and_requires_observed_attributes() {
     use DesireKind::{Explore, Possession, Survival};
     use sugar_core::{
@@ -1253,10 +1380,33 @@ fn paid_desire_preserves_inheritance_scope_and_requires_observed_attributes() {
             .unwrap()
         )
     );
+    // The confirmation deadline has just elapsed. A missing highlight is
+    // neither a new selection nor a reason to abandon a late receipt.
+    ev.s4.highlighted[1] = None;
+    assert_eq!(
+        offer(&mut shop, 4500, 5, &ev).decision(),
+        &RuleDecision::Idle
+    );
+    let mut stalled = shop.clone();
+    let mut changed = ev.clone();
+    changed.s4.highlighted[1] = Some(true);
+    changed.s4.cards[0].as_mut().unwrap().name = Some("统统归我".into());
+    assert_eq!(
+        offer(&mut stalled, 4750, 6, &changed).decision(),
+        &RuleDecision::Idle
+    );
+    assert_eq!(
+        offer(&mut stalled, 7499, 7, &ev).decision(),
+        &RuleDecision::Idle
+    );
+    assert_eq!(
+        offer(&mut stalled, 7500, 8, &ev).decision(),
+        &RuleDecision::Hold(sugar_core::PauseReason::ActionNeedsUser)
+    );
     ev.s4.stage = Some(DesireStage::Receipt);
     ev.s4.close_ready = true;
     ev.s4.receipt = ev.s4.cards[1].clone();
-    let action = offer(&mut shop, 2000, 5, &ev);
+    let action = offer(&mut shop, 4750, 6, &ev);
     assert!(
         matches!(action.decision(),RuleDecision::Offer(spec) if spec.tag()==ActionTag::DesireReceiptClose)
     );
@@ -1300,6 +1450,62 @@ fn f03_offer() -> (SeasonConfig, SeasonEvidence) {
     ev.s4.refresh[0].available = Some(true);
     ev.s4.cards[0] = Some(desire_card(DesireKind::Explore));
     (cfg, ev)
+}
+
+#[test]
+fn s42_offer_unread_title_preserves_the_retry_budget_until_a_known_change() {
+    let (mut cfg, mut ev) = f03_offer();
+    cfg.s4.target = DesireTarget::Types(vec![DesireKind::Possession]);
+    ev.s4.actor_selected = [Some(false); 3];
+    let mut state = SeasonState::default();
+    for (at, name, expected) in [
+        (250, None, "800,360"),
+        (500, None, "idle"),
+        (750, Some("黄金之巢"), "idle"),
+        (1000, None, "idle"),
+        (1750, Some("黄金之巢"), "idle"),
+        (3250, Some("黄金之巢"), "800,360"),
+        (6000, None, "idle"),
+        (6250, Some("统统归我"), "800,360"),
+    ] {
+        ev.s4.cards[0] = Some(DesireCard {
+            name: name.map(Into::into),
+            title: Some(BoardFingerprint(at)),
+            ..desire_card(DesireKind::Possession)
+        });
+        assert_eq!(f03_step(&mut state, &cfg, &ev, at), expected, "{at}");
+    }
+}
+
+#[test]
+fn s42_offer_retries_the_same_actor_once_and_accepts_a_late_border() {
+    let (mut cfg, mut ev) = f03_offer();
+    cfg.s4.target = DesireTarget::Types(vec![DesireKind::Possession]);
+    ev.s4.cards[0] = Some(DesireCard {
+        name: Some("黄金之巢".into()),
+        ..desire_card(DesireKind::Possession)
+    });
+    ev.s4.actor_selected = [Some(false); 3];
+    let mut state = SeasonState::default();
+    for (at, expected) in [
+        (250, "800,360"),
+        (3249, "idle"),
+        (3250, "800,360"),
+        (6249, "idle"),
+    ] {
+        assert_eq!(f03_step(&mut state, &cfg, &ev, at), expected);
+    }
+    let mut selected = ev.clone();
+    selected.s4.actor_selected[1] = Some(true);
+    assert_eq!(
+        f03_step(&mut state.clone(), &cfg, &selected, 6250),
+        "1130,669"
+    );
+    for at in [6250, 6500, 9250, 27500] {
+        assert_eq!(f03_step(&mut state, &cfg, &ev, at), "915,669");
+    }
+    ev.s4.cards[0].as_mut().unwrap().name = Some("统统归我".into());
+    assert_eq!(f03_step(&mut state, &cfg, &ev, 27750), "800,360");
 }
 
 #[test]

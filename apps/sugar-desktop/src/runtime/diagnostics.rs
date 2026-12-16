@@ -41,14 +41,24 @@ impl History {
     }
 
     pub(super) fn snapshot(&self, saved: Option<&FrameTiming>) -> Value {
-        self.timeline(saved, false)
+        self.timeline(saved, false, None)
     }
 
-    pub(super) fn for_incident(&self, saved: Option<&FrameTiming>) -> Value {
-        self.timeline(saved.or_else(|| self.frames.back()), true)
+    pub(super) fn for_incident(
+        &self,
+        saved: Option<&FrameTiming>,
+        run_start: Option<(u64, u64)>,
+    ) -> Value {
+        self.timeline(saved.or_else(|| self.frames.back()), true, run_start)
     }
 
-    fn timeline(&self, saved: Option<&FrameTiming>, incident: bool) -> Value {
+    fn timeline(
+        &self,
+        saved: Option<&FrameTiming>,
+        incident: bool,
+        run_start: Option<(u64, u64)>,
+    ) -> Value {
+        let start_us = run_start.map_or(0, |(_, offset)| offset);
         let minimum_us = saved.map_or(0, |saved| saved.capture_end_us.saturating_sub(30_000_000));
         let frames: Vec<_> = self
             .frames
@@ -56,7 +66,7 @@ impl History {
             .filter(|frame| {
                 saved.is_some_and(|saved| {
                     frame.session_start_unix_us == saved.session_start_unix_us
-                        && frame.capture_end_us >= minimum_us
+                        && frame.capture_end_us >= minimum_us.max(start_us)
                         && frame.capture_end_us < saved.capture_end_us
                         && frame
                             .sequence
@@ -68,6 +78,7 @@ impl History {
         let matching_inputs = self.inputs.iter().filter(|input| {
             saved.is_some_and(|saved| {
                 input.session_start_unix_us == saved.session_start_unix_us
+                    && input.dispatch_start_us >= start_us
                     && input
                         .sequence
                         .zip(saved.sequence)
@@ -101,6 +112,11 @@ impl History {
         let recent = captured_ms
             .unwrap_or_else(super::model::epoch_ms)
             .saturating_sub(30_000);
+        // Events have millisecond precision. Exclude the boundary millisecond
+        // when it contains both time before Start and time in the new run.
+        let recent = recent.max(run_start.map_or(0, |(epoch, offset)| {
+            epoch.saturating_add(offset).div_ceil(1000)
+        }));
         let events = self.events.iter().filter(|event| {
             event.time_ms >= recent && captured_ms.is_none_or(|captured| {
                 event.time_ms <= captured || saved.and_then(|frame| frame.sequence).is_some_and(|sequence| {
@@ -212,7 +228,134 @@ pub(super) fn frame_description(diagnosis: &sugar_runner::Diagnosis) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::incidents::{Evidence, Store};
     use super::*;
+    use std::{fs::File, sync::Arc};
+    use sugar_runner::DiagnosticIncident;
+
+    #[test]
+    fn run_export_timeline_excludes_previous_starts_on_the_same_connection() {
+        const SECOND: u64 = 1_000_000;
+        const SESSION: u64 = 100 * SECOND;
+        for (run_start, capture) in [
+            (4 * SECOND + 123, 8 * SECOND),
+            (45 * SECOND + 123, 80 * SECOND),
+        ] {
+            let mut history = History::default();
+            for (seq, at, action) in [
+                (10, run_start - SECOND, "PreviousS3"),
+                (20, run_start + SECOND, "BeforePauseS5"),
+                (30, capture - SECOND, "AfterResumeS5"),
+                (40, capture + SECOND, "NextTask"),
+            ] {
+                history.timing(&TimingEvent::Frame(FrameTiming {
+                    session_start_unix_us: SESSION,
+                    sequence: Some(seq),
+                    capture_end_us: at,
+                    ..FrameTiming::default()
+                }));
+                history.event(&RuntimeEvent {
+                    time_ms: (SESSION + at) / 1000,
+                    session_id: Some("same-connection".into()),
+                    kind: "decision",
+                    detail: action.into(),
+                    data: json!({"sequence": seq}),
+                });
+                if seq != 30 {
+                    history.timing(&TimingEvent::Input(InputTiming {
+                        session_start_unix_us: SESSION,
+                        sequence: Some(seq),
+                        attempt_id: seq,
+                        transaction_id: None,
+                        page_visit: seq,
+                        action: action.into(),
+                        logical_input: "Back".into(),
+                        source_page_id: Some(17),
+                        source_proof: None,
+                        context: None,
+                        dispatch_start_us: at,
+                        foreground_start_us: None,
+                        foreground_end_us: None,
+                        driver_start_us: Some(at),
+                        report_us: at + 1,
+                        report: "Sent".into(),
+                        crossed_delivery_boundary: true,
+                        rejection: None,
+                        driver_error: None,
+                    }));
+                }
+            }
+            let saved = FrameTiming {
+                session_start_unix_us: SESSION,
+                sequence: Some(31),
+                capture_end_us: capture,
+                ..FrameTiming::default()
+            };
+            let mut timeline = history.for_incident(Some(&saved), Some((SESSION, run_start)));
+            timeline["sessionId"] = json!("same-connection");
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(directory.path().into());
+            let record = Evidence::Scene(Arc::new(DiagnosticIncident {
+                key: "new-run".into(),
+                title: "S5".into(),
+                frames: vec![],
+                details: json!({"runStartUs":run_start, "task":{"season":"S5"}}),
+            }))
+            .archive(&store, 1, timeline)
+            .unwrap();
+            let zip_path = store.export_run(&record.id).unwrap();
+            let mut zip = zip::ZipArchive::new(File::open(zip_path).unwrap()).unwrap();
+            let timeline: Value = serde_json::from_reader(
+                zip.by_name(&format!("{}/timeline.json", record.id))
+                    .unwrap(),
+            )
+            .unwrap();
+            let sequences = |field: &str| {
+                timeline[field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| row["sequence"].as_u64().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                sequences("previousFrames"),
+                if capture < 30 * SECOND {
+                    vec![20, 30]
+                } else {
+                    vec![30]
+                }
+            );
+            assert_eq!(
+                sequences("recentInputs"),
+                if capture < 30 * SECOND {
+                    vec![20]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                sequences("priorInputs"),
+                if capture < 30 * SECOND {
+                    vec![]
+                } else {
+                    vec![20]
+                }
+            );
+            assert_eq!(timeline["lastInput"]["sequence"], 20);
+            let events = timeline["recentSessionEvents"].as_array().unwrap();
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["detail"] == "AfterResumeS5")
+            );
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["detail"] != "PreviousS3" && event["detail"] != "NextTask")
+            );
+        }
+    }
 
     #[test]
     fn saved_timeline_excludes_later_frames_and_marks_only_the_matching_input() {
@@ -300,7 +443,7 @@ mod tests {
             capture_end_us: 53_000_000,
             ..FrameTiming::default()
         };
-        let timeline = history.for_incident(Some(&saved));
+        let timeline = history.for_incident(Some(&saved), None);
         assert_eq!(timeline["recentInputs"], json!([]));
         let prior = timeline["priorInputs"].as_array().unwrap();
         assert_eq!(prior.len(), 3);

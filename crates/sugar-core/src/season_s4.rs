@@ -2,7 +2,7 @@
 use crate::{
     ActionSpec, ActionTag, BoardFingerprint, Completion, GoalActor, GoalFact, GoalLedger, GoalName,
     PageId, RuleContext, TransactionId,
-    reward_flow::{RewardPlan, RewardProof},
+    reward_flow::{DesireReceipt, RewardPlan, RewardProof},
     route_handlers::{RouteConfig, RouteObservation},
     route_map::RewardWeights,
     seasons::{Season, SeasonConfig, SeasonEvidence, SeasonPlugin, idle, tap},
@@ -14,6 +14,7 @@ const EXIT: &[PageId] = &[
     PageId::Story,
     PageId::Route,
     PageId::Battle,
+    PageId::Settlement,
     PageId::Event,
     PageId::Safety,
     PageId::CharacterCopy,
@@ -42,9 +43,9 @@ pub enum DesireKind {
 impl DesireKind {
     pub fn from_catalog(name: &str) -> Option<Self> {
         match name {
-            "探寻" | "探尋" => Some(Self::Explore),
+            "探寻" => Some(Self::Explore),
             "控制" => Some(Self::Control),
-            "占有" | "佔有" => Some(Self::Possession),
+            "占有" => Some(Self::Possession),
             "生存" => Some(Self::Survival),
             _ => None,
         }
@@ -105,6 +106,36 @@ pub struct DesireCard {
 }
 
 impl DesireTarget {
+    pub(crate) fn receipt_match(&self, card: &DesireCard) -> Option<DesireReceipt> {
+        let name = card.name.as_ref()?;
+        match self {
+            Self::Named { name: target, .. } if name == target => match card.level {
+                Some(3) => Some(DesireReceipt::Complete(name.clone())),
+                Some(_) => Some(DesireReceipt::Conflict),
+                None => None,
+            },
+            Self::Composition {
+                name: target,
+                attributes,
+                ..
+            } if name == target => {
+                if card.level.map(usize::from) == Some(card.attributes.len())
+                    && multiset(&card.attributes) == multiset(attributes)
+                {
+                    Some(DesireReceipt::Complete(name.clone()))
+                } else if card.level.is_some_and(|level| level != 3)
+                    || !subtract(&card.attributes, attributes).is_empty()
+                {
+                    Some(DesireReceipt::Conflict)
+                } else {
+                    None
+                }
+            }
+            Self::Types(_) | Self::None => None,
+            _ => Some(DesireReceipt::Conflict),
+        }
+    }
+
     pub(crate) fn incomplete_receipt(&self, card: Option<&DesireCard>) -> bool {
         match self {
             Self::Named { name, .. } | Self::Composition { name, .. } => {
@@ -398,7 +429,9 @@ impl S4 {
         if let Some(card) = paid {
             self.record_paid_card(card, cfg);
         }
-        if let DesireTarget::Named { name, .. } = &cfg.s4.target {
+        if let DesireTarget::Named { name, .. } | DesireTarget::Composition { name, .. } =
+            &cfg.s4.target
+        {
             self.named_max = (ledger.target_receipt_count(crate::GoalKind::Desire, name) > 0)
                 .then(|| name.clone());
         }
@@ -416,10 +449,12 @@ impl S4 {
                         .is_none_or(|card| card.kind != Some(*kind) || card.level.unwrap_or(0) < 3)
                 })
                 .collect(),
-            DesireTarget::Named { name, kind } => (self.named_max.as_ref() != Some(name))
-                .then_some(*kind)
-                .into_iter()
-                .collect(),
+            DesireTarget::Named { name, .. } | DesireTarget::Composition { name, .. }
+                if self.named_max.as_ref() == Some(name) =>
+            {
+                Vec::new()
+            }
+            DesireTarget::Named { kind, .. } => vec![*kind],
             DesireTarget::Composition {
                 name,
                 attributes,
@@ -638,21 +673,34 @@ impl S4 {
             self.choice = None;
             return confirm();
         }
-        if self
-            .choice
-            .as_ref()
-            .is_some_and(|choice| ctx.now_ms.saturating_sub(choice.at) < 3_000)
+        // 同角色同属性时，只有明确读到不同卡名才重置选人次数。
+        if let Some(choice) = &mut self.choice
+            && choice.slot == index
+            && choice.card.kind == card.kind
+            && (choice.card.name.is_none() || card.name.is_none() || choice.card.name == card.name)
         {
-            return idle();
+            if choice.card.name.is_none() && card.name.is_some() {
+                choice.card = card.clone();
+            }
+            if ctx.frame.sequence <= choice.seq || ctx.now_ms.saturating_sub(choice.at) < 3_000 {
+                return idle();
+            }
+            if choice.retried {
+                return self.leave(ctx, cfg, ev, DesireStage::Offer);
+            }
+            choice.retried = true;
+            choice.at = ctx.now_ms;
+            choice.seq = ctx.frame.sequence;
+        } else {
+            self.choice = Some(Choice {
+                slot: index,
+                card: card.clone(),
+                began: ctx.now_ms,
+                at: ctx.now_ms,
+                seq: ctx.frame.sequence,
+                retried: false,
+            });
         }
-        self.choice = Some(Choice {
-            slot: index,
-            card: card.clone(),
-            began: ctx.now_ms,
-            at: ctx.now_ms,
-            seq: ctx.frame.sequence,
-            retried: false,
-        });
         tap(
             ActionTag::DesireActor,
             [800, 200 + 160 * index as u16],
@@ -908,6 +956,7 @@ impl S4 {
         }
         let pending = self.claim.clone();
         let mut fact = None;
+        let mut proof = RewardProof::Pages(EXIT);
         let mut incomplete = false;
         if let Some(claim) = pending.filter(|claim| {
             Some(claim.actor) == credit_actor
@@ -929,13 +978,26 @@ impl S4 {
                     self.recovery = true;
                 }
             }
+            // Missing details can identify a close retry, never a new goal fact.
+            let partial_receipt = incomplete
+                && view.receipt.as_ref().is_some_and(|card| {
+                    card.name.is_some()
+                        && card.name == claim.kept_name
+                        && cfg.s4.target.receipt_match(card).is_none()
+                });
+            if claim.confirmed_recipient && (fact.is_some() || partial_receipt) {
+                proof = RewardProof::AssignedDesireReceipt {
+                    pages: EXIT,
+                    incomplete,
+                };
+            }
         }
         let Some(tx) = tx else {
             return idle();
         };
         let spec = ActionSpec::transaction(ActionTag::DesireReceiptClose, [640, 675], tx)
             .expect("desire receipt point");
-        let mut plan = RewardPlan::tracked(spec, fact, RewardProof::Pages(EXIT));
+        let mut plan = RewardPlan::tracked(spec, fact, proof);
         if incomplete {
             plan.commit.assignment = Some((crate::GoalKind::Desire, tx));
         }
@@ -973,27 +1035,17 @@ impl S4 {
         confirmed: bool,
     ) -> Option<GoalFact> {
         match target {
-            DesireTarget::Named { name, .. } => {
-                if confirmed && card.name.as_ref() == Some(name) {
-                    self.worn = Some(card.clone());
-                }
-                (confirmed && card.name.as_ref() == Some(name) && card.level == Some(3))
-                    .then(|| GoalFact::Desire(name.clone()))
+            DesireTarget::Named { name, .. } if !confirmed || card.name.as_ref() != Some(name) => {
+                return None;
             }
-            DesireTarget::Composition {
-                name, attributes, ..
-            } => {
-                self.worn = Some(card.clone());
-                self.recovery = false;
-                (card.name.as_ref() == Some(name)
-                    && multiset(&card.attributes) == multiset(attributes))
-                .then(|| GoalFact::Desire(name.clone()))
-            }
-            DesireTarget::Types(_) => {
-                self.worn = Some(card.clone());
-                None
-            }
-            DesireTarget::None => None,
+            DesireTarget::Composition { .. } => self.recovery = false,
+            DesireTarget::None => return None,
+            _ => {}
+        }
+        self.worn = Some(card.clone());
+        match target.receipt_match(card) {
+            Some(DesireReceipt::Complete(name)) => Some(GoalFact::Desire(name)),
+            _ => None,
         }
     }
 
@@ -1018,7 +1070,7 @@ impl S4 {
         }
         if stage == DesireStage::Offer {
             self.claim = None;
-            self.choice = None;
+            // 离开后仍可能回显原卡，保留已用的选人次数，换卡或切页时再重置。
         }
         tap(
             if stage == DesireStage::Inherit {
@@ -1334,7 +1386,7 @@ fn multiset(attributes: &[DesireKind]) -> [usize; 4] {
     counts
 }
 
-fn subtract(wanted: &[DesireKind], earlier: &[DesireKind]) -> Vec<DesireKind> {
+pub(super) fn subtract(wanted: &[DesireKind], earlier: &[DesireKind]) -> Vec<DesireKind> {
     let mut counts = multiset(earlier);
     wanted
         .iter()

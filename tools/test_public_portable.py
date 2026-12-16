@@ -15,7 +15,7 @@ def zipped(items):
 
 class PublicPortableTests(unittest.TestCase):
     def test_nested_extras_with_matching_outer_files(self):
-        for name in ("fixtures/memory32.png", "replay.png", "settings.json"):
+        for name in ("fixtures/memory32.png", "replay.png", "settings.json", "settings.html", "target_names_tw.json"):
             with self.subTest(name=name):
                 members = dict.fromkeys(build.RUNTIME_FILES, b"")
                 members[name] = b"test"

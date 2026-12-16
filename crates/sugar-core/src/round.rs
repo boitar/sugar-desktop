@@ -305,9 +305,17 @@ impl RouteChange {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PendingCodexEntry {
+    attempt: AttemptId,
+    sequence: u64,
+    slot: Option<u8>,
+    details: crate::codex_entry::CodexDetails,
+}
+
 enum FlowChange {
     Entry(Box<EntryState>),
-    Codex(Box<CodexState>),
+    Codex(Box<CodexState>, ActionTag),
     Season(Box<SeasonState>),
 }
 
@@ -315,7 +323,7 @@ impl FlowChange {
     fn restore(self, round: &mut Round) {
         match self {
             Self::Entry(state) => round.entry = *state,
-            Self::Codex(state) => round.codex = *state,
+            Self::Codex(state, _) => round.codex = *state,
             Self::Season(state) => round.season = *state,
         }
     }
@@ -339,10 +347,11 @@ pub struct Round {
     pub season: SeasonState,
     route_survey: crate::route_survey_runtime::SurveyRuntime,
     team_start: Option<(AttemptId, u64)>,
-    codex_entry_pending: Option<(AttemptId, u64, crate::codex_entry::CodexDetails)>,
+    codex_entry_pending: Option<PendingCodexEntry>,
     confirmed_entry: Option<EntrySignature>,
     next_transaction: Option<u64>,
     restart_round_on_stall: bool,
+    pub protect_qualified_on_stall: bool,
     modal_tracker: ModalTracker,
 }
 
@@ -410,6 +419,7 @@ impl Round {
             confirmed_entry: None,
             next_transaction: Some(1),
             restart_round_on_stall: false,
+            protect_qualified_on_stall: true,
             modal_tracker: ModalTracker::default(),
         }
     }
@@ -447,11 +457,7 @@ impl Round {
     }
 
     pub fn can_skip_confirmation_ocr(&self, now_ms: u64) -> bool {
-        self.modal_tracker.can_skip_confirmation_ocr(
-            now_ms,
-            &self.engine,
-            self.common.linked_page(),
-        )
+        self.modal_tracker.cause(now_ms, &self.engine).is_some()
     }
 
     fn reset_for_start(
@@ -461,10 +467,9 @@ impl Round {
         config: RoundConfig,
         goals: GoalLedger,
     ) {
-        let last_entry = self
-            .confirmed_entry
-            .unwrap_or_else(|| EntrySignature::from(&self.config));
-        let entry_changed = last_entry != EntrySignature::from(&config);
+        use crate::combat::TaskMode;
+        let from_farm = self.config.combat.mode == TaskMode::Farm;
+        let to_farm = config.combat.mode == TaskMode::Farm;
         let mut next = Self::with_engine(self.engine.restart(now_ms, engine), config, goals);
         if next.config.combat.mode == self.config.combat.mode
             && next.config.combat.strategy == self.config.combat.strategy
@@ -474,26 +479,29 @@ impl Round {
             // before Stop can still take effect on the current game board.
             next.combat.retain_unverified_input(&self.combat);
         }
-        if next.config.combat.mode != crate::combat::TaskMode::Farm
-            || self.config.combat.mode != crate::combat::TaskMode::Farm
-        {
-            // A fresh stand-alone task is not proof of an old codex or formation.
-            next.next_transaction = self.next_transaction;
-            next.restart_round_on_stall = self.restart_round_on_stall;
-            *self = next;
-            return;
-        }
-        if entry_changed || self.entry.requires_home() {
-            next.entry.require_entry_recheck();
-            next.config.apply_entered_codex(None, &mut next.goals);
-        } else {
-            next.config
-                .apply_entered_codex(self.config.entered_codex, &mut next.goals);
-            next.codex_entry_pending = self.codex_entry_pending;
-            next.confirmed_entry = self.confirmed_entry;
+        // 编队可早于 TeamEnter 核实。独立任务和尚未生效的返回都不能替换旧入口。
+        let previous = EntrySignature::from(&self.config);
+        let verified = from_farm && self.entry.navigation_verified();
+        next.confirmed_entry = verified.then_some(previous).or(self.confirmed_entry);
+        if to_farm {
+            let requested = EntrySignature::from(&next.config);
+            if (from_farm && self.entry.requires_home())
+                || next.confirmed_entry.is_some_and(|entry| entry != requested)
+            {
+                next.entry.require_entry_recheck();
+                next.config.apply_entered_codex(None, &mut next.goals);
+            } else if from_farm {
+                // 局内重启会重建导航状态，已核实的同一入口仍有效，直到确认回到主页。
+                let reuse = previous == requested
+                    && (next.confirmed_entry.is_some() || self.entry.last_business().is_none());
+                let details = self.config.entered_codex.filter(|_| reuse);
+                next.config.apply_entered_codex(details, &mut next.goals);
+                next.codex_entry_pending = self.codex_entry_pending.filter(|_| reuse);
+            }
         }
         next.next_transaction = self.next_transaction;
         next.restart_round_on_stall = self.restart_round_on_stall;
+        next.protect_qualified_on_stall = self.protect_qualified_on_stall;
         *self = next;
     }
 
@@ -609,7 +617,14 @@ impl Round {
         common: &CommonObservation,
         undo: Option<RouteChange>,
     ) {
-        self.common.record_dispatch(intent, ctx, common);
+        let recovering = self.engine.restarting_round();
+        if recovering && intent.action == crate::ActionTag::EscapeConfirm {
+            // Round recovery owns navigation until the verified escape page.
+            self.common.escape_requested = true;
+        }
+        if !(recovering && intent.action == crate::ActionTag::EscapeMenu) {
+            self.common.record_dispatch(intent, ctx, common);
+        }
         self.modal_tracker.dispatched(intent, ctx);
         self.combat.dispatched(intent);
         if self.config.combat.is_sortie() {
@@ -681,6 +696,11 @@ impl Round {
             && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput))
         {
             self.modal_tracker.delivered(id, report);
+            if report == DeliveryReport::Sent
+                && let Some(purchase) = self.modal_tracker.confirmed_purchase(id)
+            {
+                self.engine.confirm_shop_preview(purchase);
+            }
             self.combat.delivery(id, report, now_ms);
             if self.config.combat.is_sortie() {
                 self.sortie.delivery(id, report, now_ms);
@@ -690,7 +710,7 @@ impl Round {
                 self.route_survey.not_sent(id);
                 if self
                     .codex_entry_pending
-                    .is_some_and(|(attempt, _, _)| attempt == id)
+                    .is_some_and(|pending| pending.attempt == id)
                 {
                     self.codex_entry_pending = None;
                     self.entry.revoke_verified_team();
@@ -702,12 +722,16 @@ impl Round {
                 self.team_start = None;
             }
             if let Some(change) = self.flow_undo.remove(&id) {
+                let entering = matches!(change, FlowChange::Codex(_, ActionTag::CodexEnter));
                 if report == DeliveryReport::NotSent {
                     change.restore(self);
                 } else if report == DeliveryReport::Sent
                     && let FlowChange::Season(previous) = change
                 {
                     self.season.s5.boss_choice_sent(&previous.s5);
+                }
+                if entering {
+                    self.codex.enter_delivery(report);
                 }
             }
             self.rewards.delivered(
@@ -720,6 +744,12 @@ impl Round {
             if let Some(undo) = self.route_undo.remove(&id) {
                 if report == DeliveryReport::NotSent {
                     undo.restore(&mut self.routes);
+                } else if let RouteChange::Event(previous) = &undo
+                    && let Some((visit, tag)) = self.routes.events.new_confirmation_since(previous)
+                {
+                    // The old option's limit cannot verify or veto a different option.
+                    // As on the first pick, the rule still checks the actual selection.
+                    self.engine.retire_retry(visit, tag);
                 } else if matches!(undo, RouteChange::Map(_))
                     && let Some(progress) = self.routes.map.progress
                 {

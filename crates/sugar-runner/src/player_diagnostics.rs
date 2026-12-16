@@ -8,12 +8,14 @@ use std::{
 
 use serde_json::{Value, json};
 use sugar_core::{
-    ActionTag, AttemptId, BoardFingerprint, DeliveryReport, EngineStep, GoalName, InputCommand,
-    PageId, PageLoopEvidence, PageVisit, PauseReason, Recovery, RecoveryIntent, WaitReason,
-    is_interrupt_page,
+    ActionIntent, ActionTag, AttemptId, BoardFingerprint, DeliveryReport, EngineStep,
+    FrameSnapshot, GoalName, InputCommand, PageId, PageLoopEvidence, PageVisit, PauseReason,
+    Recovery, RecoveryIntent, WaitReason, is_interrupt_page,
     notice::NoticeDecision,
     round::RoundObservation,
-    route_events::{EventEvidence, EventIdentity, EventReviewIssue, EventTitle, SelectionProof},
+    route_events::{
+        EventEvidence, EventIdentity, EventReviewIssue, EventStageId, EventTitle, SelectionProof,
+    },
     route_shop::{REFRESH as SHOP_REFRESH, RefreshPrice},
     seasons::Season,
 };
@@ -52,6 +54,7 @@ pub struct DiagnosticIncident {
     pub details: Value,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct IncidentObservation<'a> {
     pub now_ms: u64,
     pub season: Season,
@@ -77,6 +80,8 @@ impl IncidentObservation<'_> {
 
 #[derive(Default)]
 pub(crate) struct IncidentTrace {
+    before: Option<(IncidentFrame, Option<BoardFingerprint>)>,
+    episode: Option<RecoveryEpisode>,
     staged: Option<StagedAction>,
     shop: Option<ShopAttempt>,
     unread_event: Option<UnreadEvent>,
@@ -86,6 +91,58 @@ pub(crate) struct IncidentTrace {
     loop_frames: Vec<IncidentFrame>,
     fallback: Option<SentFallback>,
     recent: VecDeque<(String, u64)>,
+}
+
+struct RecoveryEpisode {
+    incident: DiagnosticIncident,
+    started_ms: u64,
+    round: u64,
+    origin: Option<FrameSnapshot>,
+    failure: FrameSnapshot,
+    requested_round_restart: bool,
+    left_round: bool,
+    game_stopped: bool,
+    attempts: Vec<Value>,
+}
+
+impl RecoveryEpisode {
+    fn snapshot(&self) -> DiagnosticIncident {
+        let mut incident = self.incident.clone();
+        incident.details["recoveryAttempts"] = json!(self.attempts);
+        incident
+    }
+
+    fn step(&mut self, attempt: Value) {
+        if self.attempts.len() == 24 {
+            self.attempts.remove(0);
+            self.incident.details["recoveryAttemptsTruncated"] = json!(true);
+        }
+        self.attempts.push(attempt);
+    }
+
+    fn image(&mut self, role: &str, frame: IncidentFrame) {
+        let diagnosis = &frame.diagnosis;
+        let metadata = json!({
+            "sequence": diagnosis.frame.sequence, "pageId": diagnosis.frame.page.raw(),
+            "subtype": diagnosis.frame.subtype, "quality": format!("{:?}", diagnosis.frame.quality),
+            "proof": diagnosis.proof,
+        });
+        let index = self
+            .incident
+            .frames
+            .iter()
+            .position(|old| {
+                old.diagnosis.frame.sequence == diagnosis.frame.sequence
+                    || old.image.source_size() == frame.image.source_size()
+                        && old.image.bytes() == frame.image.bytes()
+            })
+            .unwrap_or_else(|| {
+                self.incident.frames.push(frame);
+                self.incident.frames.len() - 1
+            });
+        self.incident.details["evidenceFrames"][role] = metadata;
+        self.incident.details["evidenceFrames"][role]["index"] = json!(index);
+    }
 }
 
 struct StagedAction {
@@ -106,6 +163,8 @@ struct Fallback {
     reason: &'static str,
     fields: Vec<String>,
     ordinal: Option<usize>,
+    event_stage: Option<EventStageId>,
+    event_board: Option<BoardFingerprint>,
 }
 
 struct SentFallback {
@@ -160,6 +219,8 @@ impl Fallback {
                     },
                     fields,
                     ordinal: view.fallback_ordinal,
+                    event_stage: event.stage.clone(),
+                    event_board: event.board,
                 })
             }
             (PageId::Notice | PageId::ItemReceipt, ActionTag::CloseNotice)
@@ -176,6 +237,8 @@ impl Fallback {
                     reason: "到账回执超时，已关闭通知继续",
                     fields: vec!["到账回执".into()],
                     ordinal: None,
+                    event_stage: None,
+                    event_board: None,
                 })
             }
             _ => None,
@@ -371,13 +434,24 @@ impl EventSamples {
         self.pending = None;
         self.seen.insert(key);
         let (sample, title) = kind.label();
+        // The decision precedes the delivery report. A choice here is neither
+        // an idle wait nor evidence that the game has advanced.
+        let (outcome, label, suffix) = match view.step {
+            EngineStep::Act(intent) if intent.action == ActionTag::EventChoice => {
+                ("selecting", "选择时采样", ":selecting")
+            }
+            _ => ("waiting", "仍在等待", ""),
+        };
         Some(DiagnosticIncident {
-            key: format!("{:?}:eventSample:{sample}:{scene:016x}", view.season),
-            title: format!("{title} · 仍在等待"),
+            key: format!(
+                "{:?}:eventSample:{sample}:{scene:016x}{suffix}",
+                view.season
+            ),
+            title: format!("{title} · {label}"),
             frames: vec![view.shot()],
             details: json!({
                 "kind": "eventSample",
-                "outcome": "waiting",
+                "outcome": outcome,
                 "sample": sample,
                 "title": event.name.as_ref().or_else(|| review.and_then(|read| read.title.as_ref())),
                 "stage": event.stage.as_ref().map(|stage| stage.as_str()),
@@ -399,11 +473,250 @@ struct FailedAction {
 }
 
 impl IncidentTrace {
+    pub(crate) fn remember(&mut self, view: &IncidentObservation<'_>) {
+        let frame = view.diagnosis.frame;
+        if self.episode.is_none()
+            && confirmed_business_frame(view)
+            && (!matches!(view.step, EngineStep::Act(intent) if recovery_input(intent, false))
+                && !matches!(
+                    view.step,
+                    EngineStep::HoldForUser(_) | EngineStep::Recover(_)
+                ))
+            && !frame.flags.startup_season_observation
+        {
+            let board = if frame.page == PageId::Event {
+                verified_event_board(&view.rules.route.event)
+            } else {
+                None
+            };
+            self.before = Some((view.shot(), board));
+        }
+    }
+
+    pub(crate) fn intervention(
+        &mut self,
+        now_ms: u64,
+        round: u64,
+        frame: FrameSnapshot,
+        picture: Option<IncidentFrame>,
+        missing: Option<&str>,
+        mut incident: DiagnosticIncident,
+    ) -> Option<DiagnosticIncident> {
+        if self.episode.is_some() {
+            return None;
+        }
+        incident.key = format!("intervention:{}", frame.sequence);
+        incident.details["recoveryEpisode"] = json!(true);
+        incident.details["recoveryOutcome"] = json!("unknown");
+        incident.details["startedMs"] = json!(now_ms);
+        incident.details["round"] = json!(round);
+        let before = incident
+            .frames
+            .first()
+            .filter(|shot| shot.diagnosis.frame.sequence < frame.sequence)
+            .cloned()
+            .or_else(|| self.before.as_ref().map(|(image, _)| image.clone()));
+        let origin = before.as_ref().map(|shot| {
+            let mut frame = shot.diagnosis.frame;
+            if frame.page == PageId::Event {
+                // The observer supplies the catalog board in rule evidence.
+                // Round attaches it to its own copy of the frame.
+                frame.board = self
+                    .before
+                    .as_ref()
+                    .filter(|(prior, _)| prior.diagnosis.frame.sequence == frame.sequence)
+                    .and_then(|(_, board)| *board);
+            }
+            frame
+        });
+        let captured_frames = std::mem::take(&mut incident.frames);
+        let mut episode = RecoveryEpisode {
+            incident,
+            started_ms: now_ms,
+            round,
+            origin,
+            failure: frame,
+            requested_round_restart: false,
+            left_round: false,
+            game_stopped: false,
+            attempts: Vec::new(),
+        };
+        if let Some(before) = before {
+            episode.image("before", before);
+        } else {
+            episode.incident.details["evidenceFrames"]["before"] =
+                json!({"missing": "noConfirmedBusinessFrame", "atMs": now_ms});
+        }
+        // The source may already have captured a modal between the two business
+        // frames. Leave one slot free for the eventual verified result.
+        if captured_frames.len() >= 3 {
+            let middle = &captured_frames[1];
+            let role = if episode.incident.details["kind"] == "repeatedPageLoop" {
+                "loopOtherSide"
+            } else {
+                "intermediate"
+            };
+            episode.image(role, middle.clone());
+        }
+        if let Some(picture) = picture {
+            episode.image("failure", picture);
+        } else {
+            episode.incident.details["evidenceFrames"]["failure"] =
+                json!({"missing": missing, "atMs": now_ms, "sequence": frame.sequence});
+        }
+        episode.incident.details["evidenceFrames"]["after"] =
+            json!({"missing": "progressNotObserved", "atMs": now_ms});
+        let snapshot = episode.snapshot();
+        self.episode = Some(episode);
+        Some(snapshot)
+    }
+
+    pub(crate) fn intervention_step(&mut self, now_ms: u64, step: &EngineStep, escaping: bool) {
+        if let Some(episode) = &mut self.episode {
+            episode.requested_round_restart |= escaping;
+            match step {
+                EngineStep::Act(intent) if recovery_input(intent, escaping) => {
+                    episode.step(json!({"atMs": now_ms, "attemptId": intent.attempt.0,
+                        "action": format!("{:?}", intent.action), "input": format!("{:?}", intent.input),
+                        "pageVisit": intent.visit.0}));
+                }
+                EngineStep::Recover(RecoveryIntent {
+                    reason,
+                    ticket: Some(ticket),
+                }) => {
+                    episode.step(json!({"atMs": now_ms, "ticket": ticket.0, "reason": format!("{reason:?}")}));
+                }
+                EngineStep::Recover(RecoveryIntent {
+                    reason: reason @ (Recovery::ClearRecognition | Recovery::RecheckFrame),
+                    ticket: None,
+                }) => {
+                    episode.step(json!({"atMs": now_ms, "reason": format!("{reason:?}")}));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn host_result(
+        &mut self,
+        now_ms: u64,
+        ticket: AttemptId,
+        launched: bool,
+        closed: bool,
+        retry: bool,
+        available: bool,
+    ) -> Option<DiagnosticIncident> {
+        let episode = self.episode.as_mut()?;
+        episode.game_stopped |= closed || launched;
+        episode.step(
+            json!({"atMs": now_ms, "ticket": ticket.0, "launchReported": launched,
+            "gameClosed": closed, "retryScheduled": retry, "handlerAvailable": available}),
+        );
+        let mut record = episode.snapshot();
+        record.details["hostResultUpdate"] = json!(true);
+        Some(record)
+    }
+
+    pub(crate) fn progress(
+        &mut self,
+        view: &IncidentObservation<'_>,
+        round: u64,
+        escaping: bool,
+        evacuated: bool,
+    ) -> Option<DiagnosticIncident> {
+        let episode = self.episode.as_mut()?;
+        episode.left_round |= episode.requested_round_restart && evacuated;
+        let frame = view.diagnosis.frame;
+        let receipt =
+            view.confirmed && frame.is_complete() && matches!(view.step, EngineStep::Collected(_));
+        if escaping
+            || !(confirmed_business_frame(view) || receipt)
+            || frame.sequence <= episode.failure.sequence
+            || matches!(
+                view.step,
+                EngineStep::HoldForUser(_) | EngineStep::Recover(_)
+            )
+            || matches!(view.step, EngineStep::Act(intent) if recovery_input(intent, escaping))
+        {
+            return None;
+        }
+        let outcome = if episode.game_stopped || episode.left_round {
+            // A launch acknowledgement, home, or combat animation alone does not
+            // prove the task resumed. The ledger advances after verified team entry.
+            if episode.round == round || !frame.indicates_run() {
+                return None;
+            }
+            if episode.game_stopped {
+                "gameRestarted"
+            } else {
+                "roundRestarted"
+            }
+        } else {
+            let origin = episode.origin.unwrap_or(episode.failure);
+            let changed_page = if episode.incident.details["kind"] == "repeatedPageLoop" {
+                episode.incident.details["pages"]
+                    .as_array()
+                    .is_some_and(|pages| {
+                        !pages
+                            .iter()
+                            .any(|page| page.as_u64() == Some(u64::from(frame.page.raw())))
+                    })
+            } else {
+                origin.page != PageId::Unknown && origin.page != frame.page
+            };
+            let changed_event = frame.page == PageId::Event
+                && origin.page == frame.page
+                && changed(verified_event_board(&view.rules.route.event), origin.board);
+            if !(receipt || frame.indicates_run() && (changed_page || changed_event)) {
+                return None;
+            }
+            if episode.round != round {
+                return self.finish_episode(view.now_ms, "unknown", Some("roundChanged"), None);
+            }
+            "resumedOriginalRound"
+        };
+        self.finish_episode(view.now_ms, outcome, None, Some(view.shot()))
+    }
+
+    pub(crate) fn finish_episode(
+        &mut self,
+        now_ms: u64,
+        outcome: &str,
+        reason: Option<&str>,
+        after: Option<IncidentFrame>,
+    ) -> Option<DiagnosticIncident> {
+        let mut episode = self.episode.take()?;
+        episode.incident.details["recoveryOutcome"] = json!(outcome);
+        episode.incident.details["finishedMs"] = json!(now_ms);
+        episode.incident.details["elapsedMs"] = json!(now_ms.saturating_sub(episode.started_ms));
+        if let Some(reason) = reason {
+            episode.incident.details["endReason"] = json!(reason);
+        }
+        if let Some(after) = after {
+            episode.image("after", after);
+        } else {
+            episode.incident.details["evidenceFrames"]["after"] =
+                json!({"missing": reason.unwrap_or("progressNotObserved"), "atMs": now_ms});
+        }
+        Some(episode.snapshot())
+    }
+
+    pub(crate) fn intervening(&self) -> bool {
+        self.episode.is_some()
+    }
+
+    pub(crate) fn known_round(&self) -> bool {
+        self.before
+            .as_ref()
+            .is_some_and(|(shot, _)| shot.diagnosis.frame.indicates_run())
+    }
+
     pub(crate) fn clear(&mut self) {
         // Recovery and manual controls drop the images and in-flight actions.
         // Keep only the bounded key cooldown while this runner is connected.
         *self = Self {
             recent: std::mem::take(&mut self.recent),
+            episode: self.episode.take(),
             ..Self::default()
         };
     }
@@ -467,6 +780,7 @@ impl IncidentTrace {
             details: json!({
                 "kind": "repeatedPageLoop",
                 "outcome": "blocked",
+                "pages": evidence.pages.map(PageId::raw),
                 "priorSequences": evidence.prior_sequences,
                 "currentSequence": evidence.current_sequence,
                 "savedSequences": frames.iter().map(|frame| frame.diagnosis.frame.sequence).collect::<Vec<_>>(),
@@ -480,31 +794,24 @@ impl IncidentTrace {
         // Unknown frames never pass is_complete(). Only a real, ticketed recovery
         // is evidence of a stall, not a recheck, countdown, or cache reset.
         if let EngineStep::Recover(RecoveryIntent {
-            reason: reason @ (Recovery::Watchdog | Recovery::StaticUnknown),
+            reason,
             ticket: Some(ticket),
         }) = view.step
         {
             self.fallback = None;
-            // A prior OCR sample is not a recovery record. Deduplicate only
-            // against actual recoveries, never suppress the first ticket.
-            if frame.page == PageId::Login {
-                return None;
-            }
             let key = format!(
                 "{:?}:recoveryRequested:{}:{:?}:{reason:?}",
                 view.season,
                 frame.page.raw(),
                 frame.subtype
             );
-            return self
-                .first_report(&key, view.now_ms)
-                .then(|| DiagnosticIncident {
-                    key,
-                    title: "卡点已请求自动恢复".into(),
-                    frames: vec![view.shot()],
-                    details: json!({"kind":"recoveryRequested", "outcome":"blocked", "reason":format!("{reason:?}"),
+            return Some(DiagnosticIncident {
+                key,
+                title: "卡点已请求自动恢复".into(),
+                frames: vec![view.shot()],
+                details: json!({"kind":"recoveryRequested", "outcome":"blocked", "reason":format!("{reason:?}"),
                     "ticket":ticket.0, "fromPageId":frame.page.raw(), "sequence":frame.sequence}),
-                });
+            });
         }
         // Engine::hold clears the active page. The decision still belongs to
         // this exact capture, including when a debug hold was caused by an unread frame.
@@ -545,11 +852,28 @@ impl IncidentTrace {
             self.fallback = None;
             return None;
         }
-        if before.page == after.page
-            || after.sequence <= before.sequence
-            || is_interrupt_page(after.page)
-        {
+        if after.sequence <= before.sequence || is_interrupt_page(after.page) {
             return None;
+        }
+        if before.page == after.page {
+            // Event confirmation can replace all options without leaving page 20.
+            // The catalog board identifies the stage and option IDs, not pixels.
+            let event = &view.rules.route.event;
+            if after.page != PageId::Event
+                || !matches!(
+                    pending.action,
+                    ActionTag::EventConfirm | ActionTag::EventFallbackConfirm
+                )
+                || event.identity != EventIdentity::Verified
+                || event.partial
+                || event.title_folded
+                || event.title == EventTitle::Collapsed
+                || event.selected == SelectionProof::Selected
+                || !(changed(event.stage.as_ref(), pending.cause.event_stage.as_ref())
+                    || changed(event.board, pending.cause.event_board))
+            {
+                return None;
+            }
         }
         let pending = self.fallback.take()?;
         if !self.first_report(&pending.cause.key, view.now_ms) {
@@ -672,6 +996,8 @@ impl IncidentTrace {
                 | PauseReason::SortieComplete
                 | PauseReason::BattleComplete
                 | PauseReason::OctopusTargetFound
+                | PauseReason::QualifiedCollapse
+                | PauseReason::S3Qualified
                 | PauseReason::S5QualifiedFinalShop => return None,
                 PauseReason::CrystalSpendGuard | PauseReason::CrystalSpendGuardBlocked => {
                     "crystalGuard"
@@ -679,7 +1005,9 @@ impl IncidentTrace {
                 PauseReason::UnknownInDebug => "unrecognized",
                 PauseReason::StalledInDebug => "stalled",
                 PauseReason::ActionNeedsUser => "actionNeedsUser",
+                PauseReason::CodexSlotBlocked(_) => "codexSlotBlocked",
                 PauseReason::RecoveryExhausted => "recoveryExhausted",
+                PauseReason::QualifiedStall => "qualifiedStall",
                 PauseReason::CounterExhausted => "counterExhausted",
                 PauseReason::BattleTakeover => "battleTakeover",
             };
@@ -778,6 +1106,15 @@ impl IncidentTrace {
         report: DeliveryReport,
         rejection: Option<&InputRejection>,
     ) -> Option<DiagnosticIncident> {
+        if let Some(episode) = &mut self.episode
+            && let Some(attempt) = episode
+                .attempts
+                .iter_mut()
+                .rev()
+                .find(|attempt| attempt["attemptId"].as_u64() == Some(id.0))
+        {
+            attempt["delivery"] = json!(format!("{report:?}"));
+        }
         let mut action = self.staged.take().filter(|staged| staged.id == id)?;
         if matches!(rejection, Some(InputRejection::ForeignForeground)) {
             self.clear();
@@ -825,7 +1162,8 @@ impl IncidentTrace {
             ) {
                 pending.action = action.tag;
                 pending.attempt = action.id;
-            } else {
+            } else if action.tag != ActionTag::EventTitleReveal {
+                // Expanding a folded title only exposes the next board for comparison.
                 self.fallback = None;
             }
         }
@@ -890,21 +1228,36 @@ impl IncidentTrace {
             }
         }
     }
+}
 
-    pub(crate) fn recovery_failed(
-        season: Season,
-        reason: Recovery,
-        retry_scheduled: bool,
-        frame: Option<IncidentFrame>,
-    ) -> DiagnosticIncident {
-        let page = frame.as_ref().map(|shot| shot.diagnosis.frame.page.raw());
-        DiagnosticIncident {
-            key: format!("{season:?}:recoveryFailed:{reason:?}"),
-            title: "自动恢复失败".into(),
-            frames: frame.into_iter().collect(),
-            details: json!({"outcome":"blocked", "reason": format!("{reason:?}"), "retryScheduled": retry_scheduled, "lastRecognizedPageId": page}),
-        }
+fn confirmed_business_frame(view: &IncidentObservation<'_>) -> bool {
+    let frame = view.diagnosis.frame;
+    view.confirmed
+        && frame.is_complete()
+        && !is_interrupt_page(frame.page)
+        && !matches!(frame.page, PageId::Login | PageId::Escape)
+        && !frame.flags.network_retry
+        && !frame.flags.blank_flash
+        && !frame.flags.startup_season_observation
+}
+
+fn verified_event_board(event: &EventEvidence) -> Option<BoardFingerprint> {
+    if event.identity == EventIdentity::Verified && !event.partial {
+        event.board
+    } else {
+        None
     }
+}
+
+pub(crate) fn recovery_input(intent: &ActionIntent, escaping: bool) -> bool {
+    matches!(
+        intent.action,
+        ActionTag::UnknownSafeTap | ActionTag::RecoveryBack
+    ) || escaping
+        && matches!(
+            intent.action,
+            ActionTag::EscapeMenu | ActionTag::EscapeConfirm
+        )
 }
 
 fn repeated(

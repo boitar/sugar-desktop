@@ -1,4 +1,5 @@
 //! Supplemental S1/S4/S5 visual evidence built from the pinned resources.
+use crate::glyph::fingerprint;
 use crate::item_ocr::ItemReader;
 use crate::m3_evidence::{desire_card_name, match_highlight};
 use crate::{
@@ -6,10 +7,9 @@ use crate::{
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
 use sugar_assets::{Asset, Desire};
 use sugar_core::{
-    BoardFingerprint, PageId,
+    PageId,
     route_handlers::RouteObservation,
     season_s1::{ExpandedBoard, Terrain},
     season_s4::{DesireCard, DesireKind, DesireRefresh, DesireStage, S4Evidence},
@@ -90,7 +90,7 @@ impl Recognizer<'_> {
                 break;
             }
         }
-        if page == Some(PageId::BossChoice) {
+        if config.season == Some(5) && page == Some(PageId::BossChoice) {
             evidence.s5.boss_ready = result
                 .frame
                 .markers
@@ -161,7 +161,8 @@ impl Recognizer<'_> {
                             })
                     })
                     .collect();
-                if stage.as_str() == "uk_403_s01_99a"
+                if config.season == Some(4)
+                    && stage.as_str() == "uk_403_s01_99a"
                     && route
                         .event
                         .options
@@ -196,27 +197,28 @@ impl Recognizer<'_> {
                     );
                 }
             }
-            if let Some(kind) = route.event.reflected_desire {
-                evidence.s4.reflected = Some(kind);
-            } else if let Some(Asset::Desire(data)) =
-                self.rule_assets().entries.get("desire_data.json")
-                && result.frame.subtype == Some(3)
-                && glyph_name(pixels, area(18, 142, 50, 50), &data.event_badge, title_ink)
-                    == Some("reflected")
-            {
-                evidence.s4.reflected =
-                    glyph_name(pixels, area(334, 589, 45, 27), &data.types, blue)
-                        .and_then(DesireKind::from_catalog);
-            }
-            let child = &self.rule_assets().private().s5_child_event;
-            if let Some(labels) = child.get(locale)
-                && let Some(box_) = child.get("titleBox").and_then(rect_from_json)
-                && glyph_score(pixels, box_, &labels["title"], title_ink)
-                    .is_some_and(|score| score >= 0.97)
-            {
-                evidence.s5.child_title = true;
-                evidence.s5.child_badge =
-                    child
+            if config.season == Some(4) {
+                if let Some(kind) = route.event.reflected_desire {
+                    evidence.s4.reflected = Some(kind);
+                } else if let Some(Asset::Desire(data)) =
+                    self.rule_assets().entries.get("desire_data.json")
+                    && result.frame.subtype == Some(3)
+                    && glyph_name(pixels, area(18, 142, 50, 50), &data.event_badge, title_ink)
+                        == Some("reflected")
+                {
+                    evidence.s4.reflected =
+                        glyph_name(pixels, area(334, 589, 45, 27), &data.types, blue)
+                            .and_then(DesireKind::from_catalog);
+                }
+            } else if config.season == Some(5) {
+                let child = &self.rule_assets().private().s5_child_event;
+                if let Some(labels) = child.get(locale)
+                    && let Some(box_) = child.get("titleBox").and_then(rect_from_json)
+                    && glyph_score(pixels, box_, &labels["title"], title_ink)
+                        .is_some_and(|score| score >= 0.97)
+                {
+                    evidence.s5.child_title = true;
+                    evidence.s5.child_badge = child
                         .get("badge")
                         .and_then(Value::as_array)
                         .is_some_and(|rows| {
@@ -228,43 +230,48 @@ impl Recognizer<'_> {
                                 .collect::<Vec<_>>();
                             points.len() == rows.len() && mask(pixels, &points, 150)
                         });
-                if let Some(layout @ (2 | 3)) = result.frame.subtype {
-                    let start = if layout == 2 { 668 } else { 501 };
-                    evidence.s5.child_heal = [0, -45].into_iter().any(|shift| {
-                        glyph_score(
-                            pixels,
-                            area(start, 556 + shift, 285, 33),
-                            &labels["heal"],
-                            |rgb| min(rgb) >= 140 && max(rgb) - min(rgb) < 35,
-                        )
-                        .is_some_and(|score| score >= 0.97)
-                    });
-                    evidence.s5.child_option_available = route
-                        .event
-                        .options
-                        .get(1)
-                        .is_some_and(|option| option.available == Some(true))
-                        || route
+                    if let Some(layout @ (2 | 3)) = result.frame.subtype {
+                        let start = if layout == 2 { 668 } else { 501 };
+                        evidence.s5.child_heal = [0, -45].into_iter().any(|shift| {
+                            glyph_score(
+                                pixels,
+                                area(start, 556 + shift, 285, 33),
+                                &labels["heal"],
+                                |rgb| min(rgb) >= 140 && max(rgb) - min(rgb) < 35,
+                            )
+                            .is_some_and(|score| score >= 0.97)
+                        });
+                        evidence.s5.child_option_available = route
                             .event
-                            .fallback_panels
+                            .options
                             .get(1)
-                            .is_some_and(|panel| panel.available);
+                            .is_some_and(|option| option.available == Some(true))
+                            || route
+                                .event
+                                .fallback_panels
+                                .get(1)
+                                .is_some_and(|panel| panel.available);
+                    }
                 }
+                let mut eval = self.rule_eval(pixels, config);
+                evidence.s5.workshop_event =
+                    eval.text_probe("判据_未知区事件").as_deref() == Some("记忆工坊");
             }
-            let mut eval = self.rule_eval(pixels, config);
-            evidence.s5.workshop_event =
-                eval.text_probe("判据_未知区事件").as_deref() == Some("记忆工坊");
         }
-        if matches!(
-            page,
-            Some(PageId::DesireReward | PageId::Unknown | PageId::Notice | PageId::CardRecipient)
-        ) && let Some(Asset::Desire(data)) = self.rule_assets().entries.get("desire_data.json")
+        if config.season == Some(4)
+            && matches!(
+                page,
+                Some(
+                    PageId::DesireReward | PageId::Unknown | PageId::Notice | PageId::CardRecipient
+                )
+            )
+            && let Some(Asset::Desire(data)) = self.rule_assets().entries.get("desire_data.json")
         {
             for candidate in [
                 pixels,
                 image.view(pixels.rotation.other(), pixels.exclusion),
             ] {
-                let mut view = read_desire(candidate, data, locale, items);
+                let mut view = read_desire(candidate, data, items);
                 let verified = match view.stage {
                     Some(DesireStage::Offer) => {
                         view.skip_ready
@@ -465,17 +472,44 @@ fn linked(white: &impl Fn(i32, i32) -> bool, x: i32, y: i32, target: i32) -> boo
 }
 
 pub(crate) fn desire_actor_available(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
-    pixels
-        .absolute(560, 161 + actor * 160)
-        .map(|[r, g, b]| r >= 190 && g >= 95 && r.saturating_sub(b) >= 65)
+    for x in [561, 560] {
+        let [r, g, b] = pixels.absolute(x, 161 + actor * 160)?;
+        if r >= 190 && g >= 95 && r.saturating_sub(b) >= 65 {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
-fn read_desire(
-    pixels: Pixels<'_>,
-    data: &Desire,
-    locale: &str,
-    items: Option<ItemReader<'_>>,
-) -> S4Evidence {
+fn desire_actor_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
+    let y = actor * 160;
+    let gold = |[r, g, b]: [u8; 3]| r >= 215 && g >= 195 && r.saturating_sub(b) >= 35;
+    for dx in [0, 1, -1, 2] {
+        let left = pixels.absolute(544 + dx, 163 + y)?;
+        let right = pixels.absolute(1150 + dx, 215 + y)?;
+        if gold(left) && gold(right) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn manifest_highlighted(pixels: Pixels<'_>, slot: i32) -> Option<bool> {
+    let dx = 350 * slot;
+    for dy in [0, -1, 1] {
+        let mut matched = true;
+        for (x, y) in [(272, 128), (272, 551), (340, 128), (340, 551)] {
+            let [r, g, b] = pixels.absolute(x + dx, y + dy)?;
+            matched &= r >= 170 && g >= 90 && b <= 65;
+        }
+        if matched {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+fn read_desire(pixels: Pixels<'_>, data: &Desire, items: Option<ItemReader<'_>>) -> S4Evidence {
     let captions = [
         (DesireStage::Manifest, "manifest", area(570, 72, 140, 25)),
         (DesireStage::Inherit, "inherit", area(511, 91, 260, 28)),
@@ -502,7 +536,7 @@ fn read_desire(
             .iter()
             .all(|sample| sample.is_some_and(|c| c.into_iter().all(|v| v >= skip_min))),
         skip_obscured: skip.iter().any(Option::is_none),
-        confirm_ready: confirm_ready(pixels),
+        confirm_ready: crate::flash::confirm(pixels),
         ..S4Evidence::default()
     };
     match stage {
@@ -516,15 +550,9 @@ fn read_desire(
                             .is_some_and(|c| c.into_iter().all(|v| v >= 230))
                     });
             evidence.cards[0] = read_card(pixels, data, DesireStage::Offer, 0, items);
-            evidence.refresh[0] = refresh(pixels, data, 0, false, locale, evidence.skip_ready);
+            evidence.refresh[0] = refresh(pixels, data, 0, false, evidence.skip_ready);
             for index in 0..3 {
-                let shift = index as i32 * 160;
-                let selected =
-                    |[r, g, b]: [u8; 3]| r >= 215 && g >= 195 && r.saturating_sub(b) >= 35;
-                evidence.actor_selected[index] = pixels
-                    .absolute(544, 163 + shift)
-                    .zip(pixels.absolute(1150, 215 + shift))
-                    .map(|(a, b)| selected(a) && selected(b));
+                evidence.actor_selected[index] = desire_actor_selected(pixels, index as i32);
                 evidence.actor_available[index] = desire_actor_available(pixels, index as i32);
             }
         }
@@ -532,17 +560,8 @@ fn read_desire(
             for index in 0..3 {
                 evidence.cards[index] =
                     read_card(pixels, data, DesireStage::Manifest, index, items);
-                evidence.refresh[index] =
-                    refresh(pixels, data, index, true, locale, evidence.skip_ready);
-                let dx = 350 * index as i32;
-                let sample = [(272, 128), (272, 551), (340, 128), (340, 551)]
-                    .map(|(x, y)| pixels.absolute(x + dx, y));
-                evidence.highlighted[index] = (!sample.iter().any(Option::is_none)).then(|| {
-                    sample
-                        .into_iter()
-                        .flatten()
-                        .all(|[r, g, b]| r >= 170 && g >= 90 && b <= 65)
-                });
+                evidence.refresh[index] = refresh(pixels, data, index, true, evidence.skip_ready);
+                evidence.highlighted[index] = manifest_highlighted(pixels, index as i32);
             }
         }
         Some(DesireStage::Inherit) => {
@@ -834,27 +853,13 @@ fn refresh(
     data: &Desire,
     index: usize,
     manifest: bool,
-    locale: &str,
     skip_ready: bool,
 ) -> DesireRefresh {
     let dx = 350 * index as i32;
-    let tw = locale == "zh-TW";
     let (count, suffix, disabled, enabled) = if manifest {
-        let count = if tw {
-            area(381 + dx, 568, 18, 24)
-        } else {
-            area(397 + dx, 568, 15, 24)
-        };
-        let suffix = if tw {
-            area(399 + dx, 568, 35, 24)
-        } else {
-            area(411 + dx, 568, 23, 24)
-        };
-        let points = if tw {
-            [(409, 575), (407, 582), (427, 578), (423, 586)]
-        } else {
-            [(402, 581), (405, 586), (415, 579), (427, 575)]
-        };
+        let count = area(397 + dx, 568, 15, 24);
+        let suffix = area(411 + dx, 568, 23, 24);
+        let points = [(402, 581), (405, 586), (415, 579), (427, 575)];
         let light = [(173, 576), (182, 570), (192, 580), (181, 590)]
             .into_iter()
             .map(|(x, y)| pixels.absolute(x + dx, y).map(min))
@@ -870,16 +875,8 @@ fn refresh(
             enabled,
         )
     } else {
-        let count = if tw {
-            area(710, 658, 21, 26)
-        } else {
-            area(727, 660, 16, 23)
-        };
-        let suffix = if tw {
-            area(732, 658, 34, 26)
-        } else {
-            area(742, 660, 25, 23)
-        };
+        let count = area(727, 660, 16, 23);
+        let suffix = area(742, 660, 25, 23);
         let enabled = [643, 688, 696]
             .into_iter()
             .map(|y| pixels.absolute(676, y))
@@ -931,15 +928,6 @@ fn disabled(
         disabled &= min(rgb) >= low && max(rgb) <= high && max(rgb) - min(rgb) <= spread;
     }
     Some(disabled)
-}
-
-fn confirm_ready(pixels: Pixels<'_>) -> Option<bool> {
-    let mut hits = 0;
-    for (x, y) in [(1050, 650), (1248, 650), (1050, 690), (1248, 690)] {
-        let [r, g, b] = pixels.absolute(x, y)?;
-        hits += usize::from(r > 190 && (75..=190).contains(&g) && b < 100);
-    }
-    Some(hits >= 3)
 }
 
 fn area(x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -1011,19 +999,6 @@ pub(crate) fn glyph_name<'a>(
             .is_none_or(|(_, runner)| score - runner >= 0.02))
     .then_some(name)
 }
-fn fingerprint(
-    pixels: Pixels<'_>,
-    rect: Rect,
-    ink: impl Fn([u8; 3]) -> bool,
-) -> Option<BoardFingerprint> {
-    let glyph = Glyph::sample(pixels, rect, ink)?;
-    if glyph.ink_count() < 20 {
-        return None;
-    }
-    let mut hash = DefaultHasher::new();
-    (glyph.w, glyph.h, glyph.bits()).hash(&mut hash);
-    Some(BoardFingerprint(hash.finish()))
-}
 fn mask(pixels: Pixels<'_>, points: &[(i32, i32, i32)], cut: u8) -> bool {
     let points = points
         .iter()
@@ -1035,4 +1010,66 @@ fn mask(pixels: Pixels<'_>, points: &[(i32, i32, i32)], cut: u8) -> bool {
         })
         .collect::<Vec<_>>();
     !points.is_empty() && pixels.mask(&points, cut, 0, 0, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FRAME_BYTES, Rotation};
+
+    fn frame(points: &[(usize, usize)]) -> RgbaFrame {
+        let mut rgba = vec![0; FRAME_BYTES];
+        for &(x, y) in points {
+            let i = (y * 1280 + x) * 4;
+            rgba[i..i + 3].copy_from_slice(&[230, 210, 45]);
+        }
+        RgbaFrame::new(rgba).unwrap()
+    }
+
+    #[test]
+    fn s44_manifest_requires_all_four_samples_on_one_vertical_shift() {
+        for slot in 0..3 {
+            let x = 272 + slot * 350;
+            for (top, bottom, expected) in [
+                (128, 551, true),
+                (127, 550, true),
+                (129, 552, true),
+                (127, 552, false),
+            ] {
+                let image = frame(&[(x, top), (x, bottom), (x + 68, top), (x + 68, bottom)]);
+                let pixels = image.view(Rotation::Normal, None);
+                assert_eq!(manifest_highlighted(pixels, slot as i32), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn r04_desire_availability_accepts_either_icon_point_but_not_neighboring_art() {
+        let image = frame(&[(560, 161), (561, 321), (559, 481), (562, 481)]);
+        let pixels = image.view(Rotation::Normal, None);
+        assert_eq!(desire_actor_available(pixels, 0), Some(true));
+        assert_eq!(desire_actor_available(pixels, 1), Some(true));
+        assert_eq!(desire_actor_available(pixels, 2), Some(false));
+
+        let masked = image.view(
+            Rotation::Normal,
+            Some(Rect {
+                x: 561,
+                y: 161,
+                w: 1,
+                h: 1,
+            }),
+        );
+        assert_eq!(desire_actor_available(masked, 0), None);
+    }
+
+    #[test]
+    fn s42_actor_border_requires_both_sides_at_the_same_offset() {
+        for (left, right, expected) in [(545, 1151, true), (544, 1151, false), (546, 1149, false)] {
+            let image = frame(&[(left, 323), (right, 375)]);
+            let pixels = image.view(Rotation::Normal, None);
+            assert_eq!(desire_actor_selected(pixels, 1), Some(expected));
+            assert_eq!(desire_actor_selected(pixels, 0), Some(false));
+        }
+    }
 }

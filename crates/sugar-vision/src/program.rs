@@ -356,18 +356,31 @@ impl<'a> Eval<'a> {
     }
 
     pub fn text_probe(&mut self, name: &str) -> Option<String> {
-        self.text_probe_args(name, &[])
-    }
-
-    pub(crate) fn text_probe_args(&mut self, name: &str, args: &[i32]) -> Option<String> {
-        let args = args
-            .iter()
-            .map(|v| Datum::Number(f64::from(*v)))
-            .collect::<Vec<_>>();
-        match self.call(name, &args) {
+        match self.call(name, &[]) {
             Datum::Text(text) => Some(text),
             _ => None,
         }
+    }
+
+    // The shipped fate predicates are ten local art samples per title. One
+    // unique match is sufficient. Partial or ambiguous art falls back to text.
+    pub(crate) fn destiny_art(&self, x: i32) -> Option<&str> {
+        let mut matches = self
+            .program
+            .predicates
+            .iter()
+            .filter_map(|(key, (points, _))| {
+                let title = key.strip_suffix("命运判据")?;
+                let search = Search {
+                    dx: 1.0,
+                    dy: 1.0,
+                    rate: 0.9,
+                    precision: self.program.high,
+                };
+                self.pixels.group(points, 640, x, search)?.then_some(title)
+            });
+        let title = matches.next()?;
+        matches.next().is_none().then_some(title)
     }
 
     pub fn numeric_probe(&mut self, name: &str, args: &[i32]) -> Option<f64> {
@@ -446,11 +459,7 @@ impl<'a> Eval<'a> {
 
     fn group(&mut self, name: &str, precision: f64) -> Option<bool> {
         let name = if name == "选赠面具卡牌界面颜色" {
-            if self.config.region == 1 {
-                "_TW"
-            } else {
-                "_CN"
-            }
+            "_CN"
         } else {
             name
         };

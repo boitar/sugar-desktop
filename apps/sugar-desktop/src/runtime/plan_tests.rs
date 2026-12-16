@@ -245,6 +245,7 @@ async fn a07_invalid_farm_limit_only_blocks_farm_start() {
             // Desktop normalizes old c25 values to full flow on read. Keep the
             // original file to verify that changing tasks does not migrate it.
             draft["values"]["c25"] = json!(2);
+            draft["runOptions"]["collectionMode"] = json!(true);
             fs::create_dir_all(&home).unwrap();
             fs::write(
                 home.join("settings.json"),
@@ -263,6 +264,8 @@ async fn a07_invalid_farm_limit_only_blocks_farm_start() {
         )
         .unwrap();
         assert!(prepared.goals.full_flow());
+        assert!(!prepared.rules.season.collecting);
+        assert_eq!(local.active(&assets).unwrap().run().collection_mode, legacy);
         assert_eq!(
             prepared.goals.configured_goals().count(),
             usize::from(card_enabled)

@@ -35,7 +35,6 @@ fn replay() -> (PathBuf, LiveObserver<LocalOcr>, Round) {
             locale: Some("zh-CN".into()),
             season: Some(5),
             farming_mode: true,
-            ..Config::default()
         },
         None,
     )

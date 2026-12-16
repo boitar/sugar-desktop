@@ -13,12 +13,13 @@ macro_rules! choice {
     };
 }
 
-choice!(
-    Locale,
+// Keep the old settings field readable. All saved profiles use the national client.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum Locale {
+    #[default]
+    #[serde(rename = "zh-CN", alias = "zh-TW")]
     Simplified,
-    Simplified = "zh-CN",
-    Traditional = "zh-TW"
-);
+}
 choice!(
     OpeningEvent,
     Auto,
@@ -133,10 +134,7 @@ impl DesireType {
 }
 impl Locale {
     pub fn code(self) -> &'static str {
-        match self {
-            Self::Simplified => "zh-CN",
-            Self::Traditional => "zh-TW",
-        }
+        "zh-CN"
     }
 }
 
@@ -600,6 +598,8 @@ pub struct SeasonSettings {
     pub season: u8,
     pub mask: u8,
     pub memory: u8,
+    pub mask_strict: bool,
+    pub memory_strict: bool,
     #[serde(default = "yes")]
     pub use_current_difficulty: bool,
     #[serde(default = "yes")]
@@ -701,8 +701,26 @@ impl SeasonSettings {
         routes.entry("4").or_insert(json!([]));
         let s3 = S3Settings::read(raw.get("s3"), values, mask, catalog)?;
         raw.insert("s3".into(), json!(s3));
+        // Older settings stored both powers in the same dropdown.
+        for key in ["maskStrict", "memoryStrict"] {
+            raw.entry(key)
+                .or_insert_with(|| json!(values.index(19) == 1));
+        }
         let mut out: Self = serde_json::from_value(Value::Object(raw))
             .map_err(|_| SettingsError::Invalid("seasonOptions"))?;
+        match season {
+            3 => values.set_choice(19, u8::from(out.mask_strict)),
+            5 => values.set_choice(19, u8::from(out.memory_strict)),
+            _ => {}
+        }
+        if out.s3.mask.is_empty() {
+            if let Some(targets) = &mut out.target_enabled {
+                targets.mask = false;
+            }
+            if season == 3 {
+                values.set_check(20, false);
+            }
+        }
         for order in out.route_priority.values() {
             check_order(order)?;
         }
@@ -784,4 +802,19 @@ pub(crate) fn desire_type(name: &str) -> Option<DesireType> {
         "围猎" | "最后挣扎" | "惨烈君临" | "断尾" | "野化" => DesireType::Survival,
         _ => return None,
     })
+}
+
+#[test]
+fn old_locale_is_normalized_without_resetting_the_profile() {
+    let saved: RunSettings = serde_json::from_value(json!({
+        "recognitionLocale": "zh-TW",
+        "meditationMinimum": 321
+    }))
+    .unwrap();
+    assert_eq!(saved.recognition_locale.code(), "zh-CN");
+    assert_eq!(saved.meditation_minimum, 321);
+    assert_eq!(
+        serde_json::to_value(saved).unwrap()["recognitionLocale"],
+        "zh-CN"
+    );
 }

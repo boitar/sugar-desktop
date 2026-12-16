@@ -267,9 +267,23 @@ pub struct PowerEvidence {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemoryAssignment {
     pub actor: GoalActor,
-    pub fact: GoalFact,
+    pub fact: Option<GoalFact>,
     pub title: Option<GoalName>,
     pub preset: bool,
+}
+
+pub(crate) fn named_memory(ledger: &GoalLedger, title: &str) -> Option<GoalFact> {
+    let goal = ledger.item(GoalKind::Memory)?;
+    let card = GoalName::from(title);
+    let name = match goal.memory_identity() {
+        MemoryIdentity::AnyOf(names) if names.contains(&card) => goal.label().into(),
+        MemoryIdentity::Target if ledger.wants(GoalKind::Memory, Some(&card)) => card.clone(),
+        _ => return None,
+    };
+    Some(GoalFact::Memory {
+        name,
+        card_name: Some(card),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -279,7 +293,6 @@ struct Choice {
     opened: u64,
     sequence: u64,
     retried: bool,
-    plain_fallback: bool,
     state: ChoiceState,
     fact: Option<GoalFact>,
     title: Option<GoalName>,
@@ -294,10 +307,16 @@ enum ChoiceState {
 }
 
 #[derive(Clone, Debug)]
+struct MemoryRefreshSource {
+    title: Option<GoalName>,
+    remaining: Option<u8>,
+}
+
+#[derive(Clone, Debug)]
 struct MemoryRefresh {
     slot: usize,
     before: MemoryCounter,
-    original_title: Option<GoalName>,
+    source: MemoryRefreshSource,
     sent_at: u64,
     sequence: u64,
     retried: bool,
@@ -325,7 +344,7 @@ struct MaskRefresh {
 struct MarkClaim {
     tx: TransactionId,
     slot: usize,
-    issued_at: u64,
+    retry_visit: Option<crate::PageVisit>,
     expected: MaskMarkReceipt,
     fact: GoalFact,
 }
@@ -361,7 +380,7 @@ pub struct PowerState {
     choice: Option<Choice>,
     assignment: Option<MemoryAssignment>,
     memory_refresh: Option<MemoryRefresh>,
-    blocked_refresh: [bool; 3],
+    blocked_refresh: [Option<MemoryRefreshSource>; 3],
     memory_exhausted: bool,
     process_not_before: u64,
     process_disabled_since: Option<u64>,
@@ -466,9 +485,30 @@ impl PowerState {
         self.workshop_finished
     }
 
+    // The last workshop choice can consume the opportunity and go straight
+    // to settlement. A standalone replacement screen proves no such visit.
+    pub(crate) fn exited_workshop_choice(&self, frame: crate::FrameSnapshot) -> bool {
+        self.current == Some(PageId::MemoryReplacement)
+            && self.workshop_attempt.is_some()
+            && matches!(
+                frame.page,
+                PageId::Settlement | PageId::CheckpointNotice | PageId::Route
+            )
+            && frame.is_complete()
+            && !frame.flags.network_retry
+    }
+
     pub fn resume(&mut self) {
         if let Some(refresh) = &mut self.memory_refresh {
             refresh.resumed = true;
+        }
+    }
+
+    pub(crate) fn disable_mark_retry(&mut self, tx: TransactionId) {
+        if let Some(claim) = &mut self.mark_claim
+            && claim.tx == tx
+        {
+            claim.retry_visit = None;
         }
     }
 
@@ -560,7 +600,7 @@ impl PowerState {
         if page != PageId::MemoryOffer {
             self.memory_refresh = None;
             self.memory_exhausted = false;
-            self.blocked_refresh = [false; 3];
+            self.blocked_refresh = Default::default();
         }
         if page == PageId::MemoryReplacement {
             self.workshop_replacement_seen = true;
@@ -578,6 +618,19 @@ impl PowerState {
         }
     }
 
+    pub(crate) fn owns(page: PageId) -> bool {
+        matches!(
+            page,
+            PageId::MaskOffer
+                | PageId::MaskEngraving
+                | PageId::MemoryOffer
+                | PageId::PromiseOffer
+                | PageId::Workshop
+                | PageId::MemoryReplacement
+                | PageId::MemoryUpgrade
+        )
+    }
+
     pub fn decide(
         &mut self,
         ctx: &RuleContext,
@@ -587,16 +640,7 @@ impl PowerState {
         tx: Option<TransactionId>,
     ) -> Option<RewardPlan> {
         let page = ctx.frame.page;
-        let owns = matches!(
-            page,
-            PageId::MaskOffer
-                | PageId::MaskEngraving
-                | PageId::MemoryOffer
-                | PageId::PromiseOffer
-                | PageId::Workshop
-                | PageId::MemoryReplacement
-                | PageId::MemoryUpgrade
-        );
+        let owns = Self::owns(page);
         if !ctx.frame.is_complete() || ctx.frame.flags.network_retry {
             return owns.then(idle);
         }
@@ -624,7 +668,7 @@ impl PowerState {
             self.choice = None;
         }
         if self.choice.is_some() {
-            return Some(self.confirm_choice(ctx, cfg, view, tx));
+            return Some(self.confirm_choice(ctx, cfg, view, ledger, tx));
         }
         Some(match page {
             PageId::MemoryOffer => self.memory_offer(ctx, cfg, view, ledger),
@@ -665,10 +709,33 @@ impl PowerState {
         view: &PowerEvidence,
         ledger: &GoalLedger,
     ) -> RewardPlan {
+        let goal = ledger.live(GoalKind::Memory);
+        let identity = goal.as_ref().map(|need| need.item.memory_identity());
+        let exact = identity.is_some_and(|kind| !matches!(kind, MemoryIdentity::Unrestricted));
+        let eligible = if exact {
+            view.candidates
+                .iter()
+                .enumerate()
+                .filter_map(|(index, candidate)| {
+                    let fact = named_memory(ledger, candidate.title.as_ref()?.as_str())?;
+                    Some((index, fact))
+                })
+                .min_by_key(|(index, _)| {
+                    (view.candidates[*index].recommended != Some(true), *index)
+                })
+        } else {
+            None
+        };
         if cfg.memory_enabled
             && let Some(refresh) = self.memory_refresh.clone()
+            && let Some(plan) = self.memory_refresh_result(
+                ctx,
+                view,
+                refresh,
+                eligible.as_ref().map(|(slot, _)| *slot),
+            )
         {
-            return self.memory_refresh_result(ctx, view, refresh);
+            return plan;
         }
         if view.escaping {
             return self.memory_select(ctx, 0, None, None);
@@ -685,56 +752,14 @@ impl PowerState {
         if ctx.now_ms.saturating_sub(self.entered) < 1_000 {
             return idle();
         }
-        let goal = ledger.live(GoalKind::Memory);
-        let identity = goal.as_ref().map(|need| need.item.memory_identity());
-        let exact = identity.is_some_and(|kind| !matches!(kind, MemoryIdentity::Unrestricted));
-        let unread_names = exact
-            && view
-                .candidates
-                .iter()
-                .any(|candidate| candidate.title.is_none());
+        let unread_title = exact && view.candidates.iter().any(|card| card.title.is_none());
         let picked = if exact {
-            let eligible = view
-                .candidates
-                .iter()
-                .enumerate()
-                .filter(|(_, candidate)| {
-                    candidate
-                        .title
-                        .as_ref()
-                        .is_some_and(|title| match identity {
-                            Some(MemoryIdentity::AnyOf(names)) => names.contains(title),
-                            _ => ledger.wants(GoalKind::Memory, Some(title)),
-                        })
-                })
-                .min_by_key(|(index, candidate)| (candidate.recommended != Some(true), *index));
-            if eligible.is_none()
-                && unread_names
-                && !self.wait(ctx, Wait::Title, true, 2_000, false)
-            {
+            // 先给迟到的目标卡名复核机会，持续未读时只刷新已知非目标槽。
+            let reviewed = self.wait(ctx, Wait::Title, ready && unread_title, 3_000, cfg.debug);
+            if eligible.is_none() && (!ready || (unread_title && !reviewed)) {
                 return idle();
             }
-            if eligible.is_none() && expired {
-                return self.plain_memory(ctx, view);
-            }
-            if eligible.is_none() && !ready && !unread_names {
-                return idle();
-            }
-            eligible.map(|(index, candidate)| {
-                let name = match identity {
-                    Some(MemoryIdentity::AnyOf(_)) => {
-                        GoalName::from(goal.as_ref().expect("exact memory goal").item.label())
-                    }
-                    _ => candidate.title.clone().expect("verified title"),
-                };
-                (
-                    index,
-                    Some(GoalFact::Memory {
-                        name,
-                        card_name: candidate.title.clone(),
-                    }),
-                )
-            })
+            eligible.map(|(index, fact)| (index, Some(fact)))
         } else {
             if expired {
                 return self.plain_memory(ctx, view);
@@ -791,23 +816,63 @@ impl PowerState {
             return self.plain_memory(ctx, view);
         }
         let mut unread = false;
+        let mut blocked = false;
+        // An unread slot is the last resort. Never spend it while a known
+        // miss can be refreshed, or while another slot is still animating.
+        let mut unknown = view
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.title.is_none());
+        let last = unknown
+            .next()
+            .map(|(i, _)| i)
+            .filter(|_| exact && unknown.next().is_none());
         if !cfg.collecting {
-            for (index, candidate) in view.candidates.iter().enumerate() {
-                if self.blocked_refresh[index] {
+            for index in (0..3).filter(|i| Some(*i) != last).chain(last) {
+                let candidate = &view.candidates[index];
+                if exact
+                    && candidate.title.is_none()
+                    && (last != Some(index)
+                        || unread
+                        || candidate.recommended == Some(true)
+                        || candidate.refresh_remaining.unwrap_or(0) == 0)
+                {
                     continue;
                 }
+                // 动画也会使刷新按钮变灰，次数或零次模板才能证明耗尽。
+                if candidate.refresh_available == Some(false)
+                    && candidate
+                        .refresh_remaining
+                        .map_or(candidate.refresh_exhausted, |n| n == 0)
+                {
+                    continue;
+                }
+                // 灰帧可能短暂显示新卡或零次，实际发起新刷新时才释放原候选的限制。
+                if let Some(old) = &self.blocked_refresh[index] {
+                    let spent = matches!((old.remaining, candidate.refresh_remaining),
+                        (Some(before), Some(now)) if now < before);
+                    let changed = matches!((&old.title, &candidate.title),
+                        (Some(before), Some(now)) if now != before);
+                    if !spent && !changed {
+                        blocked = true;
+                        continue;
+                    }
+                }
                 match (candidate.refresh_available, candidate.counter) {
-                    // 动画也会使刷新按钮变灰，次数或零次模板才能证明耗尽。
-                    (Some(false), _)
-                        if candidate
-                            .refresh_remaining
-                            .map_or(candidate.refresh_exhausted, |n| n == 0) => {}
                     (Some(true), Some(before)) if candidate.refresh_remaining != Some(0) => {
+                        self.blocked_refresh[index] = None;
                         self.waits.remove(&Wait::Refresh);
+                        if candidate.title.is_some() {
+                            self.waits.remove(&Wait::Title);
+                        }
                         self.memory_refresh = Some(MemoryRefresh {
                             slot: index,
                             before,
-                            original_title: candidate.title.clone(),
+                            source: MemoryRefreshSource {
+                                remaining: candidate.refresh_remaining,
+                                title: candidate.title.clone(),
+                            },
                             sent_at: ctx.now_ms,
                             sequence: ctx.frame.sequence,
                             retried: false,
@@ -819,15 +884,19 @@ impl PowerState {
                 }
             }
         }
-        if unread && !unread_names && !self.wait(ctx, Wait::Refresh, true, 2_000, false) {
+        if unread && !self.wait(ctx, Wait::Refresh, true, 2_000, false) {
             return idle();
         }
-        if !unread
-            && !unread_names
-            && !self.blocked_refresh.contains(&true)
-            && goal.is_some()
-            && !cfg.collecting
-        {
+        if unread_title {
+            let Some(index) = last else { return idle() };
+            let preset = view.candidates[index].recommended == Some(true);
+            let plan = self.memory_select(ctx, index, None, None);
+            if let Some(choice) = &mut self.choice {
+                choice.memory_preset = preset;
+            }
+            return plan;
+        }
+        if !unread && !blocked && goal.is_some() && !cfg.collecting {
             self.memory_exhausted = true;
         }
         self.memory_select(ctx, 0, None, view.candidates[0].title.clone())
@@ -904,39 +973,56 @@ impl PowerState {
         ctx: &RuleContext,
         view: &PowerEvidence,
         mut refresh: MemoryRefresh,
-    ) -> RewardPlan {
+        target: Option<usize>,
+    ) -> Option<RewardPlan> {
         let age = ctx.now_ms.saturating_sub(refresh.sent_at);
         if age < 1_800 || ctx.frame.sequence <= refresh.sequence {
-            return idle();
+            return Some(idle());
         }
         let candidate = &view.candidates[refresh.slot];
-        let matched_title = candidate.title.is_some() && refresh.original_title == candidate.title;
+        let matched_title = candidate.title.is_some() && refresh.source.title == candidate.title;
         let changed_title = candidate.title.is_some()
+            && refresh.source.title.is_some()
             && !matched_title
-            && if refresh.resumed {
-                refresh.original_title.is_some()
-            } else {
-                view.cards_ready == Some(true)
-            };
-        if candidate
-            .counter
-            .is_some_and(|counter| counter.changed_from(refresh.before))
-            || candidate.refresh_exhausted
-            || changed_title
+            && (refresh.resumed || view.cards_ready == Some(true));
+        // 同一数字可能随动画平移。核实扣次和补点都优先看余次，读空才比较轮廓。
+        let (spent, unchanged) = match (refresh.source.remaining, candidate.refresh_remaining) {
+            (Some(before), Some(now)) => (now < before, now == before),
+            _ => (
+                candidate
+                    .counter
+                    .is_some_and(|counter| counter.changed_from(refresh.before)),
+                candidate.counter == Some(refresh.before),
+            ),
+        };
+        if spent || candidate.refresh_exhausted || changed_title {
+            self.waits.remove(&Wait::Title);
+            self.memory_refresh = None;
+            return Some(idle());
+        }
+        // 末槽首刷可能没有名字。迟到的目标优先于旧补点，补读本身不算换卡。
+        if !view.escaping
+            && (target.is_some_and(|slot| slot != refresh.slot || refresh.source.title.is_none())
+                || (refresh.source.title.is_none()
+                    && candidate.title.is_none()
+                    && candidate.recommended == Some(true)
+                    && view.cards_ready == Some(true)))
         {
             self.memory_refresh = None;
-            self.waits.remove(&Wait::Title);
-            return idle();
+            return None;
+        }
+        // 首击余次读空时，仅用同名且数字轮廓未变的补点或超时帧补齐。
+        if refresh.source.remaining.is_none() && matched_title && unchanged {
+            refresh.source.remaining = candidate.refresh_remaining;
         }
         if age >= 4_000 {
-            self.blocked_refresh[refresh.slot] = true;
+            self.blocked_refresh[refresh.slot] = Some(refresh.source);
             self.memory_refresh = None;
-            self.waits.remove(&Wait::Title);
-            return idle();
+            return Some(idle());
         }
         if age >= 3_000
             && !refresh.retried
-            && candidate.counter == Some(refresh.before)
+            && unchanged
             && candidate.refresh_available == Some(true)
             && (!refresh.resumed || matched_title)
         {
@@ -945,9 +1031,9 @@ impl PowerState {
             refresh.sequence = ctx.frame.sequence;
             let index = refresh.slot;
             self.memory_refresh = Some(refresh);
-            return memory_refresh_tap(index);
+            return Some(memory_refresh_tap(index));
         }
-        idle()
+        Some(idle())
     }
 
     fn workshop(
@@ -1200,12 +1286,29 @@ impl PowerState {
                 return self.mask_skip(ctx, "面具刻印槽已满");
             }
         }
-        if let Some(claim) = &self.mark_claim {
-            return if ctx.now_ms.saturating_sub(claim.issued_at) >= 3_000 {
-                self.mask_skip(ctx, "刻印到账未核实，不重复提交")
-            } else {
-                idle()
-            };
+        if let Some(claim) = &mut self.mark_claim {
+            // The engine releases the tap before the receipt expires. A retry
+            // on the unchanged board must leave the first receipt in charge.
+            if view.blocked {
+                return idle();
+            }
+            let mut before = claim.expected.slots;
+            let family = before[claim.slot].take();
+            if claim.retry_visit == Some(ctx.visit)
+                && mark.mark_name.as_ref() == Some(&claim.expected.known_name)
+                && mark.mark_family == family
+                && mark.slots == Some(before)
+                && mark.mark_receipt_supported[claim.slot]
+            {
+                claim.retry_visit = None;
+                self.explain_mask(ctx, "原刻印仍可选，补确认一次");
+                return tap(
+                    ActionTag::SimpleRewardConfirm,
+                    CONFIRM,
+                    Completion::Advanced,
+                );
+            }
+            return self.mask_skip(ctx, "刻印到账未核实，不重复提交");
         }
         let name = mark.mark_name.as_ref();
         if name.is_none() && self.mask_refresh.is_none() {
@@ -1267,7 +1370,7 @@ impl PowerState {
                 self.mark_claim = Some(MarkClaim {
                     tx,
                     slot: index,
-                    issued_at: ctx.now_ms,
+                    retry_visit: Some(ctx.visit),
                     expected,
                     fact: fact.clone(),
                 });
@@ -1449,7 +1552,6 @@ impl PowerState {
             opened: ctx.now_ms,
             sequence: ctx.frame.sequence,
             retried: false,
-            plain_fallback: false,
             state: ChoiceState::Selected,
             fact,
             title,
@@ -1463,6 +1565,7 @@ impl PowerState {
         ctx: &RuleContext,
         cfg: &PowerConfig,
         view: &PowerEvidence,
+        ledger: &GoalLedger,
         tx: Option<TransactionId>,
     ) -> RewardPlan {
         let visible_mask = cfg
@@ -1493,6 +1596,34 @@ impl PowerState {
                 return idle();
             }
         }
+        let memory = (choice.page == PageId::MemoryOffer && !view.escaping && cfg.memory_enabled)
+            .then(|| ledger.live(GoalKind::Memory))
+            .flatten()
+            .filter(|g| !matches!(g.item.memory_identity(), MemoryIdentity::Unrestricted));
+        let slot = MEMORY_CENTERS.iter().position(|x| *x == choice.point.0[0]);
+        if choice.page == PageId::MemoryOffer
+            && let Some(seen) = slot.and_then(|i| view.candidates[i].title.as_ref())
+        {
+            // Only a different known card invalidates the choice, not a missing highlight.
+            if choice
+                .title
+                .as_ref()
+                .is_some_and(|original| original != seen)
+            {
+                self.choice = None;
+                self.assignment = None;
+                return self.memory_offer(ctx, cfg, view, ledger);
+            }
+            if choice.title.is_none() && choice.fact.is_none() && memory.is_some() {
+                choice.fact = named_memory(ledger, seen.as_str());
+                if choice.fact.is_none() {
+                    self.choice = None;
+                    self.assignment = None;
+                    return self.memory_offer(ctx, cfg, view, ledger);
+                }
+            }
+            choice.title.get_or_insert_with(|| seen.clone());
+        }
         let readiness = match view.confirmation_ready {
             Some(true) => view
                 .selected_center
@@ -1511,38 +1642,18 @@ impl PowerState {
                 choice.retried = true;
                 return tap(ActionTag::SelectCard, choice.point, Completion::SamePage);
             }
-            if choice.state == ChoiceState::Selected && age >= 3_000 {
-                if choice.page != PageId::MemoryOffer {
+            // Once a confirm has been sent, returning to the unselected board
+            // cannot use the pre-confirm click or wait for a highlight forever.
+            if age >= 3_000
+                && matches!(choice.state, ChoiceState::Selected | ChoiceState::Submitted)
+            {
+                if choice.state == ChoiceState::Selected && choice.page != PageId::MemoryOffer {
                     self.choice = None;
                     return self.mask_skip(ctx, "未核实面具选中状态");
                 }
-                if !choice.plain_fallback && view.cards_ready == Some(true) {
-                    choice.point =
-                        LogicalPoint::new(if choice.point.0[0] == 324 { 646 } else { 324 }, 311);
-                    choice.opened = ctx.now_ms;
-                    choice.sequence = ctx.frame.sequence;
-                    choice.retried = true;
-                    choice.plain_fallback = true;
-                    choice.fact = None;
-                    choice.title = None;
-                    return tap(ActionTag::SelectCard, choice.point, Completion::SamePage);
-                }
+                return RewardPlan::plain(RuleDecision::Hold(crate::PauseReason::ActionNeedsUser));
             }
             return idle();
-        }
-        if choice.page == PageId::MemoryOffer
-            && let Some(index) = MEMORY_CENTERS.iter().position(|x| *x == choice.point.0[0])
-            && let Some(seen) = &view.candidates[index].title
-        {
-            // A preset icon cannot transfer a claim across a changed card.
-            if choice
-                .title
-                .as_ref()
-                .is_some_and(|original| original != seen)
-            {
-                choice.fact = None;
-            }
-            choice.title = Some(seen.clone());
         }
         match choice.page {
             PageId::MaskOffer if choice.state == ChoiceState::Selected => {
@@ -1569,10 +1680,30 @@ impl PowerState {
             }
             PageId::MaskOffer => idle(),
             PageId::MemoryOffer => {
-                if let (Some(actor), Some(fact)) = (cfg.actor, &choice.fact) {
+                // Only the selected slot can supply the preset. A preset alone
+                // cannot distinguish between several configured memories.
+                choice.memory_preset |=
+                    slot.is_some_and(|i| view.candidates[i].recommended == Some(true));
+                if choice.memory_preset
+                    && choice.title.is_none()
+                    && let Some(goal) = &memory
+                {
+                    choice.title = match goal.item.memory_identity() {
+                        MemoryIdentity::AnyOf(names) if names.len() == 1 => Some(names[0].clone()),
+                        MemoryIdentity::Target => Some(goal.item.label().into()),
+                        _ => None,
+                    };
+                    choice.fact = choice
+                        .title
+                        .as_ref()
+                        .and_then(|name| named_memory(ledger, name.as_str()));
+                }
+                if let Some(actor) = cfg.actor
+                    && (choice.fact.is_some() || (choice.title.is_none() && memory.is_some()))
+                {
                     self.assignment = Some(MemoryAssignment {
                         actor,
-                        fact: fact.clone(),
+                        fact: choice.fact.clone(),
                         title: choice.title.clone(),
                         preset: choice.memory_preset,
                     });

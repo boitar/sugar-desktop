@@ -48,12 +48,10 @@ pub struct ConnectRequest {
     pub approved: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WatchdogPolicy {
     Pause,
-    #[default]
-    RestartRound,
+    RestartRound { protect_qualified: bool },
     AdbRestart,
 }
 
@@ -126,7 +124,7 @@ impl From<ReceiptEvidence> for PendingReceipt {
     }
 }
 
-fn action_label(action: ActionTag) -> &'static str {
+pub(super) fn action_label(action: ActionTag) -> &'static str {
     use ActionTag::*;
     match action {
         ClinicConfirm => "金币治疗",
@@ -158,7 +156,7 @@ fn action_label(action: ActionTag) -> &'static str {
         CheckpointConfirm => "继续检查点结算",
         SkipReward => "跳过奖励",
         RefineFreeEquipment => "提炼装备",
-        WaypointReturn => "返回航点",
+        WaypointReturn => "返回上一级",
         ClinicReportConfirm => "确认治疗结果",
         EnterSeason => "进入赛季",
         WorkshopLeave => "离开记忆工作台",
@@ -209,6 +207,7 @@ fn action_label(action: ActionTag) -> &'static str {
         EscapeConfirm => "确认撤离",
         DiceCancel => "取消重掷",
         DiceContinue => "继续掷骰结果",
+        FreeEquipmentRefresh => "刷新免费装备",
         SimpleRewardConfirm => "确认奖励",
         CopyActorConfirm => "确认复制角色",
         FreeRewardConfirm => "领取免费奖励",
@@ -585,6 +584,7 @@ pub struct RuntimeSnapshot {
     pub pending: Vec<PendingReceipt>,
     pub ocr_available: bool,
     pub preview_sequence: Option<u64>,
+    pub captured_at_unix_us: Option<u64>,
     pub source_size: Option<[u32; 2]>,
     pub rotation: Option<String>,
     pub quality: Option<String>,
@@ -635,6 +635,7 @@ impl Default for RuntimeSnapshot {
             pending: Vec::new(),
             ocr_available: false,
             preview_sequence: None,
+            captured_at_unix_us: None,
             source_size: None,
             rotation: None,
             quality: None,
@@ -664,6 +665,11 @@ impl RuntimeSnapshot {
         self.proof.clone_from(&diagnosis.proof);
         self.frame_ms = elapsed_ms;
         self.preview_sequence = Some(diagnosis.frame.sequence);
+        self.captured_at_unix_us = diagnosis.timing.as_ref().and_then(|timing| {
+            timing
+                .session_start_unix_us
+                .checked_add(timing.capture_end_us)
+        });
         self.source_size = Some(diagnosis.source_size);
         self.rotation = diagnosis
             .input_rotation
@@ -778,7 +784,12 @@ pub(super) fn pause_label(reason: PauseReason) -> &'static str {
         PauseReason::UnknownInDebug => "调试画面未识别",
         PauseReason::StalledInDebug => "调试流程超时",
         PauseReason::ActionNeedsUser => "需要人工确认",
+        PauseReason::CodexSlotBlocked(reason) => reason,
         PauseReason::RecoveryExhausted => "恢复次数已用尽",
+        PauseReason::QualifiedStall => "本局已达标，卡住时已暂停保护。请手动处理后继续。",
+        PauseReason::QualifiedCollapse => {
+            "培养位全部达标，但已精神崩溃。金币治疗会清除存档，已暂停，请手动接管。"
+        }
         PauseReason::CounterExhausted => "操作计数达到上限",
         PauseReason::RunComplete => "已完成目标",
         PauseReason::QualifiedPlanUnavailable => {
@@ -788,6 +799,7 @@ pub(super) fn pause_label(reason: PauseReason) -> &'static str {
         PauseReason::BattleComplete => "已离开本场战斗，后续由你操作",
         PauseReason::SortieComplete => "已达到出击次数",
         PauseReason::OctopusTargetFound => "已刷出指定章鱼装备，请手动接管",
+        PauseReason::S3Qualified => "S3 本局已达标，已按设置暂停，请手动接管",
         PauseReason::S5QualifiedFinalShop => "S5 存档已达标，已在最终首领前商店暂停，请手动接管",
     }
 }
@@ -845,13 +857,13 @@ pub(super) fn page_name(page: PageId) -> &'static str {
         "仓库列表",
         "崩溃提示",
         "异能提示",
-        "传送点",
-        "传送点",
-        "传送点",
-        "传送点",
-        "传送点",
-        "传送点",
-        "传送点",
+        "方舟城市",
+        "方舟街区",
+        "外出",
+        "咖啡店",
+        "咖啡店点单",
+        "创伤中心",
+        "治疗室",
         "治疗报告",
         "公告",
         "登录",
@@ -1122,7 +1134,13 @@ impl RuntimeEvent {
             }
             RunEvent::Decision(EngineStep::HoldForUser(reason), _, _, diagnosis) => (
                 "pause",
-                if let Some(detail) = diagnosis.as_deref().and_then(Diagnosis::combat_reason) {
+                if matches!(
+                    reason,
+                    PauseReason::QualifiedStall | PauseReason::QualifiedCollapse
+                ) {
+                    pause_label(reason).into()
+                } else if let Some(detail) = diagnosis.as_deref().and_then(Diagnosis::combat_reason)
+                {
                     format!("需要手动接管 · {detail}")
                 } else {
                     gateway_reason(diagnosis.as_deref())

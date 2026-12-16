@@ -1,7 +1,7 @@
 //! State, context assembly, and delivery effects for reward pages.
 use crate::{
-    ActionTag, AttemptId, DeliveryReport, Engine, GoalLedger, GoalName, PageId, PageVisit,
-    RuleContext, RuleDecision, TransactionId,
+    ActionTag, AttemptId, DeliveryReport, Engine, GoalLedger, GoalName, PageId, RuleContext,
+    RuleDecision, TransactionId,
     desire_shop::DesireShopState,
     power_handlers::{MemoryAssignment, PowerState},
     reward_cards::{CardsEvidence, CardsState, RemovalRequest, RemovalSource},
@@ -68,7 +68,7 @@ pub(crate) struct RewardFrame<'a> {
     pub(crate) routes: &'a Routes,
     pub(crate) common: &'a CommonState,
     pub(crate) transaction: Option<TransactionId>,
-    pub(crate) last_exhausted: Option<(ActionTag, PageVisit)>,
+    pub(crate) feedback: crate::engine::RuleFeedback<'a>,
     pub(crate) watch_octopus: bool,
 }
 
@@ -121,6 +121,20 @@ impl RewardDomain {
         } = frame;
         let evidence = &original.cards;
         let mut cards = evidence.clone();
+
+        if matches!(
+            ctx.frame.page,
+            PageId::CardOffer | PageId::TrainingCard | PageId::OpeningDestiny
+        ) {
+            let submit = if ctx.frame.page == PageId::TrainingCard {
+                ActionTag::SelectCard
+            } else {
+                ActionTag::SimpleRewardConfirm
+            };
+            cards.offer_exhausted = [ActionTag::SkipReward, submit]
+                .into_iter()
+                .find(|&tag| frame.feedback.fast_retries_exhausted(tag));
+        }
         cards.linked_page = linked;
         cards.readback.removal_modal = removal_modal;
         cards.reserved_taboo_copy |= reserved_copies == 2
@@ -157,6 +171,28 @@ impl RewardDomain {
         cards: &CardsEvidence,
         effects: &mut RewardEffects,
     ) -> Option<RuleDecision> {
+        let flash_actions: &[ActionTag] = match frame.ctx.frame.page {
+            PageId::FlashList => &[
+                ActionTag::SkipReward,
+                ActionTag::FlashPresetConfirm,
+                ActionTag::FlashListRecovery,
+                ActionTag::BorrowedFlashSkip,
+            ],
+            PageId::FlashEffect | PageId::FlashEffectNext => {
+                &[ActionTag::FlashEffectSkip, ActionTag::FlashEffectChoose]
+            }
+            _ => &[],
+        };
+        if let Some(&tag) = flash_actions
+            .iter()
+            .find(|&&tag| frame.feedback.fast_retries_exhausted(tag))
+        {
+            return Some(
+                cards
+                    .flash_exit(tag == ActionTag::FlashEffectChoose)
+                    .into_decision(),
+            );
+        }
         let prior = self.cards.clone();
         let plan = self.cards.decide(
             frame.ctx,
@@ -203,16 +239,7 @@ impl RewardDomain {
         frame: &RewardFrame<'_>,
         effects: &mut RewardEffects,
     ) -> Option<RuleDecision> {
-        let owns_power = matches!(
-            frame.ctx.frame.page,
-            PageId::MaskOffer
-                | PageId::MaskEngraving
-                | PageId::MemoryOffer
-                | PageId::PromiseOffer
-                | PageId::Workshop
-                | PageId::MemoryReplacement
-                | PageId::MemoryUpgrade
-        );
+        let owns_power = PowerState::owns(frame.ctx.frame.page);
         let prior_power = owns_power.then(|| self.power.clone());
         let mut power = frame.original.power.clone();
         power.escaping |= frame.common.escape_requested || frame.common.expect_opening_card;
@@ -272,7 +299,7 @@ impl RewardDomain {
             gear.escaping |= recipient.escaping;
             recipient.expect_opening_card |= view.common.expect_opening_card;
             recipient.free_confirm_failed |=
-                view.last_exhausted == Some((crate::ActionTag::FreeRewardConfirm, view.ctx.visit));
+                view.feedback.fallback_ready(ActionTag::FreeRewardConfirm);
             recipient.route_removal_pending |= view.routes.shop.removal_requested();
             if recipient.event_removal == RemovalLock::None {
                 recipient.event_removal =
@@ -327,15 +354,22 @@ impl RewardDomain {
                     self.memory_assignment = self.power.take_memory_assignment();
                 }
                 if let Some(memory) = &self.memory_assignment {
-                    let target = RecipientTarget::card(memory.actor, vec![memory.fact.clone()]);
-                    recipient.held_card = Some(match &memory.title {
-                        Some(name) => target.with_title(RecipientTitle::Memory {
+                    let target = RecipientTarget::card(
+                        memory.actor,
+                        memory.fact.clone().into_iter().collect(),
+                    );
+                    recipient.held_card = Some(match (&memory.fact, &memory.title) {
+                        (None, _) => target.with_title(RecipientTitle::PendingMemory),
+                        (_, Some(name)) => target.with_title(RecipientTitle::Memory {
                             expected: name.clone(),
-                            preset: memory.preset,
+                            allow_unread: memory.preset,
                         }),
-                        None => target,
+                        _ => target,
                     });
-                } else if let Some(name) = self.cards.held_card() {
+                } else if let Some(name) = self.cards.held_card()
+                    && (self.cards.opening_restart_reason().is_none()
+                        || recipient.prior_page == Some(PageId::CardOffer))
+                {
                     let target = RecipientTarget::card(
                         view.config.recipient.actor,
                         vec![crate::GoalFact::Card(name.clone())],
@@ -484,6 +518,13 @@ impl RewardDomain {
                 goals.await_gear_mark(slot, tx);
             }
             if let Some((kind, tx)) = commit.assignment {
+                if kind == crate::GoalKind::MaskEngraving && report != DeliveryReport::Sent {
+                    self.power.disable_mark_retry(tx);
+                }
+                // Mirror the engine's replacement of the previous receipt owner.
+                if let Some(previous) = commit.replaces_free_card {
+                    goals.resolve_assignment(previous);
+                }
                 goals.await_assignment(kind, tx, commit.card_target);
             }
             if commit.reject_wrong_shop_engraving
@@ -543,7 +584,7 @@ mod tests {
             let config = RoundConfig::default();
             let context = RuleContext {
                 frame: FrameSnapshot::known(1, PageId::DesireReward),
-                visit: PageVisit(1),
+                visit: crate::PageVisit(1),
                 now_ms: 100,
                 has_suspended: false,
             };
@@ -553,6 +594,7 @@ mod tests {
             observed.desire_shop.close_ready = true;
             domain.desire_shop.begin("黄金之巢".into());
             let mut effects = RewardEffects::default();
+            let engine = Engine::new(Default::default(), 0);
             let frame = RewardFrame {
                 ctx: &context,
                 original: &observed,
@@ -561,7 +603,7 @@ mod tests {
                 routes: &routes,
                 common: &common,
                 transaction: Some(TransactionId(1)),
-                last_exhausted: None,
+                feedback: engine.feedback(context.visit),
                 watch_octopus: false,
             };
             assert!(matches!(

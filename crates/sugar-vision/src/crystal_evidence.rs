@@ -28,7 +28,23 @@ pub(crate) fn read(pixels: Pixels<'_>, provider: &dyn OcrProvider) -> Option<Vec
 pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
     let texts: Vec<String> = lines
         .iter()
-        .map(|line| line.text.chars().filter(|ch| !ch.is_whitespace()).collect())
+        .map(|line| {
+            // OCR can emit variant glyphs even on a CN screen. Preserve cost detection
+            // in source-only builds too, without a second vocabulary or model.
+            line.text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .map(|ch| match ch {
+                    '時' => '时',
+                    '發' => '发',
+                    '條' => '条',
+                    '夠' => '够',
+                    '盡' => '尽',
+                    '鑽' => '钻',
+                    other => other,
+                })
+                .collect()
+        })
         .collect();
     let mut labels = lines
         .iter()
@@ -239,21 +255,17 @@ fn in_dialog_body(line: &OcrLine) -> bool {
 }
 
 fn is_dice_charge_text(text: &str) -> bool {
-    ["时之发条充能", "時之發條充能"].into_iter().any(|phrase| {
-        text.match_indices(phrase).any(|(start, _)| {
-            text[start + phrase.len()..]
-                .chars()
-                .next()
-                .is_none_or(|next| !('\u{3400}'..='\u{9fff}').contains(&next))
-        })
+    const CHARGE: &str = "时之发条充能";
+    text.match_indices(CHARGE).any(|(start, _)| {
+        text[start + CHARGE.len()..]
+            .chars()
+            .next()
+            .is_none_or(|next| !('\u{3400}'..='\u{9fff}').contains(&next))
     }) || [
         "沙漏不足",
         "沙漏不够",
-        "沙漏不夠",
         "沙漏耗尽",
-        "沙漏耗盡",
         "沙漏已耗尽",
-        "沙漏已耗盡",
         "沙漏用完",
         "沙漏已用完",
     ]
@@ -263,7 +275,7 @@ fn is_dice_charge_text(text: &str) -> bool {
 
 fn has_premium_currency(text: &str) -> bool {
     let text = text.replace("水晶球", "");
-    ["水晶", "晶石", "晶钻", "晶鑽"]
+    ["水晶", "晶石", "晶钻"]
         .iter()
         .any(|word| text.contains(word))
 }
@@ -506,8 +518,12 @@ mod tests {
 
     #[test]
     fn explicit_winder_charge_without_a_dice_page_or_currency_label_is_guarded() {
-        for body in ["时之发条充能", "時之發條充能", "時間沙漏已耗盡，是否補充"]
-        {
+        for body in [
+            "时之发条充能",
+            "時之發條充能",
+            "時間沙漏已耗盡，是否補充",
+            "时之發条充能",
+        ] {
             assert_eq!(
                 classify(&[line(body, None)]).crystal,
                 Some(CrystalSpend::ConfirmOnly),

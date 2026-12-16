@@ -19,22 +19,6 @@ var eventPreferences=JSON.parse(JSON.stringify(boot.eventPreferences||{})),event
 var eventRewardPriority=(boot.eventRewardPriority||['copy','remove','credits','flash','reflash']).slice();
 var lastSaved=JSON.stringify(settingsSnapshot());
 var $=function(id){return document.getElementById(id)};
-var languageButtons=document.querySelectorAll('[data-recognition-locale]');
-function targetName(name,fallback){
- var translated=boot.targetNamesTW&&boot.targetNamesTW[name];
- if(runOptions.recognitionLocale==='zh-TW'&&translated)return translated;
- return fallback===undefined?name:fallback
-}
-function showRecognitionLocale(){languageButtons.forEach(function(button){button.setAttribute('aria-pressed',String(button.dataset.recognitionLocale===(runOptions.recognitionLocale||'zh-CN')))})}
-languageButtons.forEach(function(button){button.addEventListener('click',function(){
- runOptions.recognitionLocale=this.dataset.recognitionLocale;showRecognitionLocale();
- refreshEquipmentSummaries();
- if(neutralGoalPanel)renderNeutralGoals();
- else $('c5').textContent=targetName(specs[4].options[Number(values.c5)]);
- if(boot.codexAffixes||boot.openingDestinies)renderRoute();
- renderPowers();renderEvents();markChanged()
-})});
-showRecognitionLocale();
 function clear(el){while(el.firstChild)el.removeChild(el.firstChild)}
 var pickerSource=null;
 function closePicker(){if($('picker').hidden)return;$('picker').hidden=true;var target=pickerSource&&$(pickerSource);if(target){target.setAttribute('aria-expanded','false');target.focus()}}
@@ -48,8 +32,7 @@ function field(id,title,options,pickerTitle,optionValues,binding){
  function isSelected(index){var value=current();return Array.isArray(value)?value.indexOf(valueAt(index))>=0:value===valueAt(index)}
  var s3Target=/^s3-(?:(?:gear|marks)-[0-2]|mask)$/.test(id);
  var neutralTarget=id==='c5'||id.indexOf('neutral-card-')===0;
- var localized=s3Target||neutralTarget||id==='memory-target'||id.indexOf('desire-')===0;
- function display(text){return localized?targetName(neutralTarget?text?.trim():text):text}
+ function display(text){return neutralTarget?text?.trim():text}
  select.type='button';select.className='select';select.dataset.select=id;select.id=id;select.setAttribute('aria-haspopup','listbox');select.setAttribute('aria-expanded','false');var selected=list[optionValues?optionValues.indexOf(current()):current()];
  if(s3Target){
   select.title=display(selected);select.textContent=display(current()||selected||'任意');
@@ -84,15 +67,9 @@ function affixExclusionFields(key,title){
  var container=document.createElement('section'),heading=document.createElement('div'),label=document.createElement('h3');
  container.className='affix-list';heading.className='affix-heading';label.textContent=title;
  heading.appendChild(label);container.appendChild(heading);
- var tw=runOptions.recognitionLocale==='zh-TW',nameIndex=tw?3:2,selected=runOptions[key]||{},
+ var selected=runOptions[key]||{},
      addId=key+'-add',active=boot.codexAffixes.filter(function(row){return selected[row[0]]>0}),
      remaining=boot.codexAffixes.filter(function(row){return !selected[row[0]]});
- if(tw&&key==='seasonAffixExclusions'){
-  var unavailable=document.createElement('p');
-  unavailable.textContent='繁中暫不支援賽季詞條排除。已儲存的條件會保留，切換為簡體識別後恢復使用。';
-  container.appendChild(unavailable);
-  return container
- }
  function refresh(id){runOptions[key]=selected;renderRoute();$(id||addId).focus()}
  if(active.length){
   var clearButton=document.createElement('button');
@@ -103,59 +80,59 @@ function affixExclusionFields(key,title){
  }
  active.forEach(function(row){
   var id=key+'-'+row[0],line=document.createElement('div'),remove=document.createElement('button'),
-      levels=[1],labels=[(row[1]===1?'排除':'全部排除')+' · '+affixLevelDescription(row[0],1,tw)];
+      levels=[1],labels=[(row[1]===1?'排除':'全部排除')+' · '+affixLevelDescription(row[0],1)];
   for(var i=2;i<=row[1];i++){
-   levels.push(i);labels.push('≥'+i+(tw?'級排除':'级排除')+' · '+affixLevelDescription(row[0],i,tw))
+   levels.push(i);labels.push('≥'+i+('级排除')+' · '+affixLevelDescription(row[0],i))
   }
   line.className='affix-line';
-  line.appendChild(field(id,row[nameIndex],labels,null,levels,{
+  line.appendChild(field(id,row[2],labels,null,levels,{
    value:selected[row[0]],
    change:function(value){selected[row[0]]=value;refresh(id)}
   }));
   remove.id=id+'-remove';remove.className='btn';remove.type='button';remove.textContent='移除';
-  remove.setAttribute('aria-label','移除 '+row[nameIndex]);
+  remove.setAttribute('aria-label','移除 '+row[2]);
   remove.onclick=function(){delete selected[row[0]];refresh()};
   line.appendChild(remove);
   var level=selected[row[0]],effect=affixEffects[row[0]];
   if(effect){
    var detail=document.createElement('p');
    detail.className='affix-effect';
-   detail.textContent=(row[1]>1?level+(tw?'級 · ':'级 · '):'')+affixLevelDescription(row[0],level,tw);
+   detail.textContent=(row[1]>1?level+('级 · '):'')+affixLevelDescription(row[0],level);
    line.appendChild(detail)
   }
   container.appendChild(line)
  });
- var addTitle=tw?'添加排除詞條':'添加排除词条';
- container.appendChild(field(addId,addTitle,[tw?'選擇詞條':'选择词条'].concat(remaining.map(function(row){return row[nameIndex]})),
+ var addTitle='添加排除词条';
+ container.appendChild(field(addId,addTitle,['选择词条'].concat(remaining.map(function(row){return row[2]})),
   addTitle,[''].concat(remaining.map(function(row){return row[0]})),{
    value:'',disabled:!remaining.length,change:function(family){if(family){selected[family]=1;refresh(key+'-'+family)}}
   }));
  if(key==='seasonAffixExclusions'&&active.length){
   var note=document.createElement('p');
-  note.textContent=tw?'命中後自動再次觀測，會消耗賽季資源。':'命中后自动再次观测，会消耗赛季资源。';
+  note.textContent='命中后自动再次观测，会消耗赛季资源。';
   container.appendChild(note)
  }
  return container
 }
 var affixEffects={
- tyrant:['精英、首领区异形的攻击力与生命值增加{n}%','精英、首領區異形的攻擊力與生命值增加{n}%',[10,20,30,40]],
- elite:['追加{n}个精英区','追加{n}個精英區',[2,4,6,8]],
- disease:['最大生命值减少{n}%','最大生命值減少{n}%',[20,30,40,50]],
- loss:['战斗中获得的信用点减少{n}%','戰鬥中獲得的信用點減少{n}%',[40,50,60,70]],
- decay:['从第二回合起，回合开始时，生命值减少{n}%','從第二回合起，回合開始時，生命值減少{n}%',[3,4,5]],
- rage:['异形每3回合获得士气{n}','異形每3回合獲得士氣{n}',[1,2]],
- armor:['异形每3回合获得不屈{n}','異形每3回合獲得不屈{n}',[1,2]],
- revenge:['异形死亡时，其他异形获得士气{n}','異形死亡時，其他異形獲得士氣{n}',[1,2]],
- careless:['回合开始时，随机丢掉{n}张卡牌','回合開始時，隨機丟掉{n}張卡牌',[1]],
- anxiety:['无法在安全区休息','無法在安全區休息',[]]
+ tyrant:['精英、首领区异形的攻击力与生命值增加{n}%',[10,20,30,40]],
+ elite:['追加{n}个精英区',[2,4,6,8]],
+ disease:['最大生命值减少{n}%',[20,30,40,50]],
+ loss:['战斗中获得的信用点减少{n}%',[40,50,60,70]],
+ decay:['从第二回合起，回合开始时，生命值减少{n}%',[3,4,5]],
+ rage:['异形每3回合获得士气{n}',[1,2]],
+ armor:['异形每3回合获得不屈{n}',[1,2]],
+ revenge:['异形死亡时，其他异形获得士气{n}',[1,2]],
+ careless:['回合开始时，随机丢掉{n}张卡牌',[1]],
+ anxiety:['无法在安全区休息',[]]
 };
-function affixLevelDescription(family,level,tw){
+function affixLevelDescription(family,level){
  var effect=affixEffects[family];
- return effect?effect[tw?1:0].replace('{n}',effect[2][level-1]):''
+ return effect?effect[0].replace('{n}',effect[1][level-1]):''
 }
 function destinyPriorityField(){
  var wrap=document.createElement('div'),label=document.createElement('label'),button=document.createElement('button');
- wrap.className='field';label.htmlFor='destiny-order';label.textContent=destinyOrderTitle();
+ wrap.className='field';label.htmlFor='destiny-order';label.textContent=destinyOrderTitle;
  button.type='button';button.id='destiny-order';button.className='equipment-summary';button.setAttribute('aria-haspopup','dialog');
  updateDestinySummary(button);button.addEventListener('click',function(){openRoute(null,null,true)});
  wrap.appendChild(label);wrap.appendChild(button);return wrap
@@ -195,13 +172,13 @@ function renderRoute(){clear($('route-fields'));clear($('codex-fields'));var zer
  }));
  if(runOptions.openingEvent==='neutral-card'){
   var openingHint=document.createElement('p');
-  openingHint.textContent='按第一张中立卡目标走稀有或传说三选一，未出目标则重开。进图后继续刷其余目标。';
+  openingHint.id='opening-hint';
   $('route-fields').appendChild(openingHint)
  }
  if(boot.openingDestinies)$('route-fields').appendChild(destinyPriorityField());
  if(boot.codexAffixes)$('route-fields').appendChild(zero?
-  affixExclusionFields('codexAffixExclusions',runOptions.recognitionLocale==='zh-TW'?'法典排除詞條':'法典排除词条'):
-  affixExclusionFields('seasonAffixExclusions',runOptions.recognitionLocale==='zh-TW'?'賽季排除詞條':'赛季排除词条'));
+  affixExclusionFields('codexAffixExclusions','法典排除词条'):
+  affixExclusionFields('seasonAffixExclusions','赛季排除词条'));
  updateSummary()}
 function updateSummary(){var destiny=$('destiny-order');if(destiny)updateDestinySummary(destiny);var text=active===0?'赛季 · '+(seasonOptions.useCurrentDifficulty?'当前难度':'难度 '+(Number(values.c23)+1)):'卡厄思 · '+(Number(values.c40)===0?(Number(values.c23)===3?'当前槽位':'法典 0'+(Number(values.c23)+1)):specs[39].options[Number(values.c40)]);$('summary').textContent=text;markChanged()}
 // Standalone tasks are desktop-only. Keep both chapter drafts in their DS1 slots.
@@ -232,16 +209,14 @@ document.querySelectorAll('[data-mode]').forEach(function(b){b.addEventListener(
  }
  selectTask('farm');
 })});
-function showPage(page){closePicker();if(page==='events'){renderEvents();syncCollectionControls()}document.querySelectorAll('.form-section').forEach(function(section){section.hidden=section.id!=='page-'+page});document.querySelectorAll('[data-page]').forEach(function(button){button.setAttribute('aria-selected',String(button.dataset.page===page))});document.querySelector('.content').scrollTop=0}
+function showPage(page){closePicker();if(page==='events'){renderEvents()}document.querySelectorAll('.form-section').forEach(function(section){section.hidden=section.id!=='page-'+page});document.querySelectorAll('[data-page]').forEach(function(button){button.setAttribute('aria-selected',String(button.dataset.page===page))});document.querySelector('.content').scrollTop=0}
 document.querySelectorAll('[data-page]').forEach(function(button){button.addEventListener('click',function(){showPage(button.dataset.page)})});
 $('actor-field').appendChild(field('c2','局内培养位置',['上位','中位','下位']));
 addFields('common-fields',[['c24','玩法模式']]);
 var routeField=document.createElement('div');routeField.className='field';var routeLabel=document.createElement('label');routeLabel.htmlFor='route-order';routeLabel.textContent='常规路线权重';routeField.appendChild(routeLabel);var routeButton=document.createElement('button');routeButton.type='button';routeButton.id='route-order';routeButton.className='equipment-summary';routeButton.setAttribute('aria-haspopup','dialog');routeField.appendChild(routeButton);$('common-strategy').appendChild(routeField);
 var editingRouteSeason=null,editingRouteStage=null,editingDestiny=false,s3RouteStage='prepareOctopus';
 var s3RouteStages={prepareOctopus:'备章鱼位刻印',huntOctopus:'追章鱼',shopAndHunt:'补刻印兼找章鱼',engraving:'补装备刻印',mask:'补面具',finish:'达标收尾'};
-function destinyTraditional(){return runOptions.recognitionLocale==='zh-TW'}
-function destinyOrderTitle(){return destinyTraditional()?'開局命運優先順序':'开局命运优先顺序'}
-function destinyLabel(name){return destinyTraditional()?boot.openingDestinies[name].nameTW:name}
+var destinyOrderTitle='开局命运优先顺序';
 function availableDestinies(){
  var selected=seasonAttribute(),tag=selected.season?'ds0'+selected.season:'',pool=boot.openingDestinies;
  return Object.keys(pool).filter(function(name){
@@ -256,7 +231,7 @@ function visibleDestinyOrder(available){
 }
 function updateDestinySummary(button){
  var order=visibleDestinyOrder(availableDestinies());
- button.textContent=order.length?order.map(destinyLabel).join(' → '):(destinyTraditional()?'依原規則自動選擇':'按原规则自动选');
+ button.textContent=order.length?order.join(' → '):('按原规则自动选');
  button.title=button.textContent
 }
 function routeOrderButton(){return editingDestiny?$('destiny-order'):editingRouteStage?$('s3-stage-route-order'):editingRouteSeason===null?routeButton:$('season-route-order')}
@@ -356,30 +331,30 @@ function renderRouteOrder(){
  clear($('route-available'));clear($('route-priority'));
  if(!editingDestiny){renderWeightEditor();return}
  var keys=availableDestinies(),order=visibleDestinyOrder(keys);updateDestinySummary(routeOrderButton());
- $('route-title').textContent=destinyOrderTitle();
- $('route-node-title').textContent=destinyTraditional()?'可選命運':'可选命运';
+ $('route-title').textContent=destinyOrderTitle;
+ $('route-node-title').textContent='可选命运';
  $('route-priority-title').textContent='选择顺序';
  $('route-auto').textContent='恢复自动';$('route-auto').disabled=!order.length;
  function showEffect(el,id){
   var row=boot.openingDestinies[id],detail=document.createElement('small');
-  detail.className='destiny-effect';detail.textContent=destinyTraditional()?row.effectTW:row.effectCN;
+  detail.className='destiny-effect';detail.textContent=row.effectCN;
   el.appendChild(detail)
  }
  keys.forEach(function(id){
   var button=document.createElement('button'),selected=order.includes(id);
   button.type='button';button.className='equipment-option';button.dataset.routeOption=String(id);
   button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));
-  button.textContent=(selected?'☑  ':'☐  ')+destinyLabel(id);showEffect(button,id);
+  button.textContent=(selected?'☑  ':'☐  ')+id;showEffect(button,id);
   button.addEventListener('click',function(){var next=order.slice(),index=next.indexOf(id);if(index<0)next.push(id);else next.splice(index,1);saveDestinyOrder(next)});
   $('route-available').appendChild(button)
  });
  if(!order.length){
   var empty=document.createElement('p');
-  empty.textContent=destinyTraditional()?'未遇到指定命運時，依原規則自動選擇。':'没遇到指定命运时，按原规则自动选。';
+  empty.textContent='没遇到指定命运时，按原规则自动选。';
   $('route-priority').appendChild(empty)
  }
  order.forEach(function(id,index){
-  var row=document.createElement('div'),label=document.createElement('span'),name=destinyLabel(id);
+  var row=document.createElement('div'),label=document.createElement('span'),name=id;
   row.className='equipment-order';row.dataset.routeChosen=String(id);
   label.textContent=(index+1)+'. '+name;showEffect(label,id);row.appendChild(label);
   var actions=[['↑','上移',-1],['↓','下移',1],['×','移除',0]];
@@ -433,6 +408,13 @@ if(boot.neutralCardMetadata){
 }else target('power-rows','c3','c5','c4','中立卡','c6');
 function neutralRows(){return runOptions.neutralCardGoals||[]}
 function primaryNeutralCard(){return specs[4].options[Number(values.c5)].trim()}
+function openingSummary(){
+ var attr=seasonAttribute(),element=attr.element??attr.season??0;
+ var names=values.c3?[primaryNeutralCard()].concat(neutralRows().map(function(row){return row.name})):[];
+ var name=names.find(function(n){return boot.neutralCardMetadata?.[n]?.openingElements?.includes(element)});
+ var prefix=attr.inherited?'按预设估计，进图后以实际法典为准。':'';
+ return prefix+(name?'开局刷「'+name+'」，未出则重开。':'当前开局卡池没有可刷目标，不会为中立卡重开。')
+}
 function neutralCardLabel(name,label){
  var card=boot.neutralCardMetadata?.[name.trim()];
  if(!card)return label;
@@ -498,13 +480,15 @@ function s3Value(id,value){
   return flags[index]
  }
  if(value!==undefined){
-  if(!enabled){data[key]=data[key].map(function(){return ''});if(!gear){data.mask='';data.marks=['','']}}
+  // A cleared mask retains the player's draft. Disabled legacy presets can
+  // also contain a sample mask and marks, which must not activate together.
+  if(!enabled&&(gear||data.mask))data[key]=data[key].map(function(){return ''});
   if(id==='s3-mask')data.mask=value;else data[key][index]=value;
   if(!gear){
    var legacy=boot.seasonRegistry[3].legacyMask;
    seasonOptions.mask=legacy[data.mask];values.c21=String(seasonOptions.mask)
   }
-  enabled=gear?data.gear.some(Boolean):Boolean(data.mask||data.marks.some(Boolean));
+  enabled=gear?data.gear.some(Boolean):Boolean(data.mask);
   setSeasonTarget(gear?'engraving':'mask',enabled)
  }
  return enabled?(id==='s3-mask'?data.mask:data[key][index]):''
@@ -512,7 +496,17 @@ function s3Value(id,value){
 function applySeasonTargets(season){
  var saved=rememberSeasonTargets();
  values.c17=season===3&&saved.engraving;values.c20=season===3&&saved.mask||season===5&&saved.memory;
- var power=boot.seasonRegistry[season].power;if(power)values.c21=String(seasonOptions[power])
+ var power=boot.seasonRegistry[season].power;
+ if(power){
+  values.c21=String(seasonOptions[power]);
+  values.c19=seasonOptions[power+'Strict']?'1':'0'
+ }
+}
+function powerStandard(power,label,title){
+ var key=power+'Strict';
+ return field('c19',label,['宽松','严苛'],title,[false,true],{
+  value:seasonOptions[key],change:function(strict){seasonOptions[key]=strict}
+ })
 }
 function selectSeason(season){if(season===seasonOptions.season)return;applySeasonTargets(season);seasonOptions.season=season;renderPowers()}
 function seasonAttribute(){
@@ -640,9 +634,9 @@ function renderPowers(){
  var seasonRoute=seasonRouteButton(String(attribute.season));
  $('season-strategy').appendChild(s3?s3CustomPolicy(seasonRoute):seasonRoute);
  if(attribute.season===5){
-  var bosses=rule.finalBosses,bossIds=Object.keys(bosses),locale=runOptions.recognitionLocale==='zh-TW'?1:0;
-  var labels=[locale?'自動選擇':'自动选择'].concat(bossIds.map(function(id){return bosses[id][locale]}));
-  $('season-strategy').appendChild(field('s5-final-boss',locale?'首領選擇':'首领选择',labels,null,['auto'].concat(bossIds),{
+  var bosses=rule.finalBosses,bossIds=Object.keys(bosses);
+  var labels=['自动选择'].concat(bossIds.map(function(id){return bosses[id][0]}));
+  $('season-strategy').appendChild(field('s5-final-boss','首领选择',labels,null,['auto'].concat(bossIds),{
    value:seasonOptions.s5Boss||'auto',change:function(value){seasonOptions.s5Boss=value}
   }));
   $('season-strategy').appendChild(check('s5-pause-final-shop','存档达标后，在最终首领前商店暂停',seasonOptions,'s5PauseQualifiedFinalShop'));
@@ -654,21 +648,18 @@ function renderPowers(){
    var panel=document.createElement('section'),heading=document.createElement('div');panel.className='s3-goal';heading.className='goal-heading';var title=document.createElement('h2');title.textContent=spec[0];heading.appendChild(title);panel.appendChild(heading);
    var row=document.createElement('div');row.className='s3-target-row';panel.appendChild(row);$('season-rows').appendChild(panel);
    var fields=spec[2]==='gear'?[['s3-gear-0','刻印一','gear'],['s3-gear-1','刻印二','gear'],['s3-gear-2','刻印三','gear']]:[['s3-mask','面具','mask'],['s3-marks-0','刻印一','marks'],['s3-marks-1','刻印二','marks']];
+   if(spec[2]==='mask'&&!values.c20){
+    fields=fields.slice(0,1);
+    var hint=document.createElement('p');hint.textContent='选好面具后可设置刻印。';panel.appendChild(hint)
+   }
    fields.forEach(function(f){
     var items=rule.catalog[f[2]];
-    if(f[2]==='gear'&&runOptions.recognitionLocale==='zh-TW'){
-     var saved=seasonOptions.s3.gear[Number(f[0].slice(-1))];
-     items=items.filter(function(i){return i[0]===saved||rule.catalog.gearCNOnly.indexOf(i[0])<0});
-    }
-    if(f[2]==='marks'){
-     var saved=seasonOptions.s3.marks[Number(f[0].slice(-1))];
-     var unavailable=runOptions.recognitionLocale==='zh-TW'?rule.catalog.marksCNOnly:rule.catalog.marksTWOnly;
-     items=items.filter(function(i){return i[0]===saved||unavailable.indexOf(i[0])<0});
-    }
     var column=document.createElement('div');column.className='s3-target-slot';
     column.appendChild(field(f[0],f[1],items.map(function(i){return i[1]}),f[1],items.map(function(i){return i[0]})));
-    var standardId=f[2]==='mask'?'c19':'s3-'+f[2]+'-strict-'+f[0].slice(-1);
-    var standard=field(standardId,f[1]+'判定标准',['宽松','严苛'],f[1]+'判定标准',f[2]==='mask'?null:[false,true]);
+    if(f[2]==='mask'&&!values.c20){row.appendChild(column);return}
+    var label=f[1]+'判定标准';
+    var standard=f[2]==='mask'?powerStandard('mask',label,label):
+     field('s3-'+f[2]+'-strict-'+f[0].slice(-1),label,['宽松','严苛'],label,[false,true]);
     standard.classList.add('s3-slot-standard');column.appendChild(standard);row.appendChild(column)
    })
   })
@@ -677,7 +668,7 @@ function renderPowers(){
   var named=seasonOptions.desireCards,attributes=seasonOptions.desireTypes;
   var eligible=Object.keys(cards).filter(function(name){return !attributes.length||attributes.indexOf(cards[name])>=0});
   function toggle(list,value){return list.indexOf(value)>=0?list.filter(function(v){return v!==value}):list.concat(value)}
-  var typeHint=named.length?'随卡牌 · '+targetName(cards[named[0]]):'不指定';
+  var typeHint=named.length?'随卡牌 · '+cards[named[0]]:'不指定';
   rows.appendChild(field('desire-type','欲望属性',types,null,types,{value:attributes,empty:typeHint,change:function(type){
    seasonOptions.desireTypes=toggle(attributes,type);
    seasonOptions.desireCards=named.filter(function(name){return seasonOptions.desireTypes.indexOf(cards[name])>=0});
@@ -723,13 +714,13 @@ function renderPowers(){
     setSeasonTarget('memory',index!==-1)
    }
   }));
-  if(values.c20)$('season-rows').appendChild(field('c19','判定标准',['宽松','严苛'],'卡牌记忆判定标准'));
+  if(values.c20)$('season-rows').appendChild(powerStandard('memory','判定标准','卡牌记忆判定标准'));
  }
  updateRows()
 }
-var editingEquipment=null,equipmentEditingLocked=false,equipmentFilter='神话';
+var editingEquipment=null,equipmentFilter='神话';
 function equipmentCatalog(slot){return specs[equipmentFields[slot].index].equipment}
-function equipmentName(slot,id){return targetName(id,equipmentCatalog(slot).items.find(function(item){return item.id===id}).name)}
+function equipmentName(slot,id){return equipmentCatalog(slot).items.find(function(item){return item.id===id}).name}
 function refreshEquipmentSummaries(){Object.keys(equipmentFields).forEach(function(slot){var button=$(equipmentFields[slot].target),names=equipmentChoices[slot].map(function(id){return equipmentName(slot,id)});button.textContent=names.length?names.join(' → '):'选择装备';button.title=names.join(' → ')})}
 function saveEquipment(){
  var spec=equipmentFields[editingEquipment],catalog=equipmentCatalog(editingEquipment),chosen=equipmentChoices[editingEquipment];
@@ -738,7 +729,6 @@ function saveEquipment(){
  refreshEquipmentSummaries();updateRows();renderEquipment()
 }
 function openEquipment(slot){
- if(equipmentEditingLocked)return;
  closePicker();editingEquipment=slot;var catalog=equipmentCatalog(slot),chosen=equipmentChoices[slot];
  equipmentFilter=chosen.length?catalog.items.find(function(item){return item.id===chosen[0]}).rarity:'神话';
  if(!catalog.items.some(function(item){return item.rarity===equipmentFilter}))equipmentFilter=catalog.items[0].rarity;
@@ -749,17 +739,17 @@ function renderEquipment(){
  var slot=editingEquipment,catalog=equipmentCatalog(slot),chosen=equipmentChoices[slot];clear($('equipment-filters'));clear($('equipment-available'));clear($('equipment-priority'));
  ['神话','传说','稀有','待采集核对'].forEach(function(rarity){
   if(!catalog.items.some(function(item){return item.rarity===rarity}))return;
-  var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=rarity;button.dataset.rarity=rarity;button.setAttribute('aria-pressed',String(equipmentFilter===rarity));button.addEventListener('click',function(){if(editingEquipment!==slot||equipmentEditingLocked)return;equipmentFilter=rarity;renderEquipment()});$('equipment-filters').appendChild(button)
+  var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=rarity;button.dataset.rarity=rarity;button.setAttribute('aria-pressed',String(equipmentFilter===rarity));button.addEventListener('click',function(){if(editingEquipment!==slot)return;equipmentFilter=rarity;renderEquipment()});$('equipment-filters').appendChild(button)
  });
  $('equipment-count').textContent='已选 '+chosen.length+' / 3';$('equipment-limit').textContent=chosen.length===3?'已达上限，可先移除再选择':'';
  catalog.items.filter(function(item){return item.rarity===equipmentFilter}).forEach(function(item){
-  var button=document.createElement('button'),selected=chosen.indexOf(item.id)!==-1;button.type='button';button.className='equipment-option';button.dataset.equipmentId=item.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+targetName(item.id,item.name);button.disabled=!selected&&chosen.length>=3;
-  button.addEventListener('click',function(){if(editingEquipment!==slot||equipmentEditingLocked)return;var index=chosen.indexOf(item.id);if(index!==-1)chosen.splice(index,1);else if(chosen.length<3)chosen.push(item.id);else return;saveEquipment()});$('equipment-available').appendChild(button)
+  var button=document.createElement('button'),selected=chosen.indexOf(item.id)!==-1;button.type='button';button.className='equipment-option';button.dataset.equipmentId=item.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+item.name;button.disabled=!selected&&chosen.length>=3;
+  button.addEventListener('click',function(){if(editingEquipment!==slot)return;var index=chosen.indexOf(item.id);if(index!==-1)chosen.splice(index,1);else if(chosen.length<3)chosen.push(item.id);else return;saveEquipment()});$('equipment-available').appendChild(button)
  });
  if(!chosen.length){var empty=document.createElement('p');empty.textContent='尚未选择装备';$('equipment-priority').appendChild(empty)}
  chosen.forEach(function(id,index){
   var row=document.createElement('div');row.className='equipment-order';row.dataset.chosenId=id;var label=document.createElement('span');label.textContent=(index+1)+'. '+equipmentName(slot,id);row.appendChild(label);
-  [['↑','上移',-1],['↓','下移',1],['×','移除',0]].forEach(function(action){var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=action[0];button.dataset.move=String(action[2]);button.setAttribute('aria-label',equipmentName(slot,id)+action[1]);button.disabled=action[2]===-1&&index===0||action[2]===1&&index===chosen.length-1;button.addEventListener('click',function(){if(editingEquipment!==slot||equipmentEditingLocked)return;if(action[2]===0)chosen.splice(index,1);else{chosen.splice(index,1);chosen.splice(index+action[2],0,id)}saveEquipment()});row.appendChild(button)});$('equipment-priority').appendChild(row)
+  [['↑','上移',-1],['↓','下移',1],['×','移除',0]].forEach(function(action){var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=action[0];button.dataset.move=String(action[2]);button.setAttribute('aria-label',equipmentName(slot,id)+action[1]);button.disabled=action[2]===-1&&index===0||action[2]===1&&index===chosen.length-1;button.addEventListener('click',function(){if(editingEquipment!==slot)return;if(action[2]===0)chosen.splice(index,1);else{chosen.splice(index,1);chosen.splice(index+action[2],0,id)}saveEquipment()});row.appendChild(button)});$('equipment-priority').appendChild(row)
  })
 }
 $('equipment-close').addEventListener('click',closeEquipment);
@@ -774,7 +764,7 @@ function eventOutcomeText(line){
  if(/；opt[0-9]+=/.test(line)&&/重新闪光/.test(text))text+='（具体类别待核实）';
  return text
 }
-function eventEquipmentName(name){return targetName(name,(eventCatalog.equipmentLabels||{})[name]||name)}
+function eventEquipmentName(name){return (eventCatalog.equipmentLabels||{})[name]||name}
 function eventOptionDetails(option){
  var lines=option.outcomes.map(eventOutcomeText);
  if((option.equipmentNames||[]).length)lines.push('装备线路：'+option.equipmentNames.map(eventEquipmentName).join('、')+'（可能包含后续分支）');
@@ -822,7 +812,7 @@ function renderEvents(){
  if(!eventEntry||!root.stages.some(function(e){return e.id===eventEntry}))eventEntry=root.stages[0].id;
  if(root.stages.length>1){var stage=field('event-stage','阶段',root.stages.map(function(e){return e.label}),'选择事件阶段',root.stages.map(function(e){return e.id}));stage.classList.add('wide');$('event-fields').appendChild(stage)}
  var entry=eventCatalog.events.find(function(e){return e.id===eventEntry}),chosen=eventPreferences[eventEntry]||[];
- var coverage=boot.eventCoverage&&boot.eventCoverage[runOptions.recognitionLocale||'zh-CN'],
+ var coverage=boot.eventCoverage,
      status=coverage&&coverage[entry.id],note;
  if(status==='options')note='此阶段已有选项录入。';
  else if(entry.covered)note='已有识别记录。';
@@ -856,23 +846,7 @@ renderEventRewards();
 $('event-combat').checked=eventCombat;$('event-combat').addEventListener('change',function(){eventCombat=this.checked;markChanged()});
 renderEvents();
 
-function syncCollectionControls(){
- var on=runOptions.collectionMode===true;
- equipmentEditingLocked=on;
- if(neutralGoalPanel)neutralGoalPanel.hidden=on||!values.c3;
- if(on)closeEquipment();
- Object.keys(equipmentFields).forEach(function(slot){$(equipmentFields[slot].target).disabled=on});
- ['octopus-pause-on-target','s5-pause-final-shop'].forEach(function(id){var input=$(id);if(input)input.disabled=on});
- ['c3','c7','c10','c13','c17','c20','c4','c8','c11','c14','c16','c19','route-order','season-route-order','s3-engraving-events-first','desire-type','desire-card','desire-inheritance','desire-donor-0','desire-donor-1','memory-target','s3-mask','s3-gear-0','s3-gear-1','s3-gear-2','s3-marks-0','s3-marks-1','octopus-retry','octopus-first-floor','octopus-exit-mode','claim-extra-rewards','continue-after-qualified','save-cleared-run','event-combat','event-remove-goal','event-copy-goal','event-category','event-name','event-stage','event-reward-toggle','event-reset'].forEach(function(id){var input=$(id);if(input)input.disabled=on});
- if(on)document.querySelectorAll('[data-enable] [data-select]').forEach(function(input){input.disabled=true});
- document.querySelectorAll('.s3-slot-standard [data-select]').forEach(function(input){input.disabled=on});
- ['s3-apply-efficiency','s3-simple-mode','s3-route-style','s3-route-stage','s3-stage-route-order','s3-reward-priority','s3-floor-1-retry','s3-waypoint-2-retry','s3-waypoint-2-octopus','s3-shop-removal-timing','s3-shop-gear-first','s3-meditation-timing','s3-opening-messenger'].forEach(function(id){
-  var input=$(id);if(input)input.disabled=on
- });
- if($('s3-farm-action'))$('s3-farm-action').disabled=on;
- if($('collection-hint'))$('collection-hint').hidden=!on;
-}
-function updateRows(){markChanged();document.querySelectorAll('[data-enable]').forEach(function(row){var on=values[row.dataset.enable]===true;row.classList.toggle('disabled',!on);if(row.classList.contains('s3-target-row'))row.parentElement.classList.toggle('is-disabled',!on);row.querySelectorAll('[data-select]').forEach(function(s){s.disabled=!on})});syncCollectionControls()}
+function updateRows(){markChanged();document.querySelectorAll('[data-enable]').forEach(function(row){var on=values[row.dataset.enable]===true;row.classList.toggle('disabled',!on);if(row.classList.contains('s3-target-row'))row.parentElement.classList.toggle('is-disabled',!on);row.querySelectorAll('[data-select]').forEach(function(s){s.disabled=!on})});if(neutralGoalPanel)neutralGoalPanel.hidden=!values.c3}
 var extraLabel=document.createElement('label'),extraInput=document.createElement('input'),extraText=document.createElement('span');extraLabel.className='check';extraInput.type='checkbox';extraInput.id='claim-extra-rewards';extraInput.checked=runOptions.claimExtraRewards;extraText.textContent='使用已有验证卡领奖';extraInput.addEventListener('change',function(){runOptions.claimExtraRewards=this.checked;markChanged()});extraLabel.appendChild(extraInput);extraLabel.appendChild(extraText);$('reward-checks').appendChild(extraLabel);
 // Keep both fields in DS1. Loading an old disabled limit must not reactivate
 // its remembered amount or rewrite it when the player edits another setting.
@@ -932,7 +906,7 @@ meditationToggle.addEventListener('change',function(){
  runOptions.safeMeditation=this.checked;syncMeditation();markChanged()
 });
 meditationMinimum.addEventListener('input',function(){readMeditationMinimum();markChanged()});
-$('recovery-fields').appendChild(field('c27','精神治疗',['不治疗','金币治疗'],'精神治疗',[0,2]));
+$('recovery-fields').appendChild(field('c27','精神治疗',['不治疗','金币治疗（清除受损档）'],'精神治疗',[0,2]));
 function positionPicker(source){var rect=source.getBoundingClientRect(),box=document.querySelector('.picker-box'),w=window.innerWidth,h=window.innerHeight,width=Math.min(Math.max(rect.width,230),w-24),below=h-rect.bottom-12,above=rect.top-12,height=Math.min(280,Math.max(below,above));box.style.width=width+'px';box.style.maxHeight=height+'px';box.style.left=Math.max(12,Math.min(rect.left,w-width-12))+'px';box.style.top=below>=above?(rect.bottom+4)+'px':'auto';box.style.bottom=below>=above?'auto':(h-rect.top+4)+'px'}
 
 window.addEventListener('resize',closePicker);document.querySelector('.content').addEventListener('scroll',closePicker);
@@ -947,11 +921,16 @@ function settingsSnapshot(){
 function renderGoalSummary(){
  var list=$('goal-summary'),rule=boot.seasonRegistry[seasonAttribute().season]||{targets:[]},s3=seasonOptions.s3;
  clear(list);
+ if(runOptions.openingEvent==='neutral-card'){
+  var hint=$('opening-hint'),opening=document.createElement('li'),line=document.createElement('span');
+  line.className='wide';line.textContent=openingSummary();opening.appendChild(line);list.appendChild(opening);
+  if(hint)hint.textContent=line.textContent
+ }
  function equippedNames(slot){return equipmentChoices[slot].map(function(id){return equipmentName(slot,id)}).join(' / ')}
  function markNames(marks,catalog){
   var counts=new Map();
   marks.forEach(function(name){if(name)counts.set(name,(counts.get(name)||0)+1)});
-  return Array.from(counts,function(pair){return targetName(catalog?(catalog.find(function(i){return i[0]===pair[0]})||[null,pair[0]])[1]:pair[0])+(pair[1]>1?' ×'+pair[1]:'')}).join(' / ')
+  return Array.from(counts,function(pair){return (catalog?(catalog.find(function(i){return i[0]===pair[0]})||[null,pair[0]])[1]:pair[0])+(pair[1]>1?' ×'+pair[1]:'')}).join(' / ')
  }
  function add(required,label){var li=document.createElement('li'),tag=document.createElement('span'),text=document.createElement('b');tag.textContent=required?'必须达成':'优先获取';text.textContent=label;li.appendChild(tag);li.appendChild(text);list.appendChild(li)}
  function addS3Marks(key,label,catalog){
@@ -960,27 +939,29 @@ function renderGoalSummary(){
    if(names.length)add(required,label+markNames(names,catalog))
   })
  }
- if(!runOptions.collectionMode){
-  Object.keys(equipmentFields).forEach(function(slot){var f=equipmentFields[slot];if(values[f.enable]&&equipmentChoices[slot].length)add(Number(values[f.required])===1,equippedNames(slot))});
-  if(values.c3){
-   add(Number(values.c4)===1,targetName(primaryNeutralCard())+' × '+(Number(values.c6)+1));
-   neutralRows().forEach(function(row){add(row.required,targetName(row.name)+' × '+row.count)})
-  }
-  if(rule.targets.indexOf('engraving')>=0&&values.c17)addS3Marks('gear','装备刻印：');
-  if(rule.targets.indexOf('mask')>=0&&values.c20){
-   if(s3.mask)add(Number(values.c19)===1,targetName((rule.catalog.mask.find(function(i){return i[0]===s3.mask})||[null,s3.mask])[1]));
-   if(s3.mask)addS3Marks('marks','面具刻印：',rule.catalog.marks);
-  }
-  if(rule.targets.indexOf('memory')>=0&&values.c20)add(Number(values.c19)===1,targetName(specs[20].options[Number(values.c21)].replace('记忆:效果依照预设构筑','').replace('，兼容旧设置','')));
-  if(rule.targets.indexOf('desire')>=0){
-   var base=seasonOptions.desireCards[0];
-   if(base&&seasonOptions.desireInheritance)add(false,targetName(base)+' · '+markNames([rule.catalog.cards[base]].concat(seasonOptions.desireInheritance)));
-   else if(base)add(false,'欲望卡 · '+targetName(base));
-   else if(seasonOptions.desireTypes.length)add(false,'欲望卡 · 仅筛属性 · '+seasonOptions.desireTypes.map(function(t){return targetName(t)}).join('／'));
-   else {var unset=document.createElement('li');unset.textContent='欲望卡 · 不指定';list.appendChild(unset)}
+ Object.keys(equipmentFields).forEach(function(slot){var f=equipmentFields[slot];if(values[f.enable]&&equipmentChoices[slot].length)add(Number(values[f.required])===1,equippedNames(slot))});
+ if(values.c3){
+  add(Number(values.c4)===1,primaryNeutralCard()+' × '+(Number(values.c6)+1));
+  neutralRows().forEach(function(row){add(row.required,row.name+' × '+row.count)})
+ }
+ if(rule.targets.indexOf('engraving')>=0&&values.c17)addS3Marks('gear','装备刻印：');
+ if(rule.targets.indexOf('mask')>=0){
+  if(values.c20&&s3.mask){
+   add(seasonOptions.maskStrict,(rule.catalog.mask.find(function(i){return i[0]===s3.mask})||[null,s3.mask])[1]);
+   addS3Marks('marks','面具刻印：',rule.catalog.marks)
+  }else if(!s3.mask&&s3.marks.some(Boolean)){
+   var draft=document.createElement('li');draft.textContent='未选择面具，已保存的刻印暂未生效';list.appendChild(draft)
   }
  }
- if(!list.children.length){var empty=document.createElement('li');empty.textContent=runOptions.collectionMode?'正在配置素材采集':'未启用刷取目标';list.appendChild(empty)}
+ if(rule.targets.indexOf('memory')>=0&&values.c20)add(Number(values.c19)===1,specs[20].options[Number(values.c21)].replace('记忆:效果依照预设构筑','').replace('，兼容旧设置',''));
+ if(rule.targets.indexOf('desire')>=0){
+  var base=seasonOptions.desireCards[0];
+  if(base&&seasonOptions.desireInheritance)add(false,base+' · '+markNames([rule.catalog.cards[base]].concat(seasonOptions.desireInheritance)));
+  else if(base)add(false,'欲望卡 · '+base);
+  else if(seasonOptions.desireTypes.length)add(false,'欲望卡 · 仅筛属性 · '+seasonOptions.desireTypes.join('／'));
+  else {var unset=document.createElement('li');unset.textContent='欲望卡 · 不指定';list.appendChild(unset)}
+ }
+ if(!list.children.length){var empty=document.createElement('li');empty.textContent='未启用刷取目标';list.appendChild(empty)}
 }
 function markChanged(){
  renderGoalSummary();
@@ -1068,6 +1049,7 @@ showPage('start');
 lastSaved=JSON.stringify(settingsSnapshot());renderGoalSummary();
 autoSaveReady=true;
 window.flushSugarSettings=flushAutoSave;
+window.hasPendingSugarSettings=()=>!!saveInFlight||JSON.stringify(settingsSnapshot())!==lastSaved;
 if(window.parent!==window&&window.parent.bindBattleEntry){
  selectTask=window.parent.bindBattleEntry(document,drawEntry);
  document.querySelectorAll('[data-task]').forEach(function(button){

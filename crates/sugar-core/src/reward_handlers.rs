@@ -144,7 +144,11 @@ impl Default for RecipientConfig {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RecipientTitle {
-    Memory { expected: GoalName, preset: bool },
+    Memory {
+        expected: GoalName,
+        allow_unread: bool,
+    },
+    PendingMemory,
     Taboo(GoalName),
     OpeningNeutral(GoalName),
     EventCard(GoalName),
@@ -201,6 +205,10 @@ pub struct RecipientEvidence {
 }
 
 impl RecipientEvidence {
+    fn conflicting_selection(&self) -> bool {
+        self.selected.iter().filter(|s| **s == Some(true)).count() > 1
+    }
+
     fn memory_name(&self) -> Option<&str> {
         self.memory_title
             .as_ref()
@@ -236,6 +244,20 @@ pub struct RecipientTarget {
 }
 
 impl RecipientTarget {
+    fn resolve_pending_memory(&mut self, view: &RecipientEvidence, ledger: &GoalLedger) {
+        if self.title == Some(RecipientTitle::PendingMemory)
+            && let Some(seen) = view.memory_name()
+        {
+            self.facts = crate::power_handlers::named_memory(ledger, seen)
+                .into_iter()
+                .collect();
+            self.title = Some(RecipientTitle::Memory {
+                expected: seen.into(),
+                allow_unread: true,
+            });
+        }
+    }
+
     pub fn card(actor: GoalActor, facts: Vec<GoalFact>) -> Self {
         Self {
             actor,
@@ -278,32 +300,7 @@ struct SelectedRecipient {
     gear_detail: Option<GearEvidence>,
     selected_at: u64,
     retries: u8,
-}
-
-// Compare the actual two readings, not the user's target label (which can be an alias).
-fn gear_matches(before: &GearEvidence, view: &RecipientEvidence) -> Match {
-    let Some(now) = &view.gear_detail else {
-        return Match::Unread;
-    };
-    let known_name = |item: &GearEvidence| {
-        item.identity == GearIdentity::Known
-            && item.name.as_ref().is_some_and(|name| name.as_str() != "■")
-    };
-    let known_mark =
-        |item: &GearEvidence| matches!(item.mark, EngravingRead::Known(_) | EngravingRead::Blank);
-    if before.slot.zip(now.slot).is_some_and(|(a, b)| a != b)
-        || known_name(before) && known_name(now) && before.name != now.name
-        || known_mark(before) && known_mark(now) && before.mark != now.mark
-    {
-        Match::No
-    } else if before.slot.is_some() && now.slot.is_none()
-        || known_name(before) && !known_name(now)
-        || known_mark(before) && !known_mark(now)
-    {
-        Match::Unread
-    } else {
-        Match::Yes
-    }
+    free_card_tx: Option<TransactionId>,
 }
 
 enum RecipientDecline {
@@ -377,21 +374,15 @@ impl RecipientState {
         if !paid && view.locked(gear, paid) {
             return Some(wait());
         }
-        if !paid && view.free_confirm_failed && !mandatory {
+        if !paid && view.free_confirm_failed {
             self.active = None;
-            return Some(if cfg.debug {
-                stop()
-            } else if view.free_leave_ready {
-                leave_recipient(gear, false, age)
-            } else {
-                wait()
-            });
+            return Some(unresponsive_recipient(cfg, view, gear, false, age));
         }
         if let Some(choice) = &mut self.active {
             let detail = choice
                 .gear_detail
                 .as_ref()
-                .map(|before| gear_matches(before, view));
+                .map(|before| before.matches_detail(view.gear_detail.as_ref()));
             if gear && !paid && detail == Some(Match::No) {
                 // Another free reward can use this same page. Let EquipmentState
                 // evaluate the visible item again on this frame.
@@ -399,20 +390,19 @@ impl RecipientState {
                 return None;
             }
             if paid {
-                let check =
-                    if gear && view.selected.iter().filter(|s| **s == Some(true)).count() > 1 {
-                        Match::No
-                    } else if let Some(result) = detail {
-                        result
-                    } else if let Some(expected) = &choice.target.desire {
-                        match &view.desire_title {
-                            Some(seen) if seen == expected => Match::Yes,
-                            Some(seen) if !matches!(seen.as_str().trim(), "" | "■") => Match::No,
-                            _ => Match::Unread,
-                        }
-                    } else {
-                        Match::Yes
-                    };
+                let check = if gear && view.conflicting_selection() {
+                    Match::No
+                } else if let Some(result) = detail {
+                    result
+                } else if let Some(expected) = &choice.target.desire {
+                    match &view.desire_title {
+                        Some(seen) if seen == expected => Match::Yes,
+                        Some(seen) if !matches!(seen.as_str().trim(), "" | "■") => Match::No,
+                        _ => Match::Unread,
+                    }
+                } else {
+                    Match::Yes
+                };
                 let elapsed = ctx.now_ms.saturating_sub(choice.selected_at);
                 match check {
                     Match::Unread if elapsed < 2000 => return Some(wait()),
@@ -432,13 +422,15 @@ impl RecipientState {
             Some(Self::card_target(cfg, view, ledger, age, mandatory, paid))
         };
         match target? {
-            Ok(target) => {
+            Ok(mut target) => {
+                target.resolve_pending_memory(view, ledger);
                 let point = actor_point(gear, target.actor);
                 self.active = Some(SelectedRecipient {
                     target,
                     gear_detail: view.gear_detail.clone(),
                     selected_at: ctx.now_ms,
                     retries: 0,
+                    free_card_tx: None,
                 });
                 let mut plan = same_page(point);
                 plan.commit.consume_opening = !paid;
@@ -548,12 +540,14 @@ impl RecipientState {
             return Err(RecipientDecline::Menu);
         }
         let mut held = view.held_card.as_ref();
-        if let Some(RecipientTitle::Memory { expected, preset }) =
-            held.and_then(|held| held.title.as_ref())
+        if let Some(RecipientTitle::Memory {
+            expected,
+            allow_unread,
+        }) = held.and_then(|held| held.title.as_ref())
         {
             match view.memory_name() {
                 Some(seen) if seen == expected.as_str() => {}
-                None if *preset => {}
+                None if *allow_unread => {}
                 None if age < 2000 => return Err(RecipientDecline::Wait),
                 _ => held = None,
             }
@@ -609,6 +603,7 @@ impl RecipientState {
         paid: bool,
     ) -> RewardPlan {
         let age = ctx.now_ms.saturating_sub(choice.selected_at);
+        choice.target.resolve_pending_memory(view, ledger);
         if let Some(RecipientTitle::Memory { expected, .. }) = &choice.target.title
             && view
                 .memory_name()
@@ -661,7 +656,10 @@ impl RecipientState {
                     leave_recipient(gear, paid, page_age)
                 };
             }
-            Some(RecipientTitle::Memory { preset: false, .. }) if view.memory_name().is_none() => {
+            Some(RecipientTitle::Memory {
+                allow_unread: false,
+                ..
+            }) if view.memory_name().is_none() => {
                 if age < 2000 {
                     return wait();
                 }
@@ -680,7 +678,8 @@ impl RecipientState {
             }
             _ => {}
         }
-        let selected = view.selected[actor_index(target.actor)];
+        let selected = view.selected[actor_index(target.actor)]
+            .map(|lit| lit && !view.conflicting_selection());
         // A free card can still be mandatory. Keep the assignment moving, but
         // don't credit an earlier offer when the visible title contradicts it.
         if !paid
@@ -690,13 +689,6 @@ impl RecipientState {
             && target.title.is_none()
         {
             facts.retain(|fact| !matches!(fact, GoalFact::Card(name) if name != seen));
-        }
-        if facts
-            .iter()
-            .any(|fact| matches!(fact, GoalFact::Memory { .. } | GoalFact::Card(_)))
-            && view.selected.iter().filter(|s| **s == Some(true)).count() != 1
-        {
-            facts.clear();
         }
         let ready = if paid {
             view.paid_ready
@@ -718,16 +710,17 @@ impl RecipientState {
                 choice.selected_at = ctx.now_ms;
                 return same_page(actor_point(gear, target.actor));
             }
-            if cfg.debug {
-                return stop();
+            // Only the lower controls distinguish the shop from a free assignment.
+            // While they are covered, allow the original selection to become visible.
+            if !paid
+                && !target.temporary
+                && !view.free_leave_ready
+                && !cfg.debug
+                && page_age < 5_000
+            {
+                return wait();
             }
-            return if paid || view.free_leave_ready {
-                leave_recipient(gear, paid, page_age)
-            } else if target.temporary {
-                stop()
-            } else {
-                wait()
-            };
+            return unresponsive_recipient(cfg, view, gear, paid, page_age);
         }
         if gear
             && target.actor == cfg.actor
@@ -773,7 +766,6 @@ impl RecipientState {
             && gear_mark.is_some_and(|(slot, mark)| {
                 target.actor == cfg.actor
                 && target.actor == ledger.actor()
-                && view.selected.iter().filter(|s| **s == Some(true)).count() == 1
                 && target
                     .wear
                     .as_ref()
@@ -845,6 +837,27 @@ impl RecipientState {
         if target.actor == ledger.actor() {
             plan.commit.card_target = card_target;
             plan.commit.assignment = assignment.map(|kind| (kind, tx));
+            if assignment.is_none()
+                && view.held_card.as_ref().and_then(|c| c.title.as_ref())
+                    == Some(&RecipientTitle::PendingMemory)
+            {
+                if let Some(RecipientTitle::Memory { expected, .. }) = &target.title
+                    && view.memory_name() == Some(expected.as_str())
+                    && crate::power_handlers::named_memory(ledger, expected.as_str()).is_none()
+                {
+                    plan.commit.memory_exhausted = true;
+                } else {
+                    plan.commit.assignment = Some((GoalKind::Memory, tx));
+                }
+            }
+            // One selection owns one visit, actor and card. NotSent restores this choice.
+            if !paid
+                && !gear
+                && card_target.is_some()
+                && matches!(target.title, None | Some(RecipientTitle::OpeningNeutral(_)))
+            {
+                plan.commit.replaces_free_card = choice.free_card_tx.replace(tx);
+            }
         }
         if paid && gear && view.shop_preview && target.actor == ledger.actor() {
             plan = plan.with_shop_preview();
@@ -905,6 +918,24 @@ pub(crate) fn leaving(tag: ActionTag, point: LogicalPoint) -> RewardPlan {
 
 pub(crate) fn escape_menu() -> RewardPlan {
     leaving(ActionTag::EscapeMenu, ESCAPE_MENU)
+}
+
+// The attempted action has consumed its final feedback frame.
+// Leave by the visible button if possible. Mandatory assignments have no skip.
+fn unresponsive_recipient(
+    cfg: &RecipientConfig,
+    view: &RecipientEvidence,
+    gear: bool,
+    paid: bool,
+    age: u64,
+) -> RewardPlan {
+    if cfg.debug {
+        stop()
+    } else if paid || view.free_leave_ready && (gear || !view.mandatory) {
+        leave_recipient(gear, paid, age)
+    } else {
+        RewardPlan::plain(RuleDecision::Hold(PauseReason::ActionNeedsUser))
+    }
 }
 
 pub(crate) fn leave_recipient(gear: bool, paid: bool, age: u64) -> RewardPlan {

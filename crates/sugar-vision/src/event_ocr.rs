@@ -80,7 +80,7 @@ impl EventOcrCatalog {
                     options
                         .iter()
                         .filter_map(|option| {
-                            current_option_alias(option["id"].as_str()?, option["text"].as_str()?)
+                            cn_option_variant(option["id"].as_str()?, option["text"].as_str()?)
                         })
                         .map(str::to_owned),
                 );
@@ -133,7 +133,7 @@ impl EventOcrCatalog {
                 // Folded headings use the order index, not the title lookup.
                 // Keep the same verified aliases available to both paths.
                 for (i, (id, label)) in choice.options.iter().zip(&text).enumerate() {
-                    if let Some(alias) = current_option_alias(id, label) {
+                    if let Some(alias) = cn_option_variant(id, label) {
                         let mut visible = text.clone();
                         visible[i] = alias.to_owned();
                         let variants = out.boards.entry(visible).or_default();
@@ -255,21 +255,23 @@ impl EventOcrCatalog {
             element,
         } = frame;
         evidence.require_verified_options = true;
-        let folded = collapsed(pixels, &catalog.title_calibration) || folded_outline(pixels);
-        evidence.title_folded = folded;
-        let title = if folded {
-            evidence.title = EventTitle::Collapsed;
-            None
-        } else {
-            evidence.title = EventTitle::OcrAttempted;
+        let short = collapsed(pixels, &catalog.title_calibration) || folded_outline(pixels);
+        let read_title = || {
             catalog
                 .title_calibration
                 .get("box")
                 .and_then(read_rect)
                 .and_then(|[x, y, w, h]| {
-                    entry_ocr::line(pixels, provider, OcrSite::EventHeader, Rect { x, y, w, h })
+                    // Preserve the top and bottom strokes in the same single-line read.
+                    let area = Rect {
+                        x,
+                        y: y - 2,
+                        w,
+                        h: h + 4,
+                    };
+                    entry_ocr::line(pixels, provider, OcrSite::EventHeader, area)
                 })
-                .map(|read| normalized_chinese(self.normalize_title(catalog, &read)))
+                .map(|read| normalized_chinese(&read))
                 .map(|title| {
                     if title == "子然业火" {
                         "孑然业火".to_owned()
@@ -277,6 +279,24 @@ impl EventOcrCatalog {
                         title
                     }
                 })
+        };
+        // A short outline can still contain a title. Only a catalog hit
+        // overrides the outline, never just the bright strokes below it.
+        let title = if !short {
+            read_title()
+        } else if evidence.selected_ordinal.is_none() && map_text_visible(pixels) {
+            read_title().filter(|name| {
+                self.by_title.contains_key(name) || self.reflections.contains_key(name)
+            })
+        } else {
+            None
+        };
+        let folded = short && title.is_none();
+        evidence.title_folded = folded;
+        evidence.title = if folded {
+            EventTitle::Collapsed
+        } else {
+            EventTitle::OcrAttempted
         };
         let mut review = EventTextReview {
             title: title.clone(),
@@ -448,6 +468,14 @@ impl EventOcrCatalog {
                 .cloned()
         };
         let verified = verified.or_else(|| {
+            if exact.is_some() || review.issue != Some(EventReviewIssue::UnknownOrder) {
+                return None;
+            }
+            self.corrected_order(labels.as_deref()?, &panels)
+                .filter(|bound| match_title(&bound.event))
+                .cloned()
+        });
+        let verified = verified.or_else(|| {
             (evidence.identity != EventIdentity::Ambiguous
                 && (title.as_deref() == Some("基尔肯的传令兵")
                     || title.is_none() && evidence.messenger))
@@ -592,7 +620,7 @@ impl EventOcrCatalog {
                 && option
                     .label
                     .as_deref()
-                    .and_then(|previous| current_option_alias(option.key.as_str(), previous))
+                    .and_then(|previous| cn_option_variant(option.key.as_str(), previous))
                     == Some(panel.label.as_str())
             {
                 option.label = Some(panel.label.clone());
@@ -651,28 +679,9 @@ impl EventOcrCatalog {
                 *evidence = candidate;
             }
         }
-        // During a folded, multi-stage entry the first readable text can precede the old
-        // board's stable frame. Preserve the existing one-time title reveal before acting.
-        if folded
-            && !anchored
-            && !evidence.messenger
-            && let Some(row) = catalog.events.iter().find(|row| row["id"] == bound.event)
-        {
-            evidence.reveal_title_before_choice = catalog
-                .events
-                .iter()
-                .any(|other| other["id"] != row["id"] && other["name"] == row["name"]);
-        }
         for option in &mut evidence.options {
             option.opening_remove_two = evidence.messenger && option.direct.remove == 2;
         }
-    }
-
-    fn normalize_title<'a>(&self, catalog: &'a Events, title: &'a str) -> &'a str {
-        catalog.title_calibration["aliases"]
-            .get(title)
-            .and_then(Value::as_str)
-            .unwrap_or(title)
     }
 
     fn unique(
@@ -696,6 +705,48 @@ impl EventOcrCatalog {
             return Err(EventIdentity::Ambiguous);
         }
         Ok(exact)
+    }
+
+    fn corrected_order(
+        &self,
+        labels: &[String],
+        panels: &[Option<PanelText>],
+    ) -> Option<&ChoiceBinding> {
+        let [Some(a), Some(b), Some(c)] = panels else {
+            return None;
+        };
+        // Only extend the two attested OCR confusions to unmatched boards. A change in the rewards must not qualify.
+        let (slot, expected, read) = match (a.body.as_str(), b.body.as_str(), c.body.as_str()) {
+            (
+                "获得装备[粉碎的使者之翼]",
+                "在所选主战员3张稀有及以上卡牌中选择1张复制",
+                "所有主战员压力减少6,生命值恢复100%" | "己方压力减少6,生命值恢复100%",
+            ) => (0, '殓', '验'),
+            (
+                "赋予选择装备刻印效果",
+                "信用点增加200",
+                "生命值减少20%,赋予1张随机卡牌卡利戈闪光",
+            ) => (2, '洒', '酒'),
+            _ => return None,
+        };
+        let other = 2 - slot;
+        if labels.len() != 3 || labels[1] == labels[other] || self.labels.contains(&labels[slot]) {
+            return None;
+        }
+        // The two distinct exact anchors must identify a single recorded order
+        // even when including catalog-only alternatives.
+        let agrees = |order: &&Vec<String>| {
+            order.len() == 3 && order[1] == labels[1] && order[other] == labels[other]
+        };
+        let mut orders = self.boards.keys().filter(agrees);
+        let order = orders.next()?;
+        if orders.next().is_some()
+            || self.blocked.keys().filter(agrees).any(|peer| peer != order)
+            || single_difference(&order[slot], &labels[slot]) != Some((expected, read))
+        {
+            return None;
+        }
+        self.unique(order, |_| true).ok()
     }
 
     fn catalog_bindings(
@@ -964,18 +1015,22 @@ fn prefer_context(
 }
 
 fn similar_label(option: &Value, observed: &str) -> bool {
-    option["text"].as_str().is_some_and(|expected| {
-        let expected = option_label(expected);
-        let length = expected.chars().count();
-        length >= 4
-            && observed.chars().count() == length
-            && expected
-                .chars()
-                .zip(observed.chars())
-                .filter(|(a, b)| a != b)
-                .count()
-                == 1
-    })
+    option["text"]
+        .as_str()
+        .is_some_and(|expected| single_difference(&option_label(expected), observed).is_some())
+}
+
+fn single_difference(expected: &str, observed: &str) -> Option<(char, char)> {
+    let length = expected.chars().count();
+    if length < 4 || observed.chars().count() != length {
+        return None;
+    }
+    let mut differences = expected
+        .chars()
+        .zip(observed.chars())
+        .filter(|(a, b)| a != b);
+    let pair = differences.next()?;
+    differences.next().is_none().then_some(pair)
 }
 
 fn exit_label(label: &str) -> bool {
@@ -1200,8 +1255,12 @@ fn labels_match(catalog: &Events, binding: &ChoiceBinding, panels: &[Option<Pane
     })
 }
 
-fn current_option_alias(id: &str, previous: &str) -> Option<&'static str> {
-    match (id, previous) {
+// The CN client has shown both wordings. A label such as 让他回去
+// also belongs to a different event, so keep aliases local to the option ID.
+fn cn_option_variant(id: &str, label: &str) -> Option<&'static str> {
+    match (id, label) {
+        ("uk_404_s01_02b-1_s2", "祈愿平安") => Some("祝贺平安"),
+        ("uk_404_s01_07a_s3", "让他们返回") => Some("让他回去"),
         ("uk_404_s01_02b-1_s2", "祝贺平安") => Some("祈愿平安"),
         ("uk_404_s01_07a_s3", "让他回去") => Some("让他们返回"),
         _ => None,
@@ -1213,7 +1272,7 @@ fn option_label_matches(option: &Value, observed: &str) -> bool {
         option_label(expected) == observed
             || option["id"]
                 .as_str()
-                .and_then(|id| current_option_alias(id, expected))
+                .and_then(|id| cn_option_variant(id, expected))
                 == Some(observed)
     })
 }
@@ -1322,6 +1381,26 @@ fn body_matches_option(option: &Value, panel: &PanelText, exact_board: bool) -> 
     true
 }
 
+/// Look for light strokes beyond the folded icon before reading a short header.
+fn map_text_visible(pixels: Pixels<'_>) -> bool {
+    let mut edges = 0;
+    for y in 170..189 {
+        let mut left = 255;
+        for x in 112..220 {
+            let [r, g, b] = pixels.absolute(x, y).unwrap_or([255; 3]);
+            let low = r.min(g).min(b);
+            if low >= 96 && r.max(g).max(b) - low <= 54 && low.saturating_sub(left) > 40 {
+                edges += 1;
+                if edges >= 64 {
+                    return true;
+                }
+            }
+            left = low;
+        }
+    }
+    false
+}
+
 /// The short title pill ends at a diamond. Match its edge contrast independent of map tint.
 fn folded_outline(pixels: Pixels<'_>) -> bool {
     let contrast = |y: i32, bright: &[i32], trough: i32, delta: u8| {
@@ -1389,6 +1468,116 @@ fn option_label(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cn_ship_wording_changes_do_not_rename_the_other_ship_stage() {
+        for (id, latest, previous) in [
+            ("uk_404_s01_02b-1_s2", "祈愿平安", "祝贺平安"),
+            ("uk_404_s01_07a_s3", "让他们返回", "让他回去"),
+        ] {
+            for (stored, visible) in [(latest, previous), (previous, latest)] {
+                let option = serde_json::json!({"id": id, "text": stored});
+                assert!(option_label_matches(&option, visible));
+            }
+        }
+        let other = serde_json::json!({"id":"uk_404_s01_02a_s2","text":"让他回去"});
+        assert!(!option_label_matches(&other, "让他们返回"));
+    }
+
+    #[test]
+    fn mural_accepts_both_party_wordings_only_with_unchanged_rewards() {
+        let mut index = EventOcrCatalog::default();
+        let order = ["收殓破碎神性", "任身躯沉入执念", "将身体托付于思念。"].map(str::to_owned);
+        index.boards.insert(
+            order.to_vec(),
+            vec![ChoiceBinding {
+                event: "uk_402_s01_18a".into(),
+                options: vec!["a".into(), "b".into(), "c".into()],
+            }],
+        );
+        let mut seen = order;
+        seen[0] = "收验破碎神性".into();
+        for (body, expected) in [
+            ("所有主战员压力减少6,生命值恢复100%", true),
+            ("己方压力减少6,生命值恢复100%", true),
+            ("己方压力减少9,生命值恢复100%", false),
+            ("己方压力增加6,生命值恢复100%", false),
+            ("己方压力减少6,生命值恢复10%", false),
+        ] {
+            let panels = [
+                "获得装备[粉碎的使者之翼]",
+                "在所选主战员3张稀有及以上卡牌中选择1张复制",
+                body,
+            ]
+            .map(|text| {
+                Some(PanelText {
+                    body: text.into(),
+                    ..Default::default()
+                })
+            });
+            assert_eq!(
+                index.corrected_order(&seen, &panels).is_some(),
+                expected,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_misread_label_needs_unique_neighbors_and_unchanged_rewards() {
+        let mut index = EventOcrCatalog::default();
+        let order = ["认同侵蚀美学", "追忆往昔荣光", "向纪念碑泼洒赤色液体"].map(str::to_owned);
+        index.boards.insert(
+            order.to_vec(),
+            vec![ChoiceBinding {
+                event: "critic".into(),
+                options: vec!["a".into(), "b".into(), "c".into()],
+            }],
+        );
+        let mut seen = order.clone();
+        seen[2] = "向纪念碑泼酒赤色液体".into();
+        let mut panels = [
+            "赋予选择装备刻印效果",
+            "信用点增加200",
+            "生命值减少20%,赋予1张随机卡牌卡利戈闪光",
+        ]
+        .map(|body| {
+            Some(PanelText {
+                body: body.into(),
+                ..Default::default()
+            })
+        });
+        assert!(index.corrected_order(&seen, &panels).is_some());
+        seen.swap(0, 1);
+        assert!(index.corrected_order(&seen, &panels).is_none());
+        seen.swap(0, 1);
+        for body in ["信用点减少200", "信用点增加20", "获得卡牌[拦截]", ""] {
+            panels[1].as_mut().unwrap().body = body.into();
+            assert!(index.corrected_order(&seen, &panels).is_none());
+        }
+        panels[1].as_mut().unwrap().body = "信用点增加200".into();
+        for (expected, observed) in [
+            ("选择左侧卡牌", "选择右侧卡牌"),
+            ("移除1张牌", "移除2张牌"),
+            ("确认要购买", "确认不购买"),
+            ("消耗100点", "消耗200点"),
+            ("获得卡牌[拦截]", "获得卡牌[拦击]"),
+        ] {
+            let mut candidate = order.to_vec();
+            candidate[2] = expected.into();
+            let mut altered = seen.clone();
+            altered[2] = observed.into();
+            let mut other = EventOcrCatalog::default();
+            other
+                .boards
+                .insert(candidate, index.boards[order.as_slice()].clone());
+            assert!(other.corrected_order(&altered, &panels).is_none());
+        }
+        let mut peer = order.to_vec();
+        peer[2] = "返回".into();
+        index.blocked.insert(peer, BTreeSet::from(["other".into()]));
+        assert!(index.corrected_order(&seen, &panels).is_none());
+    }
 
     #[test]
     fn beast_tracks_needs_both_reward_lines_to_disambiguate() {

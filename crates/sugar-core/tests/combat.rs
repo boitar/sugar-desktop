@@ -1047,12 +1047,7 @@ fn sortie_does_not_accept_native_auto() {
     );
 }
 
-#[test]
-fn a_resolved_card_choice_interrupts_pure_hand_receipt_wait_without_bookkeeping() {
-    let mut r = run(config(Strategy::Yuki));
-    let mut o = board(Some(false));
-    let play = action(warm(&mut r, &o), BattlePlay);
-    r.control(310, EngineEvent::Delivery(play.attempt, Sent));
+fn show_choices(o: &mut RoundObservation) {
     o.common.battle.card_choice = true;
     let pane = &mut o.common.battle.combat;
     *pane = CombatView {
@@ -1074,8 +1069,107 @@ fn a_resolved_card_choice_interrupts_pure_hand_receipt_wait_without_bookkeeping(
         ],
         ..Default::default()
     };
+}
+
+#[test]
+fn a_resolved_card_choice_interrupts_pure_hand_receipt_wait_without_bookkeeping() {
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(false));
+    let play = action(warm(&mut r, &o), BattlePlay);
+    r.control(310, EngineEvent::Delivery(play.attempt, Sent));
+    show_choices(&mut o);
     wait(frame(&mut r, 1000, &o));
     wait(frame(&mut r, 1130, &o));
     action(frame(&mut r, 1260, &o), BattleCardChoice);
     assert_eq!(r.combat.cards_played, 0);
+}
+
+#[test]
+fn sent_auto_off_yields_to_stable_choices_then_rechecks_the_switch() {
+    for auto in [false, true] {
+        let mut r = run(config(Strategy::Yuki));
+        let mut o = board(Some(true));
+        let off = action(warm(&mut r, &o), BattleAuto);
+        r.control(330, EngineEvent::Delivery(off.attempt, Sent));
+        show_choices(&mut o);
+        wait(frame(&mut r, 1000, &o));
+        wait(frame(&mut r, 1130, &o));
+        let pick = action(frame(&mut r, 1260, &o), BattleCardChoice);
+        assert_eq!(pick.input, InputCommand::Tap([764, 359].into()));
+        r.control(1290, EngineEvent::Delivery(pick.attempt, Sent));
+        wait(frame(&mut r, 1900, &o));
+
+        let turn = board(Some(auto));
+        wait(frame(&mut r, 2100, &turn));
+        wait(frame(&mut r, 2230, &turn));
+        let next = frame(&mut r, 2360, &turn);
+        action(next, if auto { BattleAuto } else { BattlePlay });
+        assert_eq!((r.combat.cards_played, r.combat.turns), (0, 0));
+    }
+}
+
+#[test]
+fn auto_off_keeps_waiting_through_a_flash_incomplete_choices_and_animation() {
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(true));
+    let off = action(warm(&mut r, &o), BattleAuto);
+    r.control(330, EngineEvent::Delivery(off.attempt, Sent));
+    show_choices(&mut o);
+    wait(frame(&mut r, 1000, &o));
+    for (start, slot) in [(1130, 1), (1520, 0)] {
+        o.common.battle.combat.choices[slot] = None;
+        for at in [start, start + 130, start + 260] {
+            wait(frame(&mut r, at, &o));
+        }
+    }
+    o.common.battle.card_choice = false;
+    for at in [1910, 2040, 2170, 2300] {
+        wait(frame(&mut r, at, &o));
+    }
+    for at in [2430, 2560, 2690] {
+        wait(frame(&mut r, at, &board(Some(true))));
+    }
+    assert_eq!((r.combat.cards_played, r.combat.turns), (0, 0));
+}
+
+#[test]
+fn a_choice_does_not_resolve_an_unreported_or_uncertain_auto_switch() {
+    for report in [None, Some(DeliveryUnknown), Some(TimedOut), Some(NotSent)] {
+        let mut r = run(config(Strategy::Yuki));
+        let mut o = board(Some(true));
+        let off = action(warm(&mut r, &o), BattleAuto);
+        if let Some(result) = report {
+            r.control(330, EngineEvent::Delivery(off.attempt, result));
+        }
+        show_choices(&mut o);
+        wait(frame(&mut r, 1000, &o));
+        if report == Some(NotSent) {
+            // The rejected gesture is gone. The panel can be handled on its own.
+            action(frame(&mut r, 1130, &o), BattleCardChoice);
+            assert_eq!(r.combat.rejected_inputs, 1);
+        } else {
+            wait(frame(&mut r, 1130, &o));
+            wait(frame(&mut r, 1260, &o));
+        }
+        assert_eq!((r.combat.cards_played, r.combat.turns), (0, 0));
+    }
+}
+
+#[test]
+fn a_choice_after_end_turn_does_not_prove_a_new_turn() {
+    let mut r = run(CombatConfig {
+        auto_end_turn: true,
+        ..config(Strategy::Yuki)
+    });
+    let mut o = board(Some(false));
+    o.common.battle.combat.ap = Some(0);
+    o.common.battle.combat.hand[1].as_mut().unwrap().cost = Some(1);
+    wait(warm(&mut r, &o));
+    let end = action(frame(&mut r, 700, &o), BattleEndTurn);
+    r.control(730, EngineEvent::Delivery(end.attempt, Sent));
+    show_choices(&mut o);
+    wait(frame(&mut r, 1500, &o));
+    wait(frame(&mut r, 1630, &o));
+    action(frame(&mut r, 1760, &o), BattleCardChoice);
+    assert_eq!((r.combat.cards_played, r.combat.turns), (0, 0));
 }

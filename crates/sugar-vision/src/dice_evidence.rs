@@ -76,9 +76,9 @@ impl DiceDetector {
     }
 
     pub fn is_crystal_recharge(&self, pixels: Pixels<'_>) -> bool {
-        self.0
-            .iter()
-            .any(|stage| stage.id == DiceStage::InsufficientHourglass && stage.matches(pixels))
+        self.0.iter().any(|stage| {
+            stage.id == DiceStage::InsufficientHourglass && stage.offset(pixels).is_some()
+        })
     }
 
     pub(crate) fn recharge_cancel_point(&self, pixels: Pixels<'_>) -> Option<LogicalPoint> {
@@ -106,14 +106,16 @@ impl DiceDetector {
             ) || linked_dice
                 && matches!(page, PageId::Story | PageId::Unknown | PageId::Notice))
         {
-            self.0.iter().find(|stage| stage.matches(pixels))
+            self.0
+                .iter()
+                .find_map(|stage| stage.offset(pixels).map(|offset| (stage, offset)))
         } else {
             None
         };
         DiceEvidence {
-            stage: matched.map(|stage| stage.id),
-            point: matched.and_then(|stage| {
-                (stage.id != DiceStage::InsufficientHourglass || recharge_cancel_visible(pixels))
+            stage: matched.map(|(stage, _)| stage.id),
+            point: matched.and_then(|(stage, (dx, dy))| {
+                (stage.id != DiceStage::InsufficientHourglass || cancel_visible_at(pixels, dx, dy))
                     .then_some(stage.point)
             }),
             linked_dice,
@@ -122,14 +124,26 @@ impl DiceDetector {
 }
 
 impl Stage {
-    fn matches(&self, pixels: Pixels<'_>) -> bool {
-        self.groups.iter().any(|group| {
-            group.iter().all(|test| {
-                pixels
-                    .absolute(test.x, test.y)
-                    .is_some_and(|rgb| test.color.matches(rgb, 1.0))
+    fn offset(&self, pixels: Pixels<'_>) -> Option<(i32, i32)> {
+        let matches = |dx, dy| {
+            self.groups.iter().any(|group| {
+                group.iter().all(|test| {
+                    pixels
+                        .absolute(test.x + dx, test.y + dy)
+                        .is_some_and(|rgb| test.color.matches(rgb, 1.0))
+                })
             })
-        })
+        };
+        if matches(0, 0) {
+            return Some((0, 0));
+        }
+        if self.id != DiceStage::InsufficientHourglass {
+            return None;
+        }
+        // Match the entire charge icon group and its cancel button at one offset.
+        (1..=3)
+            .flat_map(|d| [(d, 0), (-d, 0), (0, d), (0, -d)])
+            .find(|&(dx, dy)| matches(dx, dy))
     }
 }
 
@@ -159,15 +173,19 @@ pub(crate) fn recharge_dialog_visible(pixels: Pixels<'_>) -> bool {
 }
 
 pub(crate) fn recharge_cancel_visible(pixels: Pixels<'_>) -> bool {
+    cancel_visible_at(pixels, 0, 0)
+}
+
+fn cancel_visible_at(pixels: Pixels<'_>, dx: i32, dy: i32) -> bool {
     [(328, 570), (627, 570)].into_iter().all(|(x, y)| {
         pixels
-            .absolute(x, y)
+            .absolute(x + dx, y + dy)
             .is_some_and(|rgb| rgb.into_iter().all(|v| v >= 225))
     }) && [(267, 560), (274, 567), (286, 562), (267, 581)]
         .into_iter()
         .all(|(x, y)| {
             pixels
-                .absolute(x, y)
+                .absolute(x + dx, y + dy)
                 .is_some_and(|rgb| rgb.into_iter().all(|v| v <= 165))
         })
 }

@@ -20,7 +20,6 @@ pub enum OcrSite {
     EventChoiceText,
     FreeEquipmentRefresh,
     EquipmentRefineButton,
-    S5BossTitle,
     MemoryTitle,
     MemoryRefreshCount,
     ShopCredits,
@@ -89,7 +88,6 @@ pub enum OcrProbe {
     MaskEngravingReceipt(Rect),
     EventTitle(Rect),
     FreeEquipmentRefresh,
-    S5BossTitle { center: i32 },
     MemoryTitle { page: u16, index: u8 },
     MemoryRefreshCount { index: u8 },
     ShopCredits(Rect),
@@ -105,9 +103,6 @@ impl OcrProbe {
             Self::MaskEngravingReceipt(rect) => (OcrSite::MaskEngravingReceipt, rect),
             Self::EventTitle(rect) => (OcrSite::EventTitle, rect),
             Self::FreeEquipmentRefresh => (OcrSite::FreeEquipmentRefresh, area(96, 610, 900, 100)),
-            Self::S5BossTitle { center } if (82..=1198).contains(&center) => {
-                (OcrSite::S5BossTitle, area(center - 82, 495, 164, 31))
-            }
             Self::MemoryTitle { page: 30, .. } => (OcrSite::MemoryTitle, area(204, 182, 185, 29)),
             Self::MemoryTitle {
                 page: 60 | 63,
@@ -173,7 +168,6 @@ mod tests {
             OcrProbe::MaskEngravingReceipt(rect),
             OcrProbe::EventTitle(rect),
             OcrProbe::FreeEquipmentRefresh,
-            OcrProbe::S5BossTitle { center: 460 },
             OcrProbe::MemoryTitle { page: 60, index: 1 },
             OcrProbe::MemoryRefreshCount { index: 1 },
             OcrProbe::ShopCredits(rect),
@@ -196,7 +190,7 @@ mod tests {
                 })
                 .collect(),
         );
-        assert_eq!(stub.0.len(), 9);
+        assert_eq!(stub.0.len(), probes.len());
         for probe in probes {
             assert_eq!(
                 probe.read(pixels, &stub),

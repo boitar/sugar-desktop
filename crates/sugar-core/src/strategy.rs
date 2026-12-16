@@ -56,6 +56,15 @@ pub struct BuildPlan {
     pub upgrades: Vec<GearUpgrade>,
 }
 
+impl Round {
+    pub(crate) fn save_quota_without_storage(&self) -> bool {
+        !self.config.season.collecting
+            && self.config.entry.qualified_saves > 0
+            && self.config.entry.complete_rounds == 0
+            && self.codex.entering_god_codex()
+    }
+}
+
 impl BuildPlan {
     pub fn from_round(round: &Round) -> Self {
         // A zero map may provide S1 events without a seasonal reward cohort.
@@ -66,6 +75,12 @@ impl BuildPlan {
         let mut upgrades = Vec::new();
         let [focus, next, reason] = if round.config.season.collecting {
             lines("素材采集", "按采集路线推进", "本轮不检查刷取目标")
+        } else if round.save_quota_without_storage() {
+            lines(
+                "神之介入法典无法留档",
+                "本局不计入达标留档份数",
+                "如需按份数停止，请改用可留档的法典",
+            )
         } else if round.config.entered_codex.is_some()
             && round.entry.stop.is_none()
             && let Some(problem) = round.config.entry.limit_problem(&round.goals)
@@ -87,11 +102,46 @@ impl BuildPlan {
             )
         } else if let Some(result) = round.common.flow.storage_result {
             let outcome = match result {
+                StorageResult::Qualified if !round.goals.has_required_goals() => {
+                    "已保留存档，无必达门槛"
+                }
                 StorageResult::Qualified => "已保留达标存档",
                 StorageResult::Kept => "已按设置保留存档",
                 StorageResult::Discarded => "本轮未留档",
             };
             lines(outcome, "可在统计中查看本轮记录", "已离开仓库")
+        } else if round.config.routes.event.opening_policy
+            == crate::route_events::OpeningPolicy::NeutralCard
+            && (round.rewards.cards.opening_card_rarity().is_some()
+                || round.engine.current_page() == Some(PageId::OpeningDestiny)
+                || !round.entry.active_run()
+                    && matches!(
+                        round.engine.current_page(),
+                        None | Some(
+                            PageId::Home
+                                | PageId::HomeAlternate
+                                | PageId::Formation
+                                | PageId::CodexSlot
+                                | PageId::SeasonList
+                        )
+                    ))
+        {
+            match round
+                .config
+                .neutral
+                .opening_target(&round.goals, round.config.run_element())
+            {
+                Some((name, _)) => lines(
+                    format!("开局刷「{}」", name.as_str()),
+                    "未出目标则重开",
+                    "按当前开局卡池和目标顺序选择",
+                ),
+                None => lines(
+                    "本局不开局刷卡",
+                    "继续按原策略推进",
+                    "当前开局卡池没有可刷目标",
+                ),
+            }
         } else if season == Season::S3
             && matches!(
                 round.engine.current_page(),
@@ -709,7 +759,21 @@ mod tests {
         assert!(!kept.focus.contains("达标"));
         assert!(kept.focus.contains("保留"));
         round.common.flow.storage_result = Some(StorageResult::Qualified);
-        assert!(BuildPlan::from_round(&round).focus.contains("达标"));
+        assert!(BuildPlan::from_round(&round).focus.contains("无必达门槛"));
+    }
+
+    #[test]
+    fn a_retained_priority_only_save_is_not_presented_as_meeting_a_requirement() {
+        for required in [false, true] {
+            let mut round = run(
+                Season::S4,
+                vec![GoalTarget::cards(&[("拦截".into(), 4, required)]).unwrap()],
+            );
+            round.common.flow.storage_result = Some(StorageResult::Qualified);
+            let plan = BuildPlan::from_round(&round);
+            assert_eq!(plan.focus.contains("达标"), required);
+            assert_eq!(plan.focus.contains("无必达门槛"), !required);
+        }
     }
 
     #[test]

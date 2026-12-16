@@ -97,6 +97,230 @@ fn delayed_login_outlasts_the_general_watchdog_but_only_on_login() {
 }
 
 #[test]
+fn flash_backdrop_preserves_choices_for_a_stable_preset_without_a_board_id() {
+    use sugar_core::reward_cards::FlashBadge;
+    for stable in [false, true] {
+        let mut cfg = RoundConfig::default();
+        cfg.cards.enabled = true;
+        let mut round = run(cfg, vec![]);
+        let mut first = None;
+        for seq in 1..=20 {
+            let now = (seq - 1) * 500;
+            let mut view = RoundObservation::default();
+            view.cards.flash_right_skip_ready = Some(true);
+            if now == 7000 || (stable && now > 7000) {
+                view.cards.flash_visible = [Some(true); 3];
+                view.cards.flash_badges = [Some(FlashBadge::Ordinary); 3];
+                view.cards.recommendations[0] = Some(true);
+            } else {
+                // Background colors alone can make two slots appear occupied.
+                view.cards.flash_visible = [Some(false), Some(true), Some(true)];
+                view.cards.flash_blank_candidate = true;
+            }
+            match round
+                .on_frame(now, frame(seq, PageId::FlashEffect, None), &view)
+                .engine
+            {
+                EngineStep::Wait(_) => {}
+                EngineStep::Act(intent) => {
+                    first = Some((now, intent.action, intent.input));
+                    break;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let (at, action, input) = first.expect("blank frames must also reach a bounded exit");
+        if stable {
+            assert_eq!((at, action), (7500, ActionTag::FlashEffectChoose));
+            assert_eq!(input, InputCommand::Tap([323, 333].into()));
+        } else {
+            assert_eq!(action, ActionTag::FlashEffectSkip);
+        }
+    }
+}
+
+#[test]
+fn flash_effect_exhaustion_waits_for_the_last_tap_and_belongs_to_one_board() {
+    use sugar_core::{BoardFingerprint, MotionFingerprint, Watchdog, reward_cards::FlashBadge};
+    for (new_board, skip) in [(false, false), (false, true), (true, true)] {
+        let mut round = run(RoundConfig::default(), vec![]);
+        round.engine = sugar_core::Engine::new(
+            EngineConfig {
+                watchdog: Watchdog::Disabled,
+                ..Default::default()
+            },
+            0,
+        );
+        let mut view = RoundObservation::default();
+        view.cards.flash_visible = [Some(true); 3];
+        view.cards.flash_badges = [Some(FlashBadge::Divine); 3];
+        view.cards.recommendations = [Some(false); 6];
+        view.cards.recommendations[0] = Some(true);
+        let mut actions = vec![];
+        let mut held = false;
+        for seq in 1..=70 {
+            let now = seq * 250;
+            let changed = new_board && actions.len() >= 4;
+            let mut f = frame(seq, PageId::FlashEffectNext, None)
+                .with_board(BoardFingerprint(if changed { 2 } else { 1 }));
+            f.motion = Some(MotionFingerprint(seq));
+            view.cards.recommendations[0] = Some(!changed);
+            view.cards.recommendations[2] = Some(changed);
+            view.cards.flash_right_skip_ready = Some(skip && actions.len() >= 4);
+            match round.on_frame(now, f, &view).engine {
+                EngineStep::Act(intent) => {
+                    actions.push((now, intent.action));
+                    sent(&mut round, now + 1, &intent);
+                    if changed {
+                        assert_eq!(intent.input, InputCommand::Tap([969, 299].into()));
+                        break;
+                    }
+                }
+                EngineStep::HoldForUser(PauseReason::ActionNeedsUser) => {
+                    assert!(now >= actions.last().unwrap().0 + if skip { 3000 } else { 1500 });
+                    held = true;
+                    break;
+                }
+                EngineStep::Wait(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        let mut expected = vec![ActionTag::FlashEffectChoose; 4];
+        if new_board {
+            expected.push(ActionTag::FlashEffectChoose);
+        } else if skip {
+            expected.extend([ActionTag::FlashEffectSkip; 2]);
+            assert!(actions[4].0 >= actions[3].0 + 1500);
+        }
+        assert_eq!(actions.iter().map(|a| a.1).collect::<Vec<_>>(), expected);
+        assert_eq!(held, !new_board);
+    }
+}
+
+#[test]
+fn flash_list_retries_only_its_own_highlighted_preset_then_exits_once() {
+    use sugar_core::reward_cards::{DeckCard, DeckCardId, DeckEvidence};
+    for case in [
+        "same",
+        "same-slot",
+        "other-row",
+        "pin-lost",
+        "other",
+        "disabled",
+        "unselected",
+        "unknown-origin",
+        "detail",
+        "late-after-detail",
+        "ambiguous",
+    ] {
+        let mut round = run(RoundConfig::default(), vec![]);
+        let mut view = RoundObservation::default();
+        view.cards.skip_ready = Some(true);
+        view.cards.deck = Some(DeckEvidence {
+            bottom: true,
+            loaded: Some(true),
+            presets: vec![DeckCard {
+                id: DeckCardId {
+                    row: 1,
+                    column: 1,
+                    preset: true,
+                },
+                pin: [541, 390].into(),
+                selected: Some(false),
+                title: None,
+            }],
+            ..Default::default()
+        });
+        let mut actions = vec![];
+        let mut detail_closed = None;
+        for seq in 1..=120 {
+            let now = seq * 250;
+            let submitted = actions.contains(&ActionTag::FlashPresetConfirm);
+            let selected = case == "unknown-origin" || !actions.is_empty() && case != "unselected";
+            let deck = view.cards.deck.as_mut().unwrap();
+            let presets = &mut deck.presets;
+            let card = &mut presets[0];
+            card.selected = Some(selected);
+            if submitted && matches!(case, "same-slot" | "other-row" | "pin-lost") {
+                let mut ordinary = card.clone();
+                ordinary.id.preset = false;
+                if case == "other-row" {
+                    ordinary.id.row = 0;
+                    ordinary.pin = [541, 86].into();
+                }
+                deck.ordinary = Some(vec![ordinary]);
+                if case == "pin-lost" {
+                    card.selected = Some(false);
+                }
+            }
+            if submitted && case == "other" {
+                card.id.column = 2;
+            }
+            if submitted && case == "ambiguous" && presets.len() == 1 {
+                let mut second = presets[0].clone();
+                second.id.column = 2;
+                presets.push(second);
+            }
+            view.cards.confirm_ready = Some(selected && !(submitted && case == "disabled"));
+            let late = case == "late-after-detail";
+            let second_sent = actions
+                .iter()
+                .filter(|&&tag| tag == ActionTag::FlashPresetConfirm)
+                .count()
+                == 2;
+            let current = if late && detail_closed.is_some_and(|closed| seq > closed + 2) {
+                // The list echoed for just two frames. Its last confirm succeeded.
+                frame(seq, PageId::FlashEffect, None)
+            } else if detail_closed.is_none()
+                && ((case == "detail" && submitted) || (late && second_sent))
+            {
+                frame(seq, PageId::CardDetail, Some(0))
+            } else {
+                frame(seq, PageId::FlashList, Some(1))
+            };
+            match round.on_frame(now, current, &view).engine {
+                EngineStep::Act(intent) => {
+                    if intent.action == ActionTag::CloseCardDetail {
+                        detail_closed = Some(seq);
+                    }
+                    actions.push(intent.action);
+                    sent(&mut round, now + 1, &intent);
+                }
+                EngineStep::Recover(_) => break,
+                EngineStep::Wait(_) => {}
+                other => panic!("{other:?}"),
+            }
+            if late && detail_closed.is_some_and(|closed| seq == closed + 4) {
+                break;
+            }
+        }
+        let mut expected = vec![];
+        if case != "unknown-origin" {
+            expected.push(ActionTag::PresetListSelect);
+        }
+        match case {
+            "unknown-origin" | "unselected" => expected.extend([ActionTag::SkipReward; 4]),
+            "same" | "same-slot" => expected.extend([ActionTag::FlashPresetConfirm; 2]),
+            "detail" => expected.extend([
+                ActionTag::FlashPresetConfirm,
+                ActionTag::CloseCardDetail,
+                ActionTag::FlashPresetConfirm,
+            ]),
+            "late-after-detail" => expected.extend([
+                ActionTag::FlashPresetConfirm,
+                ActionTag::FlashPresetConfirm,
+                ActionTag::CloseCardDetail,
+            ]),
+            _ => expected.push(ActionTag::FlashPresetConfirm),
+        }
+        if case != "late-after-detail" {
+            expected.push(ActionTag::RecoveryBack);
+        }
+        assert_eq!(actions, expected, "{case}");
+    }
+}
+
+#[test]
 fn flash_scroll_uses_current_preset_only_after_motion_settles() {
     use sugar_core::reward_cards::{DeckCard, DeckCardId, DeckEvidence};
     for jitter in [0, 1] {
@@ -225,6 +449,200 @@ fn temporary_gear_rechecks_only_until_the_existing_refine_deadline() {
 }
 
 #[test]
+fn s5_last_unread_slot_only_credits_a_verified_assignment() {
+    use sugar_core::MemoryIdentity;
+    for (initial, title, late_preset, expected, verified) in [
+        (None, Some("王国"), false, 0, true),
+        (Some("王国"), None, false, 0, true),
+        (None, Some("女子"), false, 1, true),
+        (None, None, false, 1, false),
+        (None, None, true, 0, true),
+        (Some("女子"), Some("王国"), false, 1, false),
+        (Some("王国"), Some("女子"), false, 1, false),
+    ] {
+        let mut config = RoundConfig::default();
+        config.season.season = sugar_core::seasons::Season::S5;
+        config.power.memory_enabled = true;
+        config.power.actor = Some(GoalActor::Top);
+        config.recipient.enabled = true;
+        config.recipient.actor = GoalActor::Top;
+        let mut round = run(
+            config,
+            vec![GoalTarget::memory(
+                "单独费用",
+                true,
+                MemoryIdentity::AnyOf(vec!["王国".into()]),
+            )],
+        );
+        let mut v = RoundObservation::default();
+        v.power.cards_ready = Some(true);
+        for (c, name) in v
+            .power
+            .candidates
+            .iter_mut()
+            .zip([Some("压抑"), Some("渴望"), None])
+        {
+            c.title = name.map(Into::into);
+            c.recommended = Some(false);
+            c.refresh_available = Some(false);
+            c.refresh_remaining = Some(0);
+        }
+        let mut seq = 0;
+        let mut next = |round: &mut Round, page, view: &RoundObservation, tag| {
+            for _ in 0..18 {
+                seq += 1;
+                let now = seq * 400;
+                if let EngineStep::Act(a) = round.on_frame(now, frame(seq, page, None), view).engine
+                {
+                    assert_eq!(a.action, tag);
+                    sent(round, now, &a);
+                    return a.input;
+                }
+            }
+            panic!("missing {tag:?}");
+        };
+        let pick = next(&mut round, PageId::MemoryOffer, &v, ActionTag::SelectCard);
+        assert_eq!(pick, InputCommand::Tap(LogicalPoint::new(968, 311)));
+        v.power.confirmation_ready = Some(true);
+        v.power.selected_center = Some(968);
+        v.power.candidates[2].recommended = Some(late_preset);
+        next(
+            &mut round,
+            PageId::MemoryOffer,
+            &v,
+            ActionTag::MemoryConfirm,
+        );
+        let mut r = RoundObservation::default();
+        r.recipient.memory_title = initial.map(Into::into);
+        next(&mut round, PageId::CardRecipient, &r, ActionTag::SelectCard);
+        r.recipient.free_ready = Some(true);
+        r.recipient.selected[0] = Some(true);
+        r.recipient.memory_title = title.map(Into::into);
+        next(
+            &mut round,
+            PageId::CardRecipient,
+            &r,
+            ActionTag::FreeRewardConfirm,
+        );
+        assert_eq!(round.goals.item(GoalKind::Memory).unwrap().remaining(), 1);
+        for _ in 0..3 {
+            seq += 1;
+            round.on_frame(
+                seq * 400,
+                frame(seq, PageId::Route, None),
+                &RoundObservation::default(),
+            );
+        }
+        let goal = round.goals.item(GoalKind::Memory).unwrap();
+        assert_eq!(goal.remaining(), expected, "{title:?}");
+        assert_eq!(
+            goal.unavailable(),
+            verified && title == Some("女子"),
+            "{initial:?} {title:?}"
+        );
+        assert_eq!(
+            round.goals.progress_known(GoalKind::Memory),
+            verified,
+            "{title:?}"
+        );
+    }
+}
+
+#[test]
+fn frozen_s5_confirmation_has_a_bounded_exit_without_a_receipt() {
+    for delivery in [DeliveryReport::Sent, DeliveryReport::DeliveryUnknown] {
+        check_stalled_confirmation(sugar_core::Watchdog::Recover, false, delivery);
+    }
+}
+
+#[test]
+fn sent_memory_confirm_losing_its_highlight_cannot_wait_forever() {
+    check_stalled_confirmation(sugar_core::Watchdog::Disabled, true, DeliveryReport::Sent);
+}
+
+#[test]
+fn failed_local_back_is_not_reissued_when_recovery_is_disabled() {
+    check_stalled_confirmation(sugar_core::Watchdog::Disabled, false, DeliveryReport::Sent);
+}
+
+fn check_stalled_confirmation(
+    watchdog: sugar_core::Watchdog,
+    loses_highlight: bool,
+    delivery: DeliveryReport,
+) {
+    let mut cfg = RoundConfig::default();
+    cfg.power.memory_enabled = true;
+    cfg.power.actor = Some(GoalActor::Top);
+    let mut round = run(
+        cfg,
+        vec![GoalTarget::memory(
+            "王国",
+            true,
+            sugar_core::MemoryIdentity::Target,
+        )],
+    );
+    round.engine = sugar_core::Engine::new(
+        EngineConfig {
+            watchdog,
+            ..Default::default()
+        },
+        0,
+    );
+    let mut v = RoundObservation::default();
+    let mut backs = 0;
+    v.power.cards_ready = Some(true);
+    v.power.candidates[0].title = Some("王国".into());
+    let mut sent_confirms = 0;
+    let mut exited = false;
+    for seq in 1..=180 {
+        let now = seq * 250;
+        match round
+            .on_frame(now, frame(seq, PageId::MemoryOffer, None), &v)
+            .engine
+        {
+            EngineStep::Act(a) => {
+                match a.action {
+                    ActionTag::SelectCard => {
+                        v.power.selected_center = Some(324);
+                        v.power.confirmation_ready = Some(true);
+                    }
+                    ActionTag::MemoryConfirm => {
+                        sent_confirms += 1;
+                        if loses_highlight {
+                            v.power.selection_readable = true;
+                            v.power.selected_center = None;
+                            v.power.confirmation_ready = Some(false);
+                        }
+                    }
+                    ActionTag::RecoveryBack => {
+                        backs += 1;
+                        assert_eq!(backs, 1, "failed Back sent again");
+                        if watchdog == sugar_core::Watchdog::Recover {
+                            exited = true;
+                            break;
+                        }
+                    }
+                    tag => panic!("unexpected {tag:?}"),
+                }
+                if a.action == ActionTag::MemoryConfirm {
+                    round.control(now, EngineEvent::Delivery(a.attempt, delivery));
+                } else {
+                    sent(&mut round, now, &a);
+                }
+            }
+            EngineStep::HoldForUser(PauseReason::ActionNeedsUser) => {
+                exited = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(exited, "still confirming, sent {sent_confirms}");
+    assert_eq!(sent_confirms, if loses_highlight { 1 } else { 4 });
+    assert!(round.goals.wants(GoalKind::Memory, None));
+}
+
+#[test]
 fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_card() {
     use sugar_core::MemoryIdentity;
 
@@ -236,9 +654,14 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         AmbiguousActor,
         Cancelled,
         Banner(&'static str),
+        UnreadThen(PageId, DeliveryReport),
+        Transition(PageId, u64, DeliveryReport),
+        OtherReward,
         Delivery(DeliveryReport),
     }
     use Case::*;
+    use DeliveryReport::{DeliveryUnknown, NotSent, Sent, TimedOut};
+    use PageId::{CardRecipient, Confirmation, Escape, Route, Shop, Workshop};
     for (preset, title, case, wanted) in [
         (true, None, Normal, true),
         (true, Some("王国"), Normal, true),
@@ -252,6 +675,42 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         (true, None, Banner("记忆:王国"), true),
         (true, None, Banner("记忆：压抑"), false),
         (true, None, Banner("王国"), false),
+        (true, None, Transition(PageId::Loading, 4800, Sent), true),
+        (
+            true,
+            Some("王国"),
+            Transition(PageId::Unknown, 5400, Sent),
+            true,
+        ),
+        (true, None, Transition(PageId::Loading, 10200, Sent), false),
+        (
+            true,
+            None,
+            Transition(PageId::Loading, 4800, NotSent),
+            false,
+        ),
+        (
+            true,
+            None,
+            Transition(PageId::Loading, 4800, DeliveryUnknown),
+            false,
+        ),
+        (
+            true,
+            Some("压抑"),
+            Transition(PageId::Loading, 4800, Sent),
+            false,
+        ),
+        (true, None, UnreadThen(Route, Sent), true),
+        (true, Some("王国"), UnreadThen(Workshop, Sent), true),
+        (true, None, UnreadThen(CardRecipient, Sent), false),
+        (true, None, UnreadThen(Confirmation, Sent), false),
+        (true, None, UnreadThen(Escape, Sent), false),
+        (true, None, UnreadThen(Shop, Sent), false),
+        (true, None, UnreadThen(Route, NotSent), false),
+        (true, None, UnreadThen(Route, DeliveryUnknown), false),
+        (true, None, UnreadThen(Route, TimedOut), false),
+        (true, None, OtherReward, false),
         (true, None, Delivery(DeliveryReport::NotSent), false),
         (true, None, Delivery(DeliveryReport::DeliveryUnknown), false),
         (true, None, Delivery(DeliveryReport::TimedOut), false),
@@ -296,7 +755,11 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
                 let step = round.on_frame(now, frame(seq, page, None), view).engine;
                 if matches!(step, EngineStep::Act(_)) {
                     let intent = tap(step, kind);
-                    if let (ActionTag::FreeRewardConfirm, Delivery(report)) = (kind, case) {
+                    if let (
+                        ActionTag::FreeRewardConfirm,
+                        Delivery(report) | UnreadThen(_, report) | Transition(_, _, report),
+                    ) = (kind, case)
+                    {
                         round.control(now, EngineEvent::Delivery(intent.attempt, report));
                     } else {
                         sent(round, now, &intent);
@@ -321,7 +784,18 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         view.power.confirmation_ready = Some(true);
         view.power.selected_center = Some(324);
         if case == DifferentOffer {
+            // All three new names are known. An unread slot could still be the target.
             view.power.candidates[0].title = Some("压抑".into());
+            view.power.candidates[1].title = Some("女子".into());
+            view.power.candidates[2].title = Some("丧失".into());
+            // The original choice expired. Only a fresh pick can reach confirmation.
+            let fresh = drive(
+                &mut round,
+                &view,
+                PageId::MemoryOffer,
+                ActionTag::SelectCard,
+            );
+            assert_eq!(fresh.input, InputCommand::Tap(LogicalPoint::new(324, 311)));
         }
         drive(
             &mut round,
@@ -342,18 +816,48 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
         );
         recipient.recipient.free_ready = Some(true);
         recipient.recipient.selected[0] = Some(true);
+        recipient.recipient.memory_title = title.map(Into::into);
         if case == AmbiguousActor {
             recipient.recipient.selected[1] = Some(true);
+            seq += 1;
+            now += 750;
+            assert!(matches!(
+                round
+                    .on_frame(now, frame(seq, PageId::CardRecipient, None), &recipient)
+                    .engine,
+                EngineStep::Wait(_)
+            ));
+        } else {
+            drive(
+                &mut round,
+                &recipient,
+                PageId::CardRecipient,
+                ActionTag::FreeRewardConfirm,
+            );
         }
-        recipient.recipient.memory_title = title.map(Into::into);
-        drive(
-            &mut round,
-            &recipient,
-            PageId::CardRecipient,
-            ActionTag::FreeRewardConfirm,
-        );
         assert_eq!(round.goals.item(GoalKind::Memory).unwrap().remaining(), 1);
-        if case != Normal {
+        if let Transition(page, duration, _) = case {
+            for _ in 0..duration / 600 {
+                seq += 1;
+                now += 600;
+                let snapshot = if page == PageId::Loading {
+                    frame(seq, page, None)
+                } else {
+                    FrameSnapshot::unknown(seq, None)
+                };
+                let step = round.on_frame(now, snapshot, &RoundObservation::default());
+                assert!(step.grants.is_empty(), "{case:?}");
+                assert!(round.goals.wants(GoalKind::Memory, None));
+            }
+        } else if let UnreadThen(next, _) = case {
+            for page in [PageId::Notice, PageId::Notice, next, next] {
+                assert_eq!(round.goals.item(GoalKind::Memory).unwrap().remaining(), 1);
+                now += 150;
+                seq += 1;
+                round.on_frame(now, frame(seq, page, None), &RoundObservation::default());
+            }
+            assert_eq!(round.goals.required_complete(), wanted, "{case:?}");
+        } else if case != Normal {
             let title = if let Banner(name) = case {
                 name
             } else {
@@ -362,6 +866,13 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
             for visible in [false, false, true, true] {
                 let mut notice = RoundObservation::default();
                 notice.recipient.readback.notice_name = visible.then(|| title.into());
+                // The real memory receipt shares its heading with copied cards.
+                notice.recipient.readback.copy_notice = visible && matches!(case, Banner(_));
+                if visible && case == OtherReward {
+                    notice.recipient.readback.notice_name = None;
+                    notice.recipient.readback.fact =
+                        Some(sugar_core::GoalFact::Mask("旅人".into()));
+                }
                 now += 150;
                 seq += 1;
                 round.on_frame(now, frame(seq, PageId::Notice, None), &notice);
@@ -389,11 +900,23 @@ fn selected_memory_preset_bridges_unread_assignment_title_but_not_a_different_ca
             "preset={preset}, title={title:?} {case:?}"
         );
         assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Memory, &"单独费用".into()),
+            u32::from(wanted),
+            "{case:?}"
+        );
+        assert_eq!(
             round.goals.progress_known(GoalKind::Memory),
-            (wanted || !matches!(case, Banner(_)))
-                && !matches!(
+            wanted
+                || !matches!(
                     case,
-                    Delivery(DeliveryReport::DeliveryUnknown | DeliveryReport::TimedOut)
+                    Banner(_)
+                        | OtherReward
+                        | UnreadThen(_, Sent | DeliveryUnknown | TimedOut)
+                        | Transition(_, _, DeliveryUnknown | TimedOut)
+                        | Transition(_, 10200, Sent)
+                        | Delivery(DeliveryUnknown | TimedOut)
                 ),
             "{case:?}"
         );
@@ -422,6 +945,61 @@ fn workshop_timeout_does_not_mean_memory_processing_finished() {
         }
     }
     assert!(round.goals.memory_upgrade_pending());
+}
+
+#[test]
+fn s5_workshop_skip_can_return_directly_to_settlement() {
+    use sugar_core::{GoalFact, GoalReceipt, MemoryIdentity, seasons::Season};
+    for from_workshop in [true, false] {
+        let mut cfg = RoundConfig::default();
+        cfg.power.memory_enabled = true;
+        cfg.power.actor = Some(GoalActor::Top);
+        cfg.season.season = Season::S5;
+        let mut round = run(
+            cfg,
+            vec![GoalTarget::memory("女子", true, MemoryIdentity::Target)],
+        );
+        round
+            .goals
+            .receive(GoalReceipt {
+                id: "assigned".into(),
+                actor: Some(GoalActor::Top),
+                confirmed: true,
+                fact: GoalFact::Memory {
+                    name: "女子".into(),
+                    card_name: Some("女子".into()),
+                },
+            })
+            .unwrap();
+        let mut view = RoundObservation::default();
+        if from_workshop {
+            view.power.workshop_process = Some(false);
+            view.power.workshop_change = Some(true);
+            for (seq, at) in [(1, 0), (2, 200), (3, 800)] {
+                let step = round.on_frame(at, frame(seq, PageId::Workshop, None), &view);
+                if seq == 3 {
+                    sent(&mut round, at, &tap(step.engine, ActionTag::WorkshopChange));
+                }
+            }
+        }
+        view.power.cards_ready = Some(true);
+        for candidate in &mut view.power.candidates {
+            candidate.recommended = Some(false);
+        }
+        for (seq, at) in [(4, 1000), (5, 1200), (6, 2400)] {
+            let step = round.on_frame(at, frame(seq, PageId::MemoryReplacement, None), &view);
+            if seq == 6 {
+                sent(&mut round, at, &tap(step.engine, ActionTag::SkipReward));
+            }
+        }
+        round.on_frame(2600, frame(7, PageId::Unknown, None), &view);
+        assert!(round.goals.memory_upgrade_pending());
+        for (seq, at) in [(8, 4100), (9, 4350)] {
+            round.on_frame(at, frame(seq, PageId::Settlement, None), &view);
+        }
+        assert_eq!(round.goals.memory_upgrade_pending(), !from_workshop);
+        assert!(round.goals.required_complete());
+    }
 }
 
 #[test]
@@ -1362,6 +1940,31 @@ fn concurrent_same_name_purchases_require_attribution_and_round_restart_clears_o
     }
     assert_eq!(round.engine.active_receipt_count(), 0);
     assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 2);
+
+    // Expiring competing purchases is not proof of ownership. Exercise the
+    // active input and two earlier checkouts watching for the same banner.
+    view.recipient.readback.notice_name = None;
+    for (at, start) in [(5_000, 15), (7_000, 20)] {
+        buy(&mut round, &mut view, at, start);
+        for offset in 3..=4 {
+            round.on_frame(
+                at + 1_200 + offset,
+                frame(start + offset, PageId::Shop, None),
+                &RoundObservation::default(),
+            );
+        }
+    }
+    let third = buy(&mut round, &mut view, 9_000, 25);
+    assert_eq!(round.engine.active_receipt_count(), 3);
+    view.recipient.readback.notice_name = Some("环绕之光".into());
+    for (seq, time) in [(28, 10_500), (29, 10_750), (30, 18_250)] {
+        assert!(round.on_frame(time, notice(seq), &view).grants.is_empty());
+    }
+    assert_eq!(round.engine.active_receipts().collect::<Vec<_>>(), [third]);
+    let exact = round.on_frame(18_500, notice(31).with_receipt(third), &view);
+    assert_eq!(exact.engine, EngineStep::Collected(third));
+    assert_eq!(exact.grants, [Ok(true)]);
+    assert_eq!(round.goals.item(GoalKind::Card).unwrap().remaining(), 1);
 }
 
 #[test]
@@ -1500,18 +2103,18 @@ fn restarting_with_settings_cannot_clear_a_present_charge_dialog() {
     // The same fleeting dialog can lose its title OCR but still show the ordinary footer.
     evidence.crystal_spend = None;
     evidence.common.modal.ocr_confirm = Some(LogicalPoint::new(842, 570));
-    for seq in 3..=5 {
-        assert!(matches!(
-            round
-                .on_frame(1_000 * seq - 2_000, panel(seq), &evidence)
-                .engine,
-            EngineStep::Wait(_)
-        ));
-    }
-    assert_eq!(
-        round.on_frame(6_000, panel(6), &evidence).engine,
-        EngineStep::HoldForUser(PauseReason::CrystalSpendGuard)
+    assert!(matches!(
+        round.on_frame(400, panel(3), &evidence).engine,
+        EngineStep::Wait(_)
+    ));
+    // With the charge visible again it must still be cancelled, never confirmed.
+    evidence.crystal_spend = Some(CrystalSpend::Cancel(LogicalPoint::new(448, 570)));
+    round.on_frame(600, panel(4), &evidence);
+    let retry = tap(
+        round.on_frame(800, panel(5), &evidence).engine,
+        ActionTag::CrystalCancel,
     );
+    assert_eq!(retry.input, InputCommand::Tap([448, 570].into()));
 }
 
 #[test]
@@ -2657,11 +3260,13 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
 
     let name = "自恋";
     use DesireKind::{Explore, Survival};
-    for (attributes, late, matching) in [
-        (vec![], true, false),
-        (vec![Survival, Survival], false, false),
-        (vec![Survival, Explore], false, true),
-        (vec![Survival, Explore], true, true),
+    for (attributes, late, retry, matching) in [
+        (vec![], true, false, false),
+        (vec![Survival, Survival], false, false, false),
+        (vec![Survival, Explore], false, false, true),
+        (vec![Survival, Explore], true, false, true),
+        (vec![Survival, Explore], false, true, true),
+        (vec![Survival, Survival], false, true, false),
     ] {
         let mut cfg = RoundConfig::default();
         cfg.recipient.enabled = true;
@@ -2729,6 +3334,21 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
             ActionTag::DesireReceiptClose,
         );
         sent(&mut round, now + 20, &close);
+        if retry {
+            let partial = receipt.season.s4.receipt.as_mut().unwrap();
+            partial.level = None;
+            partial.attributes.clear();
+            seq += 1;
+            let expired = round.on_frame(now + 1600, raw_receipt(seq), &receipt);
+            assert!(matches!(expired.engine, EngineStep::Wait(_)));
+            now += 2100;
+            seq += 1;
+            let step = round.on_frame(now, raw_receipt(seq), &receipt);
+            assert!(step.grants.is_empty());
+            let again = tap(step.engine, ActionTag::DesireReceiptClose);
+            sent(&mut round, now + 20, &again);
+            assert_eq!(round.goals.item(GoalKind::Desire).unwrap().remaining(), 1);
+        }
         let shop = RoundObservation::default();
         let first = round.on_frame(now + 50, frame(seq + 1, PageId::Shop, None), &shop);
         assert!(first.grants.is_empty());
@@ -2749,6 +3369,261 @@ fn typed_s4_paid_receipt_requires_matching_composition_and_shop_return() {
                 .targets(&round.config.season.s4.target)
                 .is_empty(),
             matching
+        );
+    }
+}
+
+#[test]
+fn confirmed_s3_goal_pause_is_not_a_request_to_press_back() {
+    let mut cfg = RoundConfig::default();
+    cfg.season.season = sugar_core::seasons::Season::S3;
+    cfg.season.farming = true;
+    cfg.season.s3.pause_after_qualified = true;
+    let mut r = run(
+        cfg,
+        vec![GoalTarget::collection(
+            GoalKind::Mask,
+            "面具",
+            vec!["面具".into()],
+            1,
+            true,
+        )],
+    );
+    assert!(
+        r.goals
+            .receive(sugar_core::GoalReceipt {
+                id: "mask".into(),
+                confirmed: true,
+                actor: Some(GoalActor::Top),
+                fact: sugar_core::GoalFact::Mask("面具".into())
+            })
+            .unwrap()
+    );
+    let mut obs = RoundObservation::default();
+    obs.season.s3.progress_known = true;
+    let step = |r: &mut Round, seq| {
+        r.on_frame(seq * 250, frame(seq, PageId::Route, None), &obs)
+            .engine
+    };
+    step(&mut r, 1);
+    let actual = step(&mut r, 2);
+    assert_eq!(actual, EngineStep::HoldForUser(PauseReason::S3Qualified));
+    r.control(520, EngineEvent::Resume);
+    for seq in 3..=12 {
+        assert!(!matches!(step(&mut r, seq), EngineStep::HoldForUser(_)));
+    }
+}
+
+#[test]
+fn recipient_exhaustion_never_guesses_a_hidden_skip_or_leaves_before_feedback() {
+    for (selected, late, mandatory) in [
+        (true, false, false),
+        (true, false, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let mut cfg = RoundConfig::default();
+        cfg.recipient.enabled = true;
+        let mut round = run(cfg, vec![]);
+        let mut obs = RoundObservation::default();
+        obs.recipient.prior_page = Some(PageId::CardOffer);
+        obs.recipient.free_ready = Some(true);
+        obs.recipient.mandatory = mandatory;
+        let mut attempts = 0;
+        let mut confirms = 0;
+        let mut finished = false;
+        for seq in 1..=90 {
+            let now = seq * 250;
+            obs.recipient.selected = [
+                Some(selected || late && now >= 4250),
+                Some(false),
+                Some(false),
+            ];
+            let out = round.on_frame(
+                now,
+                frame(
+                    seq,
+                    PageId::CardRecipient,
+                    Some(if mandatory { 0 } else { 1 }),
+                ),
+                &obs,
+            );
+            assert!(out.grants.is_empty());
+            match out.engine {
+                EngineStep::Wait(_) => continue,
+                EngineStep::Act(intent) => {
+                    match intent.action {
+                        ActionTag::SelectCard => attempts += 1,
+                        ActionTag::FreeRewardConfirm => {
+                            confirms += 1;
+                            if late {
+                                finished = true;
+                                break;
+                            }
+                        }
+                        ActionTag::RecoveryBack => {
+                            assert!(!late);
+                            assert_eq!(confirms, if selected { 4 } else { 0 });
+                            finished = true;
+                            break;
+                        }
+                        _ => panic!("unexpected {intent:?}"),
+                    }
+                    sent(&mut round, now + 1, &intent);
+                }
+                step => panic!("{step:?}"),
+            }
+        }
+        assert!(
+            finished,
+            "no exit after {attempts} selections and {confirms} confirmations, mandatory={mandatory}"
+        );
+        assert_eq!(attempts, if selected { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn a_desire_checkout_only_awaits_its_dedicated_receipt_not_an_unrelated_notice() {
+    let (mut round, view) = selected_desire("战后分析", GoalActor::Top);
+    let pay = tap(
+        round
+            .on_frame(1000, frame(3, PageId::CardRecipient, Some(2)), &view)
+            .engine,
+        ActionTag::PaidRewardConfirm,
+    );
+    sent(&mut round, 1010, &pay);
+    let empty = RoundObservation::default();
+    let notice = |seq| frame(seq, PageId::Notice, Some(0));
+    for (seq, now) in [(4, 1150), (5, 1350), (6, 1700)] {
+        let row = round.on_frame(now, notice(seq), &empty);
+        assert!(row.grants.is_empty());
+        assert!(matches!(row.engine, EngineStep::Wait(_)));
+    }
+    let close = round.on_frame(2250, notice(7), &empty);
+    assert!(close.grants.is_empty());
+    assert!(round.goals.wants(GoalKind::Desire, None));
+    let intent = tap(close.engine, ActionTag::CloseNotice);
+    sent(&mut round, 2251, &intent);
+    assert_eq!(round.engine.active_receipt_count(), 1);
+    let mut receipt = view;
+    receipt.desire_shop.stage = Some(sugar_core::desire_shop::DesireShopStage::Receipt);
+    receipt.desire_shop.receipt_name = Some("战后分析".into());
+    receipt.desire_shop.close_ready = true;
+    round.on_frame(2450, frame(8, PageId::DesireReward, None), &receipt);
+    let result = round.on_frame(2650, frame(9, PageId::DesireReward, None), &receipt);
+    assert!(
+        matches!(result.engine,EngineStep::Collected(token) if token.action==ActionTag::PaidRewardConfirm),
+        "{:?}",
+        result.engine
+    );
+    assert!(result.grants.is_empty());
+}
+
+#[test]
+fn destiny_uses_visible_cards_in_their_actual_slots_and_never_auto_confirms_a_gap() {
+    use sugar_core::{DestinyEntry, DestinyScoring, reward_cards::DestinySlot::*};
+    let mut cfg = RoundConfig::default();
+    cfg.cards.destiny_priority = vec!["摧残".into(), "忍耐".into()];
+    cfg.cards.destiny_scoring = Some(DestinyScoring {
+        prices: [[0.; 10]; 2],
+        entries: ["摧残", "友情", "忍耐"]
+            .map(|name| DestinyEntry {
+                name: name.into(),
+                quantities: [0.; 10],
+            })
+            .into(),
+    });
+    for (slots, expected, target) in [
+        (
+            [Present(None), Unread, Present(Some("摧残".into()))],
+            1000,
+            Some(953),
+        ),
+        (
+            [
+                Present(None),
+                Present(Some("忍耐".into())),
+                Present(Some("友情".into())),
+            ],
+            2500,
+            Some(325),
+        ),
+        (
+            [Unread, Present(Some("友情".into())), Empty],
+            2500,
+            Some(325),
+        ),
+        ([Present(None), Unread, Present(None)], 2500, None),
+    ] {
+        let mut round = run(cfg.clone(), vec![]);
+        let mut view = RoundObservation::default();
+        // Page recognition needs its second frame at t=250 before the board clock starts.
+        let expected = expected + 250;
+        view.cards.destiny = slots;
+        view.cards.confirm_ready = Some(false);
+        let mut actions = Vec::new();
+        for t in (0..=expected + 500).step_by(250) {
+            let step = round.on_frame(t, frame(t + 1, PageId::OpeningDestiny, None), &view);
+            if let EngineStep::Act(intent) = step.engine {
+                actions.push((t, intent.action, intent.input.clone()));
+                sent(&mut round, t, &intent);
+                view.cards.confirm_ready = Some(true);
+            }
+        }
+        if let Some(x) = target {
+            assert_eq!(actions.len(), 2, "{actions:?}");
+            assert_eq!(
+                actions[0],
+                (
+                    expected,
+                    ActionTag::SelectCard,
+                    InputCommand::Tap([x, 420].into())
+                )
+            );
+            assert_eq!(
+                (actions[1].0, actions[1].1),
+                (expected + 500, ActionTag::SimpleRewardConfirm)
+            );
+        } else {
+            assert_eq!(actions.len(), 1, "{actions:?}");
+            assert_eq!(
+                (actions[0].0, actions[0].1),
+                (expected, ActionTag::SkipReward)
+            );
+        }
+    }
+}
+
+#[test]
+fn destiny_never_confirms_a_disabled_button_and_recovers_a_missed_selection_once() {
+    use sugar_core::reward_cards::DestinySlot::{Empty, Present};
+    for ready_at in [Some(3000), None] {
+        let mut round = run(RoundConfig::default(), vec![]);
+        let mut view = RoundObservation::default();
+        view.cards.destiny = [Present(Some("懒惰".into())), Empty, Empty];
+        let mut actions = Vec::new();
+        for t in (0..=7500).step_by(250) {
+            view.cards.confirm_ready = Some(ready_at.is_some_and(|at| t >= at));
+            let step = round.on_frame(t, frame(t + 1, PageId::OpeningDestiny, None), &view);
+            if let EngineStep::Act(intent) = step.engine {
+                if intent.action == ActionTag::SimpleRewardConfirm {
+                    assert_eq!(view.cards.confirm_ready, Some(true));
+                }
+                actions.push(intent.action);
+                sent(&mut round, t, &intent);
+                if intent.action != ActionTag::SelectCard {
+                    break;
+                }
+            }
+        }
+        let last = if ready_at.is_some() {
+            ActionTag::SimpleRewardConfirm
+        } else {
+            ActionTag::SkipReward
+        };
+        assert_eq!(
+            actions,
+            [ActionTag::SelectCard, ActionTag::SelectCard, last]
         );
     }
 }

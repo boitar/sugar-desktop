@@ -1,13 +1,13 @@
 use sugar_core::{
     ActionIntent, ActionTag, CrystalSpend, DeliveryReport, EngineConfig, EngineEvent, EngineStep,
     EventQuotas, FrameSnapshot, GoalActor, GoalConfig, GoalKind, GoalLedger, GoalSection,
-    GoalTarget, InputCommand, LogicalPoint, PageId, PauseReason,
+    GoalTarget, InputCommand, LogicalPoint, PageId,
     codex_entry::{CodexDetails, CodexMap, CodexTarget, StorageClass},
     modal::{ModalCause, ModalKind},
     reward_cards::{DeckCard, DeckCardId, DeckEvidence, RemovalRequest, RemovalSource},
     reward_flow::RemovalModal,
     reward_handlers::RecipientTarget,
-    round::{Round, RoundConfig, RoundObservation},
+    round::{DecisionDomain, Round, RoundConfig, RoundObservation},
     route_shop::{RefreshPrice, ShelfCategory, ShelfMargin, ShopItem},
 };
 
@@ -602,7 +602,9 @@ fn ordinary_notice_closes(run: &mut Round, now: u64, seq: u64, page: PageId) {
     for i in 1..=6 {
         let step = run.on_frame(now + i * 200, FrameSnapshot::known(seq + i, page), &view);
         assert!(step.grants.is_empty());
+        assert!(step.modal_decision.is_none());
         if let EngineStep::Act(action) = step.engine {
+            assert_eq!(step.domain, DecisionDomain::Notice);
             assert_eq!(action.action, ActionTag::CloseNotice);
             assert_eq!(step.notice_reason, Some("关闭通知 · 普通提示"));
             deliver(run, now + i * 200 + 10, &action);
@@ -950,11 +952,29 @@ fn crystal_evidence_preempts_valid_shop_confirmation_even_on_generic_page() {
             FrameSnapshot::known(seq + next, PageId::Confirmation),
             &view,
         );
-        assert!(matches!(
-            step.engine,
-            EngineStep::Wait(_) | EngineStep::HoldForUser(PauseReason::CrystalSpendGuard)
-        ));
+        assert!(matches!(step.engine, EngineStep::Wait(_)));
     }
+    // A later unowned prompt can only take the normal left exit. No shop
+    // authorization survives a charge, even if the footer looks identical.
+    let mut exits = 0;
+    for next in 6..=10 {
+        let step = round.on_frame(
+            now + 7200 + next * 200,
+            FrameSnapshot::known(seq + next, PageId::Confirmation),
+            &view,
+        );
+        match step.engine {
+            EngineStep::Wait(_) => {}
+            EngineStep::Act(intent) => {
+                assert_eq!(intent.action, ActionTag::DismissModal);
+                assert_eq!(intent.input, InputCommand::Tap([435, 454].into()));
+                exits += 1;
+                deliver(&mut round, now + 7210 + next * 200, &intent);
+            }
+            other => panic!("unexpected step {other:?}"),
+        }
+    }
+    assert_eq!(exits, 1);
 }
 
 #[test]
@@ -1097,6 +1117,41 @@ fn safety_rest_confirms_standard_layouts_only_after_a_fresh_delivery() {
             assert_eq!(trace.reason, "直通确认(免OCR) · 来源=安全区休息");
         } else {
             assert_eq!(trace.kind, ModalKind::Unknown);
+        }
+    }
+}
+
+#[test]
+fn rest_only_advances_on_disabled_service_with_exit_ready() {
+    let mut config = RoundConfig::default();
+    config.routes.safety.enabled = true;
+    let mut round = round(config);
+    let mut view = RoundObservation::default();
+    view.route.safety.shop_present = Some(false);
+    view.route.safety.hp_at_or_below_half = Some(true);
+    view.route.safety.rest_unavailable = Some(false);
+    let (now, seq, rest) = first_action(&mut round, PageId::Safety, &view, ActionTag::SafetyRest);
+    round.control(
+        now + 1,
+        EngineEvent::Delivery(rest.attempt, DeliveryReport::Sent),
+    );
+    for (offset, disabled, exit) in [
+        (1, Some(false), true),
+        (2, None, true),
+        (3, Some(true), false),
+        (4, Some(true), true),
+    ] {
+        view.route.safety.rest_unavailable = disabled;
+        view.route.safety.exit_ready = exit;
+        let step = round.on_frame(
+            now + offset * 300,
+            FrameSnapshot::known(seq + offset, PageId::Safety),
+            &view,
+        );
+        if offset == 4 {
+            tap(step.engine, ActionTag::SafetySkip);
+        } else {
+            assert!(matches!(step.engine, EngineStep::Wait(_)));
         }
     }
 }
@@ -1256,6 +1311,231 @@ fn meditation_requires_verified_dialog_then_keeps_its_cause_through_checkbox_and
     }
 }
 
+fn owned_skip_dialog() -> (Round, u64, u64, RoundObservation) {
+    let mut run = round(RoundConfig::default());
+    let (now, seq, source) = first_action(
+        &mut run,
+        PageId::CardOffer,
+        &RoundObservation::default(),
+        ActionTag::SkipReward,
+    );
+    deliver(&mut run, now + 10, &source);
+    let mut dialog = RoundObservation::default();
+    dialog.common.modal.ocr_body_fingerprint = Some(123);
+    run.on_frame(
+        now + 650,
+        FrameSnapshot::known(seq + 1, PageId::Confirmation),
+        &dialog,
+    );
+    (run, now + 800, seq + 2, dialog)
+}
+
+#[test]
+fn a_static_card_prompt_retries_only_confirm_then_exits_once() {
+    let (mut run, start, seq, dialog) = owned_skip_dialog();
+    let mut actions = vec![];
+    for n in 0..=70 {
+        let now = start + n * 220;
+        let step = run.on_frame(
+            now,
+            FrameSnapshot::known(seq + n, PageId::Confirmation),
+            &dialog,
+        );
+        if let EngineStep::Act(intent) = step.engine {
+            deliver(&mut run, now + 10, &intent);
+            actions.push(intent.input);
+        }
+    }
+    let confirm = InputCommand::Tap([843, 454].into());
+    assert_eq!(
+        actions,
+        [
+            confirm.clone(),
+            confirm.clone(),
+            confirm.clone(),
+            confirm,
+            InputCommand::Back
+        ]
+    );
+
+    // A new prompt can replace the old one without changing the layout.
+    let mut replacement = dialog;
+    replacement.common.modal.ocr_body_fingerprint = Some(789);
+    let next = run.on_frame(
+        start + 16000,
+        FrameSnapshot::known(seq + 71, PageId::Confirmation),
+        &replacement,
+    );
+    assert_eq!(
+        tap(next.engine, ActionTag::DismissModal).input,
+        InputCommand::Tap([435, 454].into())
+    );
+}
+
+#[test]
+fn skip_retry_uses_dialog_text_not_background_motion() {
+    for (glyph, expected) in [
+        (Some(42), InputCommand::Tap([843, 454].into())),
+        (Some(77), InputCommand::Back),
+        (None, InputCommand::Back),
+    ] {
+        let (mut run, start, seq, mut view) = owned_skip_dialog();
+        let frame = |i| FrameSnapshot {
+            motion: Some(sugar_core::MotionFingerprint(i)),
+            ..FrameSnapshot::known(seq + i, PageId::Confirmation)
+        };
+        view.common.modal.ocr_body_fingerprint = None;
+        view.common.modal.body_glyph = Some(sugar_core::BoardFingerprint(42));
+        let first = tap(
+            run.on_frame(start, frame(0), &view).engine,
+            ActionTag::DismissModal,
+        );
+        deliver(&mut run, start + 10, &first);
+        view.common.modal.body_glyph = glyph.map(sugar_core::BoardFingerprint);
+        let mut inputs = vec![];
+        for n in 1..=20 {
+            let now = start + n * 250;
+            if n > 12 {
+                view.common.modal.ocr_body_fingerprint = Some(123);
+            }
+            if let EngineStep::Act(action) = run.on_frame(now, frame(n), &view).engine {
+                deliver(&mut run, now + 10, &action);
+                inputs.push(action.input);
+            }
+        }
+        assert_eq!(inputs, [expected], "{glyph:?}");
+    }
+}
+
+#[test]
+fn same_visit_new_body_does_not_inherit_skip_confirmation() {
+    let (mut run, start, seq, mut dialog) = owned_skip_dialog();
+    let first = tap(
+        run.on_frame(
+            start,
+            FrameSnapshot::known(seq, PageId::Confirmation),
+            &dialog,
+        )
+        .engine,
+        ActionTag::DismissModal,
+    );
+    deliver(&mut run, start + 10, &first);
+    dialog.common.modal.ocr_body_fingerprint = Some(456);
+    let next = run.on_frame(
+        start + 900,
+        FrameSnapshot::known(seq + 1, PageId::Confirmation),
+        &dialog,
+    );
+    assert_eq!(
+        tap(next.engine, ActionTag::DismissModal).input,
+        InputCommand::Tap([435, 454].into())
+    );
+}
+
+#[test]
+fn an_active_skip_retry_yields_to_crystals_reconnect_and_business_refusal() {
+    for case in ["crystal", "network", "flag", "refused", "unread", "paid"] {
+        let (mut run, start, seq, mut view) = owned_skip_dialog();
+        let dialog = |i| FrameSnapshot::known(seq + i, PageId::Confirmation);
+        let first = tap(
+            run.on_frame(start, dialog(0), &view).engine,
+            ActionTag::DismissModal,
+        );
+        deliver(&mut run, start + 10, &first);
+        let mut frame = dialog(1);
+        let cancel = LogicalPoint::new(448, 570);
+        match case {
+            "crystal" => view.crystal_spend = Some(CrystalSpend::Cancel(cancel)),
+            "flag" => {
+                frame.page = PageId::NetworkDialog;
+                frame.subtype = Some(4);
+                frame.flags.network_retry = true;
+            }
+            "network" => {
+                frame.page = PageId::NetworkDialog;
+                frame.subtype = Some(3);
+            }
+            "refused" => view.cards.flash_unique_warning = true,
+            "unread" => view.common.modal.ocr_body_fingerprint = None,
+            _ => {
+                view.common.modal.ocr_meaning =
+                    Some(sugar_core::modal::ModalMeaning::PaidShopRefresh)
+            }
+        }
+        let mut seen = Vec::new();
+        for n in 1..=5 {
+            frame.sequence = seq + n;
+            let at = start + 3000 + n * 200;
+            let step = run.on_frame(at, frame, &view);
+
+            if let EngineStep::Act(intent) = step.engine {
+                deliver(&mut run, at + 10, &intent);
+                seen.push((intent.action, intent.input));
+            }
+        }
+        match case {
+            "crystal" => assert_eq!(
+                seen.first(),
+                Some(&(ActionTag::CrystalCancel, InputCommand::Tap(cancel)))
+            ),
+            "network" | "flag" => {
+                let point = if case == "network" {
+                    [822, 552]
+                } else {
+                    [640, 670]
+                };
+                assert_eq!(
+                    seen,
+                    [(ActionTag::Reconnect, InputCommand::Tap(point.into()))]
+                );
+            }
+            "refused" => assert_eq!(
+                seen,
+                [(
+                    ActionTag::DismissModal,
+                    InputCommand::Tap([435, 454].into())
+                )]
+            ),
+            _ => assert_eq!(
+                seen,
+                [(ActionTag::RecoveryBack, InputCommand::Back)],
+                "{case}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn free_shop_refresh_exits_only_once_when_the_confirmation_never_closes() {
+    let mut run = round(shop_config());
+    let (now, seq, source) = first_action(
+        &mut run,
+        PageId::Shop,
+        &shop(RefreshPrice::Free),
+        ActionTag::ShopRefresh,
+    );
+    deliver(&mut run, now + 10, &source);
+    let mut actions = vec![];
+    for n in 1..=36 {
+        let at = now + n * 250;
+        if let EngineStep::Act(intent) = run
+            .on_frame(
+                at,
+                FrameSnapshot::known(seq + n, PageId::Confirmation),
+                &RoundObservation::default(),
+            )
+            .engine
+        {
+            deliver(&mut run, at + 10, &intent);
+            actions.push(intent.input);
+        }
+    }
+    assert_eq!(
+        actions,
+        [InputCommand::Tap([843, 454].into()), InputCommand::Back]
+    );
+}
+
 #[test]
 fn a_refused_dispatch_retries_the_owned_confirmation_without_canceling() {
     let mut round = round(RoundConfig::default());
@@ -1349,6 +1629,12 @@ fn a_delivered_reward_prompt_supersedes_dice_history_but_never_live_spending() {
     for (delivery, meaning, spend, expected) in [
         (
             DeliveryReport::Sent,
+            None,
+            false,
+            ModalKind::Direct(ModalCause::CardSkip),
+        ),
+        (
+            DeliveryReport::Sent,
             Some(ModalMeaning::Ordinary),
             false,
             ModalKind::Direct(ModalCause::CardSkip),
@@ -1407,6 +1693,7 @@ fn a_delivered_reward_prompt_supersedes_dice_history_but_never_live_spending() {
             .unwrap();
         assert_eq!(skip.action, ActionTag::FlashEffectSkip);
         run.control(now + 10, EngineEvent::Delivery(skip.attempt, delivery));
+        let skip_ocr = run.can_skip_confirmation_ocr(now + 500);
         let mut popup = RoundObservation::default();
         popup.common.modal.ocr_meaning = meaning;
         let cancel = LogicalPoint::new(445, 456);
@@ -1423,6 +1710,9 @@ fn a_delivered_reward_prompt_supersedes_dice_history_but_never_live_spending() {
             &popup,
         );
         assert_eq!(step.modal_decision.unwrap().kind, expected);
+        if meaning.is_none() {
+            assert!(skip_ocr);
+        }
         let action = tap(
             step.engine,
             if spend {
@@ -1461,4 +1751,33 @@ fn dice_origin_remains_cancel_only_without_a_readable_charge_caption() {
     let cancel = tap(step.engine, ActionTag::DismissModal);
     assert_eq!(cancel.input, InputCommand::Tap(LogicalPoint::new(447, 570)));
     assert_eq!(step.modal_decision.unwrap().kind, ModalKind::Unknown);
+}
+
+#[test]
+fn a_completed_rest_at_the_watchdog_deadline_is_progress() {
+    let mut config = RoundConfig::default();
+    config.routes.safety.enabled = true;
+    let mut run = round(config);
+    let mut view = RoundObservation::default();
+    view.route.safety.shop_present = Some(false);
+    view.route.safety.hp_at_or_below_half = Some(true);
+    view.route.safety.rest_unavailable = Some(false);
+    let frame = |n| FrameSnapshot::known(n, PageId::Safety);
+    for (seq, ms) in [(1, 0), (2, 250)] {
+        assert!(matches!(
+            run.on_frame(ms, frame(seq), &view).engine,
+            EngineStep::Wait(_)
+        ));
+    }
+    let rest = tap(
+        run.on_frame(179_500, frame(3), &view).engine,
+        ActionTag::SafetyRest,
+    );
+    deliver(&mut run, 179_501, &rest);
+    view.route.safety.rest_unavailable = Some(true);
+    view.route.safety.exit_ready = true;
+    tap(
+        run.on_frame(180_250, frame(4), &view).engine,
+        ActionTag::SafetySkip,
+    );
 }

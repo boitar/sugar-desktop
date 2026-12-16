@@ -91,11 +91,15 @@ pub struct FrameFlags {
     pub blank_flash: bool,
     pub startup_season_observation: bool,
     pub nightmare_retry_ready: bool,
+    /// The safety screen shows both disabled rest and an available exit.
+    pub rest_finished: bool,
     /// The local survey released a map whose close position became unreadable.
     pub route_survey_exit: bool,
     pub crystal_spend: Option<CrystalSpend>,
     /// Stable semantic content for distinguishing repeated business screens.
     pub loop_fingerprint: Option<u64>,
+    /// Shop artwork can identify a shelf when a title temporarily drops out.
+    pub shop_loop_art: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +122,10 @@ pub struct FrameSnapshot {
 }
 
 impl FrameSnapshot {
+    pub(crate) fn is_reconnect(self) -> bool {
+        self.flags.network_retry || self.page == PageId::NetworkDialog && self.subtype == Some(3)
+    }
+
     pub(crate) fn is_confirmation_dialog(self) -> bool {
         !self.flags.network_retry
             && match self.page {
@@ -140,9 +148,11 @@ impl FrameSnapshot {
                 blank_flash: false,
                 startup_season_observation: false,
                 nightmare_retry_ready: false,
+                rest_finished: false,
                 route_survey_exit: false,
                 crystal_spend: None,
                 loop_fingerprint: None,
+                shop_loop_art: None,
             },
             board: None,
             motion: None,
@@ -191,7 +201,8 @@ impl FrameSnapshot {
         self.flags.network_retry || is_interrupt_page(self.page)
     }
 
-    pub(crate) fn indicates_run(self) -> bool {
+    /// Whether this page can identify an active game round.
+    pub fn indicates_run(self) -> bool {
         use PageId::*;
         matches!(
             self.page,
@@ -219,14 +230,6 @@ impl FrameSnapshot {
                 | FlashEffect
                 | FlashEffectNext
                 | Dice
-                | Waypoint44
-                | Waypoint45
-                | Waypoint46
-                | Waypoint47
-                | Waypoint48
-                | Waypoint49
-                | Waypoint50
-                | ClinicReport
                 | TabooOffer
                 | MaskOffer
                 | MaskEngraving
@@ -236,7 +239,6 @@ impl FrameSnapshot {
                 | Workshop
                 | MemoryReplacement
                 | MemoryUpgrade
-                | Clinic
                 | GearEngraving
                 | BossChoice
                 | TunnelMap

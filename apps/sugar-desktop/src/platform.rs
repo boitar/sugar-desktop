@@ -72,6 +72,7 @@ pub struct DesktopPreferences {
     pub ocr_directory: Option<PathBuf>,
     pub ocr_hashes: OcrHashes,
     pub watchdog: DesktopWatchdog,
+    pub protect_qualified_on_stall: bool,
     pub stop_basis: StopBasis,
     pub complete_rounds: u16,
 }
@@ -85,6 +86,7 @@ impl Default for DesktopPreferences {
             ocr_directory: None,
             ocr_hashes: OcrHashes::default(),
             watchdog: DesktopWatchdog::default(),
+            protect_qualified_on_stall: true,
             stop_basis: StopBasis::default(),
             complete_rounds: 0,
         }
@@ -462,6 +464,7 @@ mod tests {
         let store = PlatformStore::open(root.clone(), Vec::new(), None, true).unwrap();
         let initial = store.view().unwrap();
         assert_eq!(initial.preferences.watchdog, DesktopWatchdog::RestartRound);
+        assert!(initial.preferences.protect_qualified_on_stall);
         assert_eq!(
             initial.effective_diagnostics,
             std::env::current_exe()
@@ -480,17 +483,20 @@ mod tests {
         );
         let old: DesktopPreferences = serde_json::from_str(r#"{"adb_path":"adb"}"#).unwrap();
         assert_eq!(old.diagnostic_path(), initial.effective_diagnostics);
+        assert!(old.protect_qualified_on_stall);
         assert!(initial.acceptance_read_only);
         assert_eq!(initial.ocr.state, "unconfigured");
         let saved = DesktopPreferences {
             adb_path: " adb-custom ".into(),
             diagnostics_directory: Some(root.join("custom-diagnostics")),
             watchdog: DesktopWatchdog::Pause,
+            protect_qualified_on_stall: false,
             ..DesktopPreferences::default()
         };
         store.save(saved).unwrap();
         let again = PlatformStore::open(root.clone(), Vec::new(), None, true).unwrap();
         assert_eq!(again.preferences().unwrap().adb_path, "adb-custom");
+        assert!(!again.preferences().unwrap().protect_qualified_on_stall);
         assert_eq!(
             again.preferences().unwrap().diagnostic_path(),
             root.join("custom-diagnostics")

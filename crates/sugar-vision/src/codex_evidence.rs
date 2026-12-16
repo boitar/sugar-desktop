@@ -59,7 +59,7 @@ impl Recognizer<'_> {
     pub(crate) fn codex_evidence_with_confirmation(
         &self,
         image: &RgbaFrame,
-        vision: &Config,
+        _vision: &Config,
         recognition: &Recognition,
         settings: &CodexConfig,
         ocr: Option<&dyn OcrProvider>,
@@ -69,13 +69,6 @@ impl Recognizer<'_> {
         let page = PageId::from_raw(recognition.frame.page_id);
         let pixels = self.rule_pixels(image, recognition);
         let entry = self.rule_assets().entry();
-        let ocr = if vision.locale.as_deref() == Some("zh-TW")
-            || settings.locale == sugar_core::codex_entry::CodexLocale::Traditional
-        {
-            None
-        } else {
-            ocr
-        };
         if !recognition
             .frame
             .markers
@@ -108,13 +101,11 @@ impl Recognizer<'_> {
                     .get("coordinateReset")
                     .and_then(Value::as_bool)
                     == Some(true)
-                    || self.rule_mask(pixels, "reset", 220, false)
-                    || self.rule_mask(pixels, "coordinateResetTW", 220, true);
+                    || self.rule_mask(pixels, "reset", 220, false);
             }
             Some(CodexSlot) => {
                 out.selected_slot = selected_slot(pixels);
-                let empty = self.rule_mask(pixels, "empty", 220, true)
-                    || self.rule_mask(pixels, "emptyTW", 220, true);
+                let empty = self.rule_mask(pixels, "empty", 220, true);
                 out.slot_empty = Some(empty);
                 out.slot_enter_ready = enter_ready(pixels);
                 if !empty {
@@ -127,8 +118,7 @@ impl Recognizer<'_> {
                     element: synthesis_element(
                         pixels,
                         entry,
-                        self.rule_mask(pixels, "none", 140, true)
-                            || self.rule_mask(pixels, "noneTW", 140, true),
+                        self.rule_mask(pixels, "none", 140, true),
                         ocr,
                     ),
                 };
@@ -146,12 +136,7 @@ impl Recognizer<'_> {
                     if let Some(rows) = &rows {
                         return rows.get(map.checked_sub(1)?).copied().flatten();
                     }
-                    find_map(
-                        pixels,
-                        entry,
-                        map,
-                        self.rule_mask(pixels, "mapListTopTW", 220, true),
-                    )
+                    find_map(pixels, entry, map)
                 };
                 if let CodexTarget::Map(map) = settings.target {
                     if let Some(bin) = map
@@ -244,10 +229,7 @@ impl Recognizer<'_> {
             Some(SeasonList) => {
                 out.season_fingerprint = season_fingerprint(pixels);
                 out.season_pt = season_pt(pixels, entry);
-                if !settings.season_exclusions.is_empty()
-                    && vision.locale.as_deref() != Some("zh-TW")
-                    && settings.locale != sugar_core::codex_entry::CodexLocale::Traditional
-                {
+                if !settings.season_exclusions.is_empty() {
                     out.season_affixes =
                         season_affixes(pixels, entry, entry_ocr::for_site(ocr, OcrSite::AffixTag));
                     out.season_refresh_ready = season_refresh(pixels, entry, false);
@@ -287,24 +269,31 @@ fn hash(bits: impl IntoIterator<Item = u8>) -> BoardFingerprint {
 }
 
 fn selected_slot(pixels: Pixels<'_>) -> Option<u8> {
-    let mut selected = None;
-    for index in 0..3 {
-        let mut hits = 0;
-        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (0, 0)] {
-            let color = pixels.absolute(35 + dx, 255 + 134 * index + dy)?;
-            let min = color.into_iter().min()?;
-            let max = color.into_iter().max()?;
-            hits += u8::from(min >= 160 && max - min <= 20);
+    for x in [35, 36] {
+        let mut selected = None;
+        for index in 0..3 {
+            let mut hits = 0;
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (0, 0)] {
+                let color = pixels.absolute(x + dx, 255 + 134 * index + dy)?;
+                let min = color.into_iter().min()?;
+                let max = color.into_iter().max()?;
+                hits += u8::from(min >= 160 && max - min <= 20);
+            }
+            if hits >= 4 && selected.replace(index as u8).is_some() {
+                return None;
+            }
         }
-        if hits >= 4 && selected.replace(index as u8).is_some() {
-            return None;
+        if selected.is_some() {
+            return selected;
         }
     }
-    selected
+    None
 }
 
 fn enter_ready(pixels: Pixels<'_>) -> Option<bool> {
-    if pixels.absolute(906, 649)?.into_iter().min()? < 220 {
+    if pixels.absolute(906, 649)?.into_iter().min()? < 220
+        && pixels.absolute(907, 649)?.into_iter().min()? < 220
+    {
         return Some(false);
     }
     for (x, y) in [(1050, 649), (1130, 651)] {
@@ -645,7 +634,7 @@ fn render_word(lit: &impl Fn(usize, usize) -> bool, w: usize, h: usize, chars: u
     rendered
 }
 
-fn find_map(pixels: Pixels<'_>, entry: &Entry, index: usize, top_tw: bool) -> Option<u16> {
+fn find_map(pixels: Pixels<'_>, entry: &Entry, index: usize) -> Option<u16> {
     let records = &entry.list_labels;
     let scan = |record: &Value, y: i32| {
         let Some(height) = record["height"].as_i64() else {
@@ -677,7 +666,7 @@ fn find_map(pixels: Pixels<'_>, entry: &Entry, index: usize, top_tw: bool) -> Op
         }
         (positive + negative) * 100 >= points.len() * 92 && positive >= 21 && negative >= 22
     };
-    if index <= 4 && (top_tw || scan(records.first()?, 156) && scan(records.get(1)?, 276)) {
+    if index <= 4 && scan(records.first()?, 156) && scan(records.get(1)?, 276) {
         return u16::try_from(140 + 120 * index.checked_sub(1)?).ok();
     }
     let record = records.get(index.checked_sub(1)?)?;
@@ -779,12 +768,12 @@ fn season_fingerprint(pixels: Pixels<'_>) -> Option<BoardFingerprint> {
 }
 
 fn season_refresh(pixels: Pixels<'_>, entry: &Entry, confirm: bool) -> Option<bool> {
-    let matches = |key: &str, offset: i32| {
+    let matches = |key: &str, x: i32, y: i32| {
         let model = entry.season_refresh.get(key)?;
         let [left, top, _, _] = coords::<4>(&model["rect"])?;
         for point in model["coarse"].as_array()? {
             let [dx, dy, wanted, tolerance] = coords(point)?;
-            let color = pixels.absolute(left + dx, top + dy + offset)?;
+            let color = pixels.absolute(left + dx + x, top + dy + y)?;
             if color
                 .into_iter()
                 .map(i32::from)
@@ -797,12 +786,17 @@ fn season_refresh(pixels: Pixels<'_>, entry: &Entry, confirm: bool) -> Option<bo
         Some(true)
     };
     if !confirm {
-        return matches("refreshButton", 0);
+        for (x, y) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
+            if matches("refreshButton", x, y)? {
+                return Some(true);
+            }
+        }
+        return Some(false);
     }
-    if matches("dialog", 0)? {
-        return matches("dialogConfirm", 0);
+    if matches("dialog", 0, 0)? {
+        return matches("dialogConfirm", 0, 0);
     }
-    if !matches("dialog", 8)? {
+    if !matches("dialog", 0, 8)? {
         return Some(false);
     }
     for (x, y) in [(760, 460), (960, 489)] {
@@ -1076,6 +1070,37 @@ fn season_pt(pixels: Pixels<'_>, entry: &Entry) -> Option<u16> {
 #[cfg(test)]
 mod confirmation_tests {
     use super::*;
+
+    #[test]
+    fn z03_slot_rechecks_only_an_absent_border_and_keeps_button_color_checks() {
+        use crate::{FRAME_BYTES, Rotation};
+        for (centers, expected) in [
+            (vec![(36, 389)], Some(1)),
+            (vec![(35, 255), (35, 523)], None),
+            (vec![(36, 255), (36, 389)], None),
+            (vec![(35, 255), (36, 389)], Some(0)),
+        ] {
+            let mut rgba = vec![0; FRAME_BYTES];
+            let mut paint = |x: usize, y: usize, rgb: [u8; 3]| {
+                let i = (y * 1280 + x) * 4;
+                rgba[i..i + 3].copy_from_slice(&rgb);
+            };
+            for (x, y) in centers {
+                for (u, v) in [(x, y), (x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+                    paint(u, v, [240; 3]);
+                }
+            }
+            paint(907, 649, [230; 3]);
+            paint(1050, 649, [150, 100, 190]);
+            if expected.is_some() {
+                paint(1130, 651, [150, 100, 190]);
+            }
+            let image = RgbaFrame::new(rgba).unwrap();
+            let pixels = image.view(Rotation::Normal, None);
+            assert_eq!(selected_slot(pixels), expected);
+            assert_eq!(enter_ready(pixels), Some(expected.is_some()));
+        }
+    }
 
     #[test]
     fn shared_dialog_ocr_checks_the_exact_codex_prompt_within_its_original_area() {

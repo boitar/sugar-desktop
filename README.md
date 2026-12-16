@@ -25,14 +25,23 @@
 
 ```powershell
 python -m unittest discover -s tools -p test_public_portable.py
-python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-candidate
+python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-candidate --runtime ./cn/runtime-data.zip
 ```
 
 公开包统一通过此入口生成。脚本核对来源包、程序提交、累计说明、模型、内层文件清单和资源摘要，再复查成包内容。运行资源或依赖有变更时先独立复核新清单。不要从测试包、本机安装目录或 Oracle 测试数据直接打包。输出仅供本地复审，不自动上传。
 
 ## 本地依赖
 
-本仓库提供源码和离线测试。完整构建需要获得授权的本地资料。把 `runtime-data.zip` 放在程序同级的 `resources/`，或在「设置」中选择其路径。编译前，把 `SUGAR_LOCAL_CATALOGS` 指向包含以下文件的绝对路径。
+桌面版只使用国服资料。旧配置中的识别语言会自动转为简体，刷取参数保留。完整构建需要获得授权的本地资料。用同一次生成的八份目录文件和运行资源构建，旧的双服资源仅作历史对照。
+
+如需从本地资料重新生成，依次提供已审核的干净运行资源、源目录、解包后的国服快照目录和单独的输出目录。脚本会核对来源，按游戏 ID 更新文字，并输出可核对的 `cn-inputs.json`。生成文件不入库。
+
+```powershell
+python tools/cn_runtime.py ./kits/runtime-data.zip ./catalogs ./snapshot/zh-CN ./cn
+$env:SUGAR_LOCAL_CATALOGS = (Resolve-Path ./cn/catalogs).Path
+```
+
+把 `runtime-data.zip` 放在程序同级的 `resources/`，或在「设置」中选择其路径。编译前，把 `SUGAR_LOCAL_CATALOGS` 指向包含以下文件的绝对路径。
 
 - `patterns.json`
 - `event-text-orders.json`
@@ -41,6 +50,7 @@ python tools/public_portable.py ./kits/Sugar-v0.2.18-win-x64.zip target/public-c
 - `treasury-prompt-v3-111.json`
 - `mask-ocr-patterns.json`（格式为 `[[名称, 正则], ...]`）
 - `settings-catalog.json`
+- `s4-reflections.json`
 
 合成测试无须准备这些文件。公开范围、来源和许可见 [资源审计](ASSET-PROVENANCE.md)、[第三方依赖](THIRD-PARTY.md) 和 [内置 OCR 校验清单](docs/portable-ocr-models.json)和[原 PP-OCRv5 来源清单](docs/ocr-model-sources.json)。
 

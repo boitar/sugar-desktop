@@ -2,7 +2,7 @@
 use sugar_core::{
     ActionIntent, ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, FrameSnapshot,
     GearQuality, GearSlot, GoalActor, GoalConfig, GoalFact, GoalKind, GoalLedger, GoalSection,
-    GoalTarget, MarkKind, PageId,
+    GoalTarget, InputCommand, LogicalPoint, MarkKind, PageId,
     reward_equipment::{EngravingRead, GearEvidence, GearIdentity},
     reward_flow::ShopWear,
     round::{Round, RoundConfig, RoundObservation, RoundStep},
@@ -168,6 +168,170 @@ fn named_notice() -> RoundObservation {
     let mut notice = RoundObservation::default();
     notice.recipient.readback.purchase_gear = Some((SLOT, NAME.into()));
     notice
+}
+
+fn direct_wear(mark: Option<&str>) -> RoundObservation {
+    let mut post = RoundObservation::default();
+    post.recipient.readback.shop_wear = Some(ShopWear {
+        actor: GoalActor::Top,
+        slot: SLOT,
+        name: NAME.into(),
+        mark: mark.map(Into::into),
+    });
+    post
+}
+
+#[test]
+fn shop_confirmation_keeps_only_the_original_checkout_eligible_for_direct_wear() {
+    for mark in [Some(MARK), None, Some("其他刻印")] {
+        let (mut r, buy) = Replay::buy(true, DeliveryReport::Sent);
+        let blank = RoundObservation::default();
+        let confirm = r.send(
+            PageId::Confirmation,
+            &blank,
+            ActionTag::DismissModal,
+            DeliveryReport::Sent,
+        );
+        assert_eq!(
+            confirm.input,
+            InputCommand::Tap(LogicalPoint::new(843, 454))
+        );
+        let post = direct_wear(mark);
+        for _ in 0..2 {
+            r.frame(PageId::EquipmentRecipient, &post);
+        }
+        assert_eq!(r.round.engine.visit(), buy.visit);
+        assert!(r.round.goals.worn_gear(SLOT).is_none());
+        r.frame(PageId::Shop, &blank);
+        let step = r.frame(PageId::Shop, &blank);
+        assert!(
+            matches!(step.engine, EngineStep::Collected(token) if Some(token.transaction) == buy.transaction)
+        );
+        for _ in 0..2 {
+            r.frame(PageId::Notice, &named_notice());
+        }
+        assert_eq!(r.round.goals.worn_gear(SLOT).unwrap().name.as_str(), NAME);
+        assert_eq!(
+            r.round
+                .goals
+                .target_receipt_count(GoalKind::Gear(SLOT), &NAME.into()),
+            1
+        );
+        assert_eq!(r.count(), u32::from(mark == Some(MARK)));
+    }
+}
+
+#[test]
+fn unconfirmed_or_cancelled_checkout_cannot_recover_wear_from_the_dialog() {
+    for (report, cancel, refuse) in [
+        (DeliveryReport::NotSent, false, false),
+        (DeliveryReport::DeliveryUnknown, false, false),
+        (DeliveryReport::Sent, true, false),
+        (DeliveryReport::Sent, false, true),
+    ] {
+        let (mut r, buy) = Replay::buy(true, DeliveryReport::Sent);
+        let mut dialog = RoundObservation::default();
+        if refuse {
+            dialog.common.modal.ocr_meaning =
+                Some(sugar_core::modal::ModalMeaning::FreeEquipmentRefine);
+        }
+        let tap = r.send(
+            PageId::Confirmation,
+            &dialog,
+            ActionTag::DismissModal,
+            report,
+        );
+        assert_eq!(
+            tap.input,
+            InputCommand::Tap(LogicalPoint::new(if refuse { 435 } else { 843 }, 454))
+        );
+        if cancel {
+            r.round.control(
+                r.seq * 300 + 2,
+                EngineEvent::VerifiedCancel(buy.transaction.unwrap()),
+            );
+        }
+        for _ in 0..2 {
+            r.frame(PageId::EquipmentRecipient, &direct_wear(Some(MARK)));
+        }
+        for _ in 0..2 {
+            r.frame(PageId::Shop, &RoundObservation::default());
+        }
+        assert!(r.round.goals.worn_gear(SLOT).is_none());
+        assert_eq!(r.count(), 0);
+    }
+}
+
+#[test]
+fn reopening_the_same_item_after_returning_to_the_shelf_cannot_credit_an_old_purchase() {
+    let (mut r, buy) = Replay::buy(true, DeliveryReport::Sent);
+    let blank = RoundObservation::default();
+    r.send(
+        PageId::Confirmation,
+        &blank,
+        ActionTag::DismissModal,
+        DeliveryReport::Sent,
+    );
+    for _ in 0..2 {
+        r.frame(PageId::Shop, &blank);
+    }
+    // The original transaction can still receive a named banner.
+    assert_eq!(r.round.engine.active_receipt_count(), 1);
+    let post = direct_wear(Some(MARK));
+    for _ in 0..2 {
+        r.frame(PageId::EquipmentRecipient, &post);
+    }
+    assert_ne!(r.round.engine.visit(), buy.visit);
+    for _ in 0..2 {
+        r.frame(PageId::Shop, &blank);
+    }
+    assert!(r.round.goals.worn_gear(SLOT).is_none());
+    assert_eq!(r.count(), 0);
+}
+
+#[test]
+fn later_refresh_confirmation_and_credit_change_belong_only_to_the_refresh() {
+    use sugar_core::{modal::ModalMeaning, route_shop::RefreshPrice};
+    let (mut r, buy) = Replay::buy(true, DeliveryReport::Sent);
+    r.send(
+        PageId::Confirmation,
+        &RoundObservation::default(),
+        ActionTag::DismissModal,
+        DeliveryReport::Sent,
+    );
+    let mut shop = RoundObservation::default();
+    shop.route.shop.items = [ShopItem {
+        category: Some(ShelfCategory::Other),
+        ..ShopItem::default()
+    }; 5];
+    shop.route.shop.credits = Some(500);
+    shop.route.shop.refresh_price = Some(RefreshPrice::Paid);
+    shop.route.shop.refresh_available = Some(true);
+    r.send(
+        PageId::Shop,
+        &shop,
+        ActionTag::ShopRefresh,
+        DeliveryReport::Sent,
+    );
+    let mut prompt = RoundObservation::default();
+    prompt.common.modal.ocr_meaning = Some(ModalMeaning::PaidShopRefresh);
+    let refresh = r.send(
+        PageId::Confirmation,
+        &prompt,
+        ActionTag::ShopRefreshConfirm,
+        DeliveryReport::Sent,
+    );
+    assert_ne!(refresh.transaction, buy.transaction);
+    shop.route.shop.credits = Some(470);
+    let mut collected = Vec::new();
+    for _ in 0..5 {
+        if let EngineStep::Collected(token) = r.frame(PageId::Shop, &shop).engine {
+            collected.push(token.transaction);
+        }
+    }
+    assert_eq!(collected, [refresh.transaction.unwrap()]);
+    assert!(r.round.goals.worn_gear(SLOT).is_none());
+    assert_eq!(r.count(), 0);
 }
 
 #[test]
@@ -385,13 +549,7 @@ fn direct_wear_needs_this_checkout_actor_slot_and_new_icon() {
 fn shop_wear_and_mark_have_independent_evidence_and_credit_once() {
     for mark in [None, Some("其他刻印"), Some(MARK)] {
         let (mut r, _) = Replay::buy(true, DeliveryReport::Sent);
-        let mut post = RoundObservation::default();
-        post.recipient.readback.shop_wear = Some(ShopWear {
-            actor: GoalActor::Top,
-            slot: SLOT,
-            name: NAME.into(),
-            mark: mark.map(Into::into),
-        });
+        let post = direct_wear(mark);
         for _ in 0..2 {
             r.frame(PageId::EquipmentRecipient, &post);
         }

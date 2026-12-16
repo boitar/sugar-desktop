@@ -9,6 +9,7 @@ use crate::{
     reward_handlers::{
         RecipientTarget, escape_menu, leave_recipient, leaving, same_page, stop, tap, wait,
     },
+    route_shop::Match,
 };
 
 const OFFER_POINTS: [LogicalPoint; 2] = [LogicalPoint::new(401, 166), LogicalPoint::new(401, 406)];
@@ -96,6 +97,36 @@ pub struct GearEvidence {
     pub slot: Option<GearSlot>,
     pub quality: Option<GearQuality>,
     pub mark: EngravingRead,
+}
+
+impl GearEvidence {
+    pub(crate) fn known_name(&self) -> Option<&GoalName> {
+        self.name
+            .as_ref()
+            .filter(|n| self.identity == GearIdentity::Known && n.as_str() != "■")
+    }
+
+    // Compare actual readings, not the player's label (which can be an alias).
+    // Missing detail may delay payment, but cannot prove a different item.
+    pub(crate) fn matches_detail(&self, now: Option<&Self>) -> Match {
+        let Some(now) = now else { return Match::Unread };
+        if self.slot.zip(now.slot).is_some_and(|(a, b)| a != b)
+            || self
+                .known_name()
+                .zip(now.known_name())
+                .is_some_and(|(a, b)| a != b)
+            || !self.mark.unread() && !now.mark.unread() && self.mark != now.mark
+        {
+            Match::No
+        } else if self.slot.is_some() && now.slot.is_none()
+            || self.known_name().is_some() && now.known_name().is_none()
+            || !self.mark.unread() && now.mark.unread()
+        {
+            Match::Unread
+        } else {
+            Match::Yes
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -259,7 +290,7 @@ pub struct EquipmentState {
     review_started: Option<u64>,
     unread: [Option<(GoalName, Option<GearSlot>, u64)>; 3],
     unread_engraving: Option<u64>,
-    offer_selected_at: Option<(u64, bool)>,
+    offer_selection: Option<(u64, usize, GearEvidence)>,
     held_offer: bool,
     recipient: Option<RecipientTarget>,
     engraving_choice: Option<EngravingChoice>,
@@ -296,7 +327,7 @@ impl EquipmentState {
             self.review_started = None;
             self.unread = Default::default();
             self.unread_engraving = None;
-            self.offer_selected_at = None;
+            self.offer_selection = None;
             self.recipient = None;
             self.engraving_choice = None;
         }
@@ -492,16 +523,19 @@ impl EquipmentState {
         marks: Option<&GoalItem>,
         age: u64,
     ) -> RewardPlan {
-        if let Some((selected_at, held)) = self.offer_selected_at {
-            if view.transaction_pending || ctx.now_ms.saturating_sub(selected_at) < 500 {
+        if let Some((selected_at, slot, original)) = &self.offer_selection {
+            if view.transaction_pending || ctx.now_ms.saturating_sub(*selected_at) < 500 {
                 return wait();
             }
-            self.held_offer = held;
-            return tap(
-                ActionTag::SimpleRewardConfirm,
-                OFFER_CONFIRM,
-                Completion::Departed,
-            );
+            if original.matches_detail(Some(&view.offer[*slot])) != Match::No {
+                self.held_offer = true;
+                return tap(
+                    ActionTag::SimpleRewardConfirm,
+                    OFFER_CONFIRM,
+                    Completion::Departed,
+                );
+            }
+            self.offer_selection = None;
         }
         if !cfg.enabled || !needs_gear(ledger, marks) && !cfg.supplemental {
             self.held_offer = false;
@@ -537,7 +571,7 @@ impl EquipmentState {
                         && !candidate.facts.is_empty()
                         && candidates[..index].iter().all(Option::is_some) =>
                 {
-                    return self.select_offer(ctx, index, true);
+                    return self.select_offer(ctx, index, view);
                 }
                 GearRead::Ready(candidate) => candidates[index] = Some(candidate),
                 GearRead::Pending if !cfg.debug => {}
@@ -584,7 +618,7 @@ impl EquipmentState {
             });
         if let Some((index, chosen)) = choice {
             self.reason = chosen.reason(ledger).map(|s| (ctx.frame.sequence, s));
-            return self.select_offer(ctx, index, true);
+            return self.select_offer(ctx, index, view);
         }
         let preview = rows.clone().find(|(_, candidate)| {
             !candidate.other_octopus
@@ -597,7 +631,7 @@ impl EquipmentState {
         if cfg.supplemental
             && let Some((index, _)) = preview
         {
-            return self.select_offer(ctx, index, true);
+            return self.select_offer(ctx, index, view);
         }
         self.reason = rows
             .find_map(|(_, c)| c.reason(ledger))
@@ -606,8 +640,13 @@ impl EquipmentState {
         leaving(ActionTag::RefineFreeEquipment, OFFER_REFINE)
     }
 
-    fn select_offer(&mut self, ctx: &RuleContext, index: usize, held: bool) -> RewardPlan {
-        self.offer_selected_at = Some((ctx.now_ms, held));
+    fn select_offer(
+        &mut self,
+        ctx: &RuleContext,
+        index: usize,
+        view: &EquipmentEvidence,
+    ) -> RewardPlan {
+        self.offer_selection = Some((ctx.now_ms, index, view.offer[index].clone()));
         let mut plan = same_page(OFFER_POINTS[index]);
         plan.commit.consume_opening = true;
         plan
@@ -687,7 +726,7 @@ impl EquipmentState {
                     self.review_started = None;
                     self.unread = Default::default();
                     return Some(tap(
-                        ActionTag::SimpleRewardConfirm,
+                        ActionTag::FreeEquipmentRefresh,
                         position,
                         Completion::Advanced,
                     ));

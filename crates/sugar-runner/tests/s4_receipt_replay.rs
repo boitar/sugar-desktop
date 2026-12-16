@@ -28,7 +28,6 @@ fn s4_desire_receipt_closes_without_a_goal_or_claim() {
             season: Some(4),
             locale: Some("zh-CN".into()),
             farming_mode: true,
-            ..Config::default()
         },
         None,
     )

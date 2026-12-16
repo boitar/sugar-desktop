@@ -54,6 +54,14 @@ pub struct PowerDetector {
     receipts: Vec<Receipt>,
 }
 
+fn memory_glyph(pixels: Pixels<'_>, rect: Rect, gold: bool) -> Option<Glyph> {
+    Glyph::sample(pixels, rect, |[r, g, b]| {
+        let min = r.min(g).min(b);
+        let max = r.max(g).max(b);
+        min >= 210 && max - min < 35 || gold && r >= 230 && g >= 200 && (55..=170).contains(&b)
+    })
+}
+
 impl PowerDetector {
     pub fn compile(assets: &Assets) -> Result<Self> {
         let entry = assets.entry();
@@ -236,36 +244,14 @@ impl PowerDetector {
         }
         match page {
             PageId::MemoryOffer | PageId::MemoryReplacement => {
-                let top = if page == PageId::MemoryOffer {
-                    163
-                } else {
-                    195
-                };
-                evidence.cards_ready = Some((0..3).all(|slot| {
-                    (-3..=3).any(|dy| {
-                        (-3..=3).any(|dx| {
-                            pixels.mask(
-                                &self.memory_ready,
-                                220,
-                                210 + 322 * slot + dx,
-                                top + dy,
-                                false,
-                            )
-                        })
-                    })
-                }));
+                let offer = page == PageId::MemoryOffer;
+                let top = if offer { 163 } else { 195 };
+                let mut ready = memory_cost_corners(pixels, &self.memory_ready, top);
+                let corners = ready.iter().filter(|&&visible| visible).count();
+                let layout = corners == 3 || (offer && corners == 2);
                 for (index, candidate) in evidence.candidates.iter_mut().enumerate() {
                     let offset = 322 * index as i32;
-                    let y = if page == PageId::MemoryOffer {
-                        160
-                    } else {
-                        192
-                    };
-                    let x = if page == PageId::MemoryOffer {
-                        508
-                    } else {
-                        476
-                    };
+                    let (x, y) = if offer { (508, 160) } else { (476, 192) };
                     let area = Rect {
                         x: 248 + offset,
                         y,
@@ -273,8 +259,19 @@ impl PowerDetector {
                         h: 29,
                     };
                     candidate.title = if let Some(items) = items {
-                        (evidence.cards_ready == Some(true))
-                            .then(|| items.memory(pixels, area))
+                        // 两个费用角已定位整排时，第三张有正文就能独立读数。
+                        // 标题失读仍由该槽复核，不能让另外两张一直等加载。
+                        if layout && !ready[index] {
+                            ready[index] = memory_body_visible(pixels, offset);
+                        }
+                        (layout && ready[index])
+                            .then(|| {
+                                if offer && locale == "zh-CN" {
+                                    self.offer_title(pixels, area, items)
+                                } else {
+                                    items.memory(pixels, area)
+                                }
+                            })
                             .flatten()
                     } else {
                         self.memory_title(pixels, area, locale)
@@ -282,13 +279,14 @@ impl PowerDetector {
                     candidate.recommended = eval
                         .probe("判据_变更记忆卡牌推荐", &[x, 209 + offset])
                         .map(|value| value == 1);
-                    if page == PageId::MemoryOffer {
+                    if offer {
                         *candidate =
                             self.memory_offer(reader, pixels, config, candidate.clone(), offset);
-                        if let Some(items) = items {
-                            candidate.refresh_remaining = (evidence.cards_ready == Some(true))
-                                .then(|| items.memory_refresh(pixels, index as u8))
-                                .flatten();
+                        if layout
+                            && ready[index]
+                            && let Some(items) = items
+                        {
+                            candidate.refresh_remaining = items.memory_refresh(pixels, index as u8);
                             if let Some(remaining) = candidate.refresh_remaining {
                                 candidate.refresh_exhausted =
                                     candidate.refresh_available == Some(false) && remaining == 0;
@@ -296,6 +294,7 @@ impl PowerDetector {
                         }
                     }
                 }
+                evidence.cards_ready = Some(ready.into_iter().all(|visible| visible));
             }
             PageId::Workshop => {
                 if let Some(items) = items {
@@ -500,14 +499,30 @@ impl PowerDetector {
         )
     }
 
+    // Only the three-card offer has this fixed title layout. Exact glyphs
+    // skip OCR. A damaged glyph can fill a miss but cannot overrule a name.
+    fn offer_title(
+        &self,
+        pixels: Pixels<'_>,
+        area: Rect,
+        items: ItemReader<'_>,
+    ) -> Option<GoalName> {
+        self.memory_title(pixels, area, "zh-CN")
+            .or_else(|| items.memory(pixels, area))
+            .or_else(|| {
+                let sample = memory_glyph(pixels, area, true)?;
+                let mut names = self.memory.iter().filter(|row| {
+                    row.locale == "zh-CN"
+                        && crate::similarity(&sample, &row.glyph, 0.80, 0.09) >= 0.88
+                });
+                let first = &names.next()?.name;
+                names.all(|row| row.name == *first).then(|| first.clone())
+            })
+    }
+
     fn memory_title(&self, pixels: Pixels<'_>, rect: Rect, locale: &str) -> Option<GoalName> {
         for gold in [false, true] {
-            let glyph = Glyph::sample(pixels, rect, |[r, g, b]| {
-                let min = r.min(g).min(b);
-                let max = r.max(g).max(b);
-                min >= 210 && max - min < 35
-                    || gold && r >= 230 && g >= 200 && (55..=170).contains(&b)
-            })?;
+            let glyph = memory_glyph(pixels, rect, gold)?;
             if glyph.ink_count() < 20 {
                 continue;
             }
@@ -531,11 +546,20 @@ impl PowerDetector {
     }
 
     fn group(&self, pixels: Pixels<'_>, key: &str) -> Option<bool> {
+        let groups = self.mask_groups.get(key)?;
+        // 竖屏模板的 y 轴对应画面横向。每次只平移整组，避免拼出不存在的按钮。
+        let offsets: &[i32] = if key == "engravingRefresh" {
+            &[0, -1, 1]
+        } else {
+            &[0]
+        };
         let mut unread = false;
-        for group in self.mask_groups.get(key)? {
-            match pixels.group(group, 0, 0, self.search()) {
-                Some(true) => return Some(true),
-                inexact => unread |= inexact.is_none(),
+        for &by in offsets {
+            for group in groups {
+                match pixels.group(group, 0, by, self.search()) {
+                    Some(true) => return Some(true),
+                    inexact => unread |= inexact.is_none(),
+                }
             }
         }
         (!unread).then_some(false)
@@ -552,7 +576,18 @@ impl PowerDetector {
 
     fn mask_stage(&self, pixels: Pixels<'_>) -> Option<MaskStage> {
         if self.group(pixels, "engravingPage") != Some(true) {
-            return None;
+            // 只将同一模板的确认按钮边缘两点左移一像素，其余区域仍须原位命中。
+            let groups = self.mask_groups.get("engravingPage")?;
+            let shifted = groups.iter().any(|points| {
+                let Some((button, rest)) = points.split_at_checked(2) else {
+                    return false;
+                };
+                pixels.group(button, 0, -1, self.search()) == Some(true)
+                    && pixels.group(rest, 0, 0, self.search()) == Some(true)
+            });
+            if !shifted {
+                return None;
+            }
         }
         [
             ("actorPrompt", MaskStage::Actor),
@@ -822,17 +857,48 @@ fn winner(
     .then(|| name.clone())
 }
 
-fn memory_refresh(pixels: Pixels<'_>, offset: i32) -> Option<bool> {
-    let mut brightest = 0;
-    for (x, y) in [(195, 602), (195, 583), (187, 591)] {
-        let [r, g, b] = pixels.absolute(x + offset, y)?;
-        let white = r.min(g).min(b);
-        if white < 212 {
-            return Some(false);
+pub(crate) fn memory_cost_corners(pixels: Pixels<'_>, points: &[MaskPoint], top: i32) -> [bool; 3] {
+    [210, 532, 854].map(|left| {
+        (-3..=3).any(|dy| (-3..=3).any(|dx| pixels.mask(points, 220, left + dx, top + dy, false)))
+    })
+}
+
+fn memory_body_visible(pixels: Pixels<'_>, offset: i32) -> bool {
+    // 正文区域应同时有暗底和亮字，排除白光及空白卡位。
+    let mut dark = false;
+    let mut light = false;
+    for y in (360..528).step_by(24) {
+        for x in (222..=414).step_by(24) {
+            if let Some(rgb) = pixels.absolute(x + offset, y) {
+                let sum = rgb.into_iter().map(u16::from).sum::<u16>();
+                dark |= sum < 3 * 130;
+                light |= sum > 3 * 160;
+                if dark && light {
+                    return true;
+                }
+            }
         }
-        brightest = brightest.max(white);
     }
-    Some(brightest >= 230)
+    false
+}
+
+fn memory_refresh(pixels: Pixels<'_>, offset: i32) -> Option<bool> {
+    // 图标可能整体上移一像素，三个采样点必须在同一位置同时通过。
+    'icon: for dy in [0, -1] {
+        let mut brightest = 0;
+        for (x, y) in [(195, 602), (195, 583), (187, 591)] {
+            let [r, g, b] = pixels.absolute(x + offset, y + dy)?;
+            let white = r.min(g).min(b);
+            if white < 212 {
+                continue 'icon;
+            }
+            brightest = brightest.max(white);
+        }
+        if brightest >= 230 {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn memory_counter(pixels: Pixels<'_>, offset: i32) -> Option<MemoryCounter> {
@@ -852,7 +918,8 @@ fn memory_counter(pixels: Pixels<'_>, offset: i32) -> Option<MemoryCounter> {
 
 fn standard_confirm(pixels: Pixels<'_>) -> Option<bool> {
     let mut hits = 0;
-    for (x, y) in [(1050, 650), (1248, 650), (1050, 690), (1248, 690)] {
+    // Sample the fill, away from the decorative ring on the right.
+    for (x, y) in [(1050, 654), (1210, 654), (1050, 686), (1210, 686)] {
         let [r, g, b] = pixels.absolute(x, y)?;
         hits += usize::from(r > 190 && (75..=190).contains(&g) && b < 100);
     }
@@ -977,7 +1044,15 @@ fn selected_card(pixels: Pixels<'_>, page: PageId) -> (Option<u16>, bool) {
     let mut count = 0;
     let mut selected = None;
     for center in centers {
-        match card_highlight(pixels, *center, top, bottom) {
+        let mut highlight = card_highlight(pixels, *center, top, bottom);
+        if page == PageId::MemoryOffer && highlight == Some(false) {
+            // The whole card moves together. Never combine edges from different offsets.
+            highlight =
+                Some([-1, 1, -2, 2].into_iter().any(|dy| {
+                    card_highlight(pixels, *center, top + dy, bottom + dy) == Some(true)
+                }));
+        }
+        match highlight {
             Some(true) => {
                 count += 1;
                 selected = Some(*center as u16);
@@ -997,9 +1072,10 @@ fn card_highlight(pixels: Pixels<'_>, center: i32, top: i32, bottom: i32) -> Opt
     let mut verified = true;
     for (edge, direction) in [(top, -1), (bottom, 1)] {
         for x in [center - 70, center + 70] {
-            let colors = (-1..5)
-                .map(|offset| pixels.absolute(x, edge + offset * direction))
-                .collect::<Option<Vec<_>>>()?;
+            let mut colors = [[0; 3]; 6];
+            for (offset, color) in (-1..5).zip(&mut colors) {
+                *color = pixels.absolute(x, edge + offset * direction)?;
+            }
             let border = colors[..4]
                 .iter()
                 .any(|&[r, g, b]| r >= 238 && g >= 215 && i16::from(r) - i16::from(b) >= 20);
@@ -1283,6 +1359,66 @@ mod mask_layout_tests {
     use crate::{FRAME_BYTES, Rotation};
 
     #[test]
+    fn s53_memory_refresh_needs_one_bright_aligned_icon() {
+        let read = |shifts: [usize; 3], whites: [u8; 3]| {
+            let mut rgba = vec![0; FRAME_BYTES];
+            for (((x, y), shift), white) in [(195, 602), (195, 583), (187, 591)]
+                .into_iter()
+                .zip(shifts)
+                .zip(whites)
+            {
+                let i = ((y - shift) * 1280 + x + 322) * 4;
+                rgba[i..i + 3].fill(white);
+            }
+            let frame = RgbaFrame::new(rgba).unwrap();
+            memory_refresh(frame.view(Rotation::Normal, None), 322)
+        };
+        assert_eq!(read([0; 3], [212, 230, 212]), Some(true));
+        assert_eq!(read([1; 3], [212, 230, 212]), Some(true));
+        assert_eq!(read([0, 1, 0], [240; 3]), Some(false));
+        assert_eq!(read([1; 3], [211, 240, 240]), Some(false));
+        assert_eq!(read([1; 3], [229; 3]), Some(false));
+    }
+
+    #[test]
+    fn s52_memory_selection_requires_both_edges_on_one_card() {
+        let read = |page, edges: &[(usize, usize, i32)]| {
+            let mut rgba = vec![0; FRAME_BYTES];
+            for &(center, y, direction) in edges {
+                for x in [center - 70, center + 70] {
+                    for (row, color) in [
+                        (y, [250, 234, 112]),
+                        ((y as i32 + direction * 3) as usize, [221, 135, 35]),
+                    ] {
+                        let i = (row * 1280 + x) * 4;
+                        rgba[i..i + 3].copy_from_slice(&color);
+                    }
+                }
+            }
+            let frame = RgbaFrame::new(rgba).unwrap();
+            selected_card(frame.view(Rotation::Normal, None), page).0
+        };
+        let page = PageId::MemoryOffer;
+        for dy in -2..=2 {
+            let edges = [
+                (640, (137 + dy) as usize, -1),
+                (640, (562 + dy) as usize, 1),
+            ];
+            assert_eq!(read(page, &edges), Some(640), "dy={dy}");
+        }
+        assert_eq!(read(page, &[]), None);
+        assert_eq!(read(page, &[(640, 139, -1), (318, 564, 1)]), None);
+        assert_eq!(read(page, &[(640, 139, -1), (640, 560, 1)]), None);
+        assert_eq!(
+            read(
+                page,
+                &[(640, 139, -1), (640, 564, 1), (318, 137, -1), (318, 562, 1)]
+            ),
+            None
+        );
+    }
+
+    #[test]
     #[ignore = "requires the local CN engraving offer sequence"]
     fn engraving_remaining_requires_visible_fraction() {
         let root = std::path::PathBuf::from(std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT").unwrap())
@@ -1364,7 +1500,6 @@ mod mask_layout_tests {
             locale: Some("zh-CN".into()),
             season: Some(3),
             farming_mode: true,
-            ..Config::default()
         };
         let sources = std::env::var_os("SUGAR_AUDIT_ASCRIPT_ROOT")
             .map(std::path::PathBuf::from)

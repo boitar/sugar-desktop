@@ -1,6 +1,22 @@
 use crate::{Pixels, Rect};
 use serde::Deserialize;
 use serde_json::Value;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use sugar_core::BoardFingerprint;
+
+pub(crate) fn fingerprint(
+    pixels: Pixels<'_>,
+    rect: Rect,
+    ink: impl Fn([u8; 3]) -> bool,
+) -> Option<BoardFingerprint> {
+    let glyph = Glyph::sample(pixels, rect, ink)?;
+    if glyph.ink_count() < 20 {
+        return None;
+    }
+    let mut hash = DefaultHasher::new();
+    (glyph.w, glyph.h, glyph.bits()).hash(&mut hash);
+    Some(BoardFingerprint(hash.finish()))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Glyph {

@@ -79,6 +79,39 @@ fn scene_and_log_show_battle_transitions_while_diagnostics_keep_unknown() {
 }
 
 #[test]
+fn scene_time_follows_the_capture_across_runner_updates() {
+    let mut snapshot = RuntimeSnapshot::default();
+    let mut status = runner_status(RunState::Running, Vec::new());
+    let frame = |sequence, capture_end_us| {
+        Arc::new(Diagnosis {
+            frame: sugar_core::FrameSnapshot::unknown(sequence, None),
+            transition: None,
+            source_size: [1280, 720],
+            proof: None,
+            missing: vec![],
+            input_rotation: None,
+            ocr_available: false,
+            evidence: None,
+            last_decision: None,
+            timing: Some(Arc::new(FrameTiming {
+                session_start_unix_us: 1_000_000,
+                capture_end_us,
+                ..Default::default()
+            })),
+        })
+    };
+    for (diagnosis, expected) in [
+        (Some(frame(1, 120)), 1_000_120),
+        (None, 1_000_120),
+        (Some(frame(2, 7_000_000)), 8_000_000),
+    ] {
+        status.diagnosis = diagnosis;
+        snapshot.use_runner(&status);
+        assert_eq!(json!(snapshot)["capturedAtUnixUs"], expected);
+    }
+}
+
+#[test]
 fn action_and_delivery_are_localized_in_the_console_and_log() {
     use super::model::RuntimeDecision;
     use sugar_core::{
@@ -846,17 +879,57 @@ async fn disconnect_times_out_even_if_the_control_queue_is_full_and_aborts_both_
 fn round_restart_enables_host_fallback_only_with_a_selected_serial() {
     for serial in [None, Some("127.0.0.1:16384".to_owned())] {
         let available = serial.is_some();
-        let recovery = restart_for(
-            ConnectionMode::InputEnabled,
-            WatchdogPolicy::RestartRound,
-            PathBuf::from("adb"),
-            serial,
-        )
-        .unwrap();
-        assert!(
-            matches!(recovery, SessionRecovery::RestartRound(handler) if handler.is_some() == available)
-        );
+        for protect_qualified in [true, false] {
+            let recovery = restart_for(
+                ConnectionMode::InputEnabled,
+                WatchdogPolicy::RestartRound { protect_qualified },
+                PathBuf::from("adb"),
+                serial.clone(),
+            )
+            .unwrap();
+            let SessionRecovery::RestartRound {
+                protect_qualified: enabled,
+                fallback,
+            } = recovery
+            else {
+                panic!("lost the session restart choice");
+            };
+            assert_eq!(enabled, protect_qualified);
+            assert_eq!(fallback.is_some(), available);
+        }
     }
+}
+
+#[test]
+fn qualified_collapse_warns_that_gold_treatment_would_remove_the_save() {
+    let reason = sugar_core::PauseReason::QualifiedCollapse;
+    let event = RuntimeEvent::from_runner(sugar_runner::RunEvent::Decision(
+        sugar_core::EngineStep::HoldForUser(reason),
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(event.kind, "pause");
+    assert_eq!(event.data["reason"], "QualifiedCollapse");
+    assert_eq!(event.detail, model::pause_label(reason));
+    assert!(event.detail.contains("清除存档") && event.detail.contains("手动接管"));
+}
+
+#[test]
+fn qualified_stall_explains_why_the_game_was_not_restarted() {
+    let reason = sugar_core::PauseReason::QualifiedStall;
+    let event = RuntimeEvent::from_runner(sugar_runner::RunEvent::Decision(
+        sugar_core::EngineStep::HoldForUser(reason),
+        None,
+        None,
+        None,
+    ))
+    .unwrap();
+    assert_eq!(event.kind, "pause");
+    assert_eq!(event.detail, model::pause_label(reason));
+    assert!(event.detail.contains("已达标"));
+    assert_eq!(event.data["reason"], "QualifiedStall");
 }
 
 struct CaptureOnly {

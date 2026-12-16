@@ -8,9 +8,21 @@ function label(text, className) {
   return node;
 }
 
+export function goalProgress(groups, required) {
+  const goals = groups.filter((goal) => goal.required === required);
+  if (!goals.length) return { done: 0, text: required ? "无必达门槛" : "" };
+  if (goals.some((goal) => goal.remaining == null)) {
+    return { done: null, text: required ? "必达进度待核实" : "优先进度待核实" };
+  }
+  const total = goals.reduce((n, goal) => n + goal.total, 0);
+  const done = goals.reduce((n, goal) => n + goal.total - goal.remaining, 0);
+  return { done, text: `${required ? "必达" : "优先完成"} ${done}/${total}` };
+}
+
 function summarize(goals, live) {
   const required = goals.filter((g) => g.required);
   const confirmed = required.filter((g) => g.remaining === 0).length;
+  if (live && !required.length && goals.length) return goalProgress(goals, false).text;
   if (!required.length) return goals.length ? "只有优先目标" : "无指定目标";
   if (!live) return `必达 ${required.length} 项 · 优先 ${goals.length - required.length} 项`;
   if (required.some((g) => g.remaining == null)) return "必达进度待核实";
@@ -59,6 +71,7 @@ function stopText(view, prefs, live) {
   if (live) {
     if (view.qualifiedLimit) return `本次达标留档 ${view.qualifiedSaves} / ${view.qualifiedLimit} 份`;
     const streak = view.consecutiveLimit ? ` · 连续通关 ${view.consecutiveRounds} / ${view.consecutiveLimit} 轮` : "";
+    if (!view.goals.some((g) => g.required)) return `无必达门槛${streak}`;
     return `本次达标留档 ${view.qualifiedSaves ?? 0} 份${streak}`;
   }
   const n = prefs?.complete_rounds || 0;

@@ -67,6 +67,59 @@ fn shop_previews_affordable_gear_with_unread_engraving_before_refreshing() {
 }
 
 #[test]
+fn shop_preview_releases_a_definitively_unavailable_slot_before_its_timeout() {
+    for (margin, next_slot) in [
+        (Some(ShelfMargin::Unavailable), true),
+        (Some(ShelfMargin::Unaffordable), true),
+        (Some(ShelfMargin::Available), false),
+        (None, false),
+    ] {
+        let mut shop = RouteShop::default();
+        let config = ShopConfig {
+            enabled: true,
+            gear_target: true,
+            ..Default::default()
+        };
+        let other = ShopItem {
+            category: Some(ShelfCategory::Other),
+            ..Default::default()
+        };
+        let gear = ShopItem {
+            category: Some(ShelfCategory::Gear),
+            margin: Some(ShelfMargin::Available),
+            gear: Some(Match::Yes),
+            ..Default::default()
+        };
+        let mut view = ShopEvidence {
+            items: [other; 5],
+            ..Default::default()
+        };
+        view.items[0] = gear;
+        view.items[1] = gear;
+        assert_eq!(
+            target(shop.decide(&context(PageId::Shop, 1, 1_000, 1, None), &config, &view)).0,
+            ActionTag::ShopOpen
+        );
+        assert_eq!(shop.choice().unwrap().index, 0);
+        view.items[0].margin = margin;
+        let step = shop.decide(&context(PageId::Shop, 2, 1_250, 1, None), &config, &view);
+        if next_slot {
+            assert_eq!(target(step).0, ActionTag::ShopOpen);
+            assert_eq!(shop.choice().unwrap().index, 1);
+            view.items[0] = gear;
+            view.items[1].margin = Some(ShelfMargin::Unavailable);
+            assert_eq!(
+                target(shop.decide(&context(PageId::Shop, 3, 1_500, 1, None), &config, &view)).0,
+                ActionTag::ShopOpen
+            );
+            assert_eq!(shop.choice().unwrap().index, 0);
+        } else {
+            assert_eq!(step, RuleDecision::Idle);
+        }
+    }
+}
+
+#[test]
 fn shop_removal_rechecks_an_unread_balance_before_accepting_or_leaving() {
     for gear_first in [false, true] {
         for (balance, expected) in [
@@ -92,6 +145,124 @@ fn shop_removal_rechecks_an_unread_balance_before_accepting_or_leaving() {
             assert_eq!(shop.removal_requested(), expected == ActionTag::Navigate);
         }
     }
+}
+
+fn start_free_refresh_with_partial_names() -> (RouteShop, ShopConfig, ShopEvidence) {
+    let mut shop = RouteShop::default();
+    let config = ShopConfig {
+        enabled: true,
+        gear_target: true,
+        ..ShopConfig::default()
+    };
+    let view = ShopEvidence {
+        items: [ShopItem {
+            category: Some(ShelfCategory::Other),
+            ..ShopItem::default()
+        }; 5],
+        shelf_art: Some(BoardFingerprint(10)),
+        free_remaining: Some(1),
+        refresh_price: Some(RefreshPrice::Free),
+        refresh_available: Some(true),
+        ..ShopEvidence::default()
+    };
+    assert_eq!(
+        target(shop.decide(&context(PageId::Shop, 1, 1000, 1, None), &config, &view)).0,
+        ActionTag::ShopRefresh
+    );
+    (shop, config, view)
+}
+
+fn last_free_refresh_with_target() -> (RouteShop, ShopConfig, ShopEvidence) {
+    let (shop, config, mut view) = start_free_refresh_with_partial_names();
+    view.refresh_price = Some(RefreshPrice::Paid);
+    view.free_remaining = None;
+    view.items[1] = ShopItem {
+        category: Some(ShelfCategory::Gear),
+        margin: Some(ShelfMargin::Available),
+        gear: Some(Match::Yes),
+        ..ShopItem::default()
+    };
+    (shop, config, view)
+}
+
+#[test]
+fn last_free_refresh_uses_art_only_when_names_are_missing_on_either_frame() {
+    for (first, second, second_art, open) in [
+        (None, Some(20), 11, true),
+        (Some(20), None, 11, true),
+        (Some(20), Some(21), 11, false),
+        (Some(20), None, 12, false),
+    ] {
+        let (mut shop, config, mut view) = last_free_refresh_with_target();
+        view.shelf_art = Some(BoardFingerprint(11));
+        view.stock = first.map(BoardFingerprint);
+        assert_eq!(
+            shop.decide(&context(PageId::Shop, 2, 2800, 1, None), &config, &view),
+            RuleDecision::Idle
+        );
+        view.shelf_art = Some(BoardFingerprint(second_art));
+        view.stock = second.map(BoardFingerprint);
+        let action = shop.decide(&context(PageId::Shop, 3, 3000, 1, None), &config, &view);
+        if open {
+            assert_eq!(target(action).0, ActionTag::ShopOpen);
+            assert_eq!(shop.choice().unwrap().index, 1);
+        } else {
+            assert_eq!(action, RuleDecision::Idle);
+        }
+        assert!(!shop.payment_pending());
+    }
+}
+
+#[test]
+fn last_free_refresh_opens_stable_new_goods_despite_animated_art() {
+    let (mut shop, config, mut view) = last_free_refresh_with_target();
+    for (seq, ms, names) in [(2, 2800, 20), (3, 3000, 21), (4, 3200, 21)] {
+        view.stock = Some(BoardFingerprint(names));
+        view.shelf_art = Some(BoardFingerprint(100 + seq));
+        let action = shop.decide(&context(PageId::Shop, seq, ms, 1, None), &config, &view);
+        if seq < 4 {
+            assert_eq!(action, RuleDecision::Idle);
+        } else {
+            assert_eq!(target(action).0, ActionTag::ShopOpen);
+            assert_eq!(shop.choice().unwrap().index, 1);
+        }
+    }
+    assert!(!shop.payment_pending());
+}
+
+#[test]
+fn unchanged_free_count_does_not_renew_attempts_on_art_changes() {
+    let (mut shop, config, mut view) = start_free_refresh_with_partial_names();
+    for (seq, ms, art, expected) in [
+        (2, 2800, 11, None),
+        (3, 3000, 11, Some(ActionTag::ShopRefresh)),
+        (4, 4800, 10, None),
+        (5, 5000, 10, Some(ActionTag::LeaveShop)),
+    ] {
+        view.shelf_art = Some(BoardFingerprint(art));
+        let action = shop.decide(&context(PageId::Shop, seq, ms, 1, None), &config, &view);
+        match expected {
+            Some(tag) => assert_eq!(target(action).0, tag),
+            None => assert_eq!(action, RuleDecision::Idle),
+        }
+    }
+}
+
+#[test]
+fn free_to_paid_price_alone_does_not_verify_new_goods_or_authorize_payment() {
+    let (mut shop, config, mut view) = start_free_refresh_with_partial_names();
+    view.refresh_price = Some(RefreshPrice::Paid);
+    view.free_remaining = None;
+    view.stock = Some(BoardFingerprint(20));
+    assert_eq!(
+        shop.decide(&context(PageId::Shop, 2, 2800, 1, None), &config, &view),
+        RuleDecision::Idle
+    );
+    assert_eq!(
+        target(shop.decide(&context(PageId::Shop, 3, 3000, 1, None), &config, &view)).0,
+        ActionTag::LeaveShop
+    );
+    assert!(!shop.payment_pending());
 }
 
 #[test]
@@ -912,4 +1083,85 @@ fn unconfirmed_paid_refresh_does_not_own_later_shop_dialogs() {
         ),
         RuleDecision::Idle
     );
+}
+
+#[test]
+fn unread_goods_do_not_hide_other_known_targets_or_authorize_spending() {
+    for category in [None, Some(ShelfCategory::Gear)] {
+        for margin in [
+            ShelfMargin::Available,
+            ShelfMargin::Unaffordable,
+            ShelfMargin::Unavailable,
+        ] {
+            let mut shop = RouteShop::default();
+            let config = ShopConfig {
+                enabled: true,
+                gear_target: true,
+                ..Default::default()
+            };
+            let mut view = ShopEvidence {
+                items: [ShopItem {
+                    category: Some(ShelfCategory::Other),
+                    ..Default::default()
+                }; 5],
+                refresh_available: Some(true),
+                refresh_price: Some(RefreshPrice::Paid),
+                ..Default::default()
+            };
+            let wanted = ShopItem {
+                category: Some(ShelfCategory::Gear),
+                margin: Some(margin),
+                gear: Some(Match::Yes),
+                ..Default::default()
+            };
+            view.items[0] = ShopItem {
+                category,
+                margin: None,
+                ..wanted
+            };
+            view.items[3] = wanted;
+            let at = |t| context(PageId::Shop, t + 1, t, 1, None);
+            let first = shop.decide(&at(1000), &config, &view);
+            if margin == ShelfMargin::Available {
+                assert_eq!(target(first).0, ActionTag::ShopOpen);
+                assert_eq!(shop.choice().unwrap().index, 3);
+                // A later reading may identify the earlier slot. No refresh or
+                // repeat of the same preview is needed.
+                view.items[0] = wanted;
+                let next = shop.decide(&context(PageId::Shop, 2001, 2000, 2, None), &config, &view);
+                assert_eq!(target(next).0, ActionTag::ShopOpen);
+                assert_eq!(shop.choice().unwrap().index, 0);
+            } else {
+                assert_eq!(first, RuleDecision::Idle);
+                assert_eq!(
+                    target(shop.decide(&at(3100), &config, &view)).0,
+                    ActionTag::LeaveShop
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn alternating_shelf_gaps_share_the_same_review_window() {
+    let mut shop = RouteShop::default();
+    let cfg = ShopConfig {
+        enabled: true,
+        neutral_target: true,
+        ..Default::default()
+    };
+    let mut obs = ShopEvidence::default();
+    for seq in 0..=8 {
+        obs.items[0].category = (seq % 2 == 0).then_some(ShelfCategory::Card);
+        let d = shop.decide(
+            &context(PageId::Shop, seq + 1, seq * 250, 1, None),
+            &cfg,
+            &obs,
+        );
+        if seq == 8 {
+            assert_eq!(target(d).0, ActionTag::LeaveShop)
+        } else {
+            assert_eq!(d, RuleDecision::Idle)
+        }
+    }
 }

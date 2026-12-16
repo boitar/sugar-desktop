@@ -207,7 +207,6 @@ pub(crate) fn run(input: &Path, output: &Path) -> Result<()> {
             locale: Some("zh-CN".into()),
             season: case.season,
             farming_mode: true,
-            region: 0,
         });
         let bitmap = image::open(case.path)?.into_rgba8();
         let (width, height) = bitmap.dimensions();

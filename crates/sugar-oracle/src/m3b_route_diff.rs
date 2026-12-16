@@ -54,7 +54,6 @@ pub fn run(zip: &Path, fixture: &Path, golden: &Path, frames: &Path, output: &Pa
         locale: Some("zh-CN".into()),
         season: Some(4),
         farming_mode: true,
-        ..Default::default()
     };
     let mut original_matches = 0;
     for image in [normal.clone(), normal.reversed()] {

@@ -95,9 +95,6 @@ impl LocalSettings {
         if let Some(Asset::Routes(routes)) = assets.entries.get("route_private.json") {
             fields.insert("routeNodes".into(), json!(routes.nodes));
         }
-        if let Some(Asset::TargetNames(names)) = assets.entries.get("target_names_tw.json") {
-            fields.insert("targetNamesTW".into(), json!(names));
-        }
         if let Some(Asset::OpeningDestinies(destinies)) = assets.entries.get("destiny_opening.json")
         {
             fields.insert("openingDestinies".into(), json!(destinies));
@@ -107,7 +104,7 @@ impl LocalSettings {
         {
             fields.insert(
                 "neutralCardMetadata".into(),
-                json!(neutral_card_labels(metadata)),
+                json!(neutral_card_labels(metadata, catalog.neutral_cards())),
             );
         }
         if let Some(Asset::Events(events)) = assets.entries.get("event_catalog.json") {
@@ -338,7 +335,11 @@ fn decode(payload: &Value, catalog: &SettingsCatalog<'_>) -> Result<SugarSetting
 }
 
 fn encode(settings: &SugarSettings) -> Result<Value, String> {
-    serde_json::from_slice(&settings.encode_active().map_err(failure)?).map_err(failure)
+    let mut draft: Value =
+        serde_json::from_slice(&settings.encode_active().map_err(failure)?).map_err(failure)?;
+    draft["seasonOptions"]["maskStrict"] = json!(settings.season().mask_strict);
+    draft["seasonOptions"]["memoryStrict"] = json!(settings.season().memory_strict);
+    Ok(draft)
 }
 
 fn required_text<'a>(payload: &'a Value, field: &str) -> Result<&'a str, String> {
@@ -397,12 +398,25 @@ fn profile_list(profiles: &SettingsProfiles) -> Value {
     )
 }
 
-fn neutral_card_labels(metadata: &Value) -> BTreeMap<&str, Value> {
+fn neutral_card_labels<'a>(
+    metadata: &'a Value,
+    cards: &sugar_core::opening_neutral::NeutralCatalog,
+) -> BTreeMap<&'a str, Value> {
     let mut labels = BTreeMap::new();
-    if let Some(cards) = metadata["configured"].as_object() {
-        for (name, card) in cards {
+    if let Some(configured) = metadata["configured"].as_object() {
+        for (name, card) in configured {
             if let Some(rarity) = card["rarity"].as_str() {
-                labels.insert(name.as_str(), json!({"rarity": rarity}));
+                let elements: Vec<_> = (0..=5)
+                    .filter(|&id| {
+                        cards
+                            .opening_rarity(name, (id != 0).then_some(id))
+                            .is_some()
+                    })
+                    .collect();
+                labels.insert(
+                    name.as_str(),
+                    json!({"rarity": rarity, "openingElements": elements}),
+                );
             }
         }
     }
@@ -421,68 +435,56 @@ fn neutral_card_labels(metadata: &Value) -> BTreeMap<&str, Value> {
     labels
 }
 
-fn coverage<'a>(
-    events: &'a Events,
-    objects: &'a Objects,
-) -> BTreeMap<&'a str, BTreeMap<&'a str, &'static str>> {
-    ["zh-CN", "zh-TW"]
-        .into_iter()
-        .map(|locale| {
-            let mut matched = BTreeSet::new();
-            for key in ["eventOptionFingerprints", "eventOptionTitleFingerprints"] {
-                let Some(values) = objects
-                    .collection_coverage
-                    .get(key)
-                    .and_then(Value::as_object)
-                else {
-                    continue;
-                };
-                for row in values.values() {
-                    let Some(bindings) = row["bindings"].as_array().filter(|list| list.len() == 1)
-                    else {
-                        continue;
-                    };
-                    let allows = row["locales"]
-                        .as_array()
-                        .map_or(locale == "zh-CN", |locales| {
-                            locales.iter().any(|entry| entry.as_str() == Some(locale))
-                        });
-                    if allows && let Some(id) = bindings[0]["event"].as_str() {
-                        matched.insert(id);
-                    }
-                }
+fn coverage<'a>(events: &'a Events, objects: &'a Objects) -> BTreeMap<&'a str, &'static str> {
+    let mut matched = BTreeSet::new();
+    for key in ["eventOptionFingerprints", "eventOptionTitleFingerprints"] {
+        let Some(values) = objects
+            .collection_coverage
+            .get(key)
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        for row in values.values() {
+            let Some(bindings) = row["bindings"].as_array().filter(|list| list.len() == 1) else {
+                continue;
+            };
+            let allows = row["locales"]
+                .as_array()
+                .is_none_or(|locales| locales.iter().any(|entry| entry == "zh-CN"));
+            if allows && let Some(id) = bindings[0]["event"].as_str() {
+                matched.insert(id);
             }
-            let titles: BTreeSet<_> = events
-                .title_calibration
-                .get("templates")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|row| row["locale"].as_str().unwrap_or("zh-CN") == locale)
-                .filter_map(|row| row["name"].as_str())
-                .collect();
-            let coverage = events
-                .events
-                .iter()
-                .filter_map(|event| {
-                    let id = event["id"].as_str()?;
-                    if matched.contains(id)
-                        || event["stages"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .any(|stage| matched.contains(stage))
-                    {
-                        Some((id, "options"))
-                    } else if titles.contains(event["name"].as_str()?) {
-                        Some((id, "title"))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            (locale, coverage)
+        }
+    }
+    let titles: BTreeSet<_> = events
+        .title_calibration
+        .get("templates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| row["locale"].as_str().unwrap_or("zh-CN") == "zh-CN")
+        .filter_map(|row| row["name"].as_str())
+        .collect();
+    events
+        .events
+        .iter()
+        .filter_map(|event| {
+            let id = event["id"].as_str()?;
+            if matched.contains(id)
+                || event["stages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .any(|stage| matched.contains(stage))
+            {
+                Some((id, "options"))
+            } else if titles.contains(event["name"].as_str()?) {
+                Some((id, "title"))
+            } else {
+                None
+            }
         })
         .collect()
 }
@@ -508,6 +510,206 @@ mod tests {
         let mut draft = encode(&store.active(assets()).unwrap()).unwrap();
         draft["values"]["c2"] = json!(actor);
         draft
+    }
+
+    #[test]
+    #[ignore = "requires current neutral card catalog"]
+    fn u01_opening_preview_follows_actual_codex_without_changing_goals() {
+        use sugar_core::{
+            GoalLedger, codex_entry::CodexDetails, round::Round, strategy::BuildPlan,
+        };
+        let assets =
+            Assets::load_runtime(std::env::var_os("SUGAR_REPLAY_RUNTIME").unwrap()).unwrap();
+        let catalog = SettingsCatalog::new(&assets).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        let mut draft = encode(&SugarSettings::defaults(&catalog).unwrap()).unwrap();
+        draft["values"]["c3"] = json!(true);
+        draft["values"]["c5"] = json!(0);
+        draft["values"]["c22"] = json!(1);
+        draft["values"]["c23"] = json!(0);
+        draft["values"]["c40"] = json!(1);
+        draft["runOptions"]["openingEvent"] = json!("neutral-card");
+        for second in [true, false] {
+            draft["runOptions"]["neutralCardGoals"] = if second {
+                json!([{"name":"能量护盾","count":1,"required":false}])
+            } else {
+                json!([])
+            };
+            for element in [0, 3, 5] {
+                draft["values"]["c42"] = json!(element);
+                store.action(&assets, "save_script", draft.clone()).unwrap();
+                let boot = store.bootstrap(&assets).unwrap();
+                let cfg = store
+                    .active(&assets)
+                    .unwrap()
+                    .compile(&catalog, false)
+                    .unwrap();
+                let mut round = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+                for actual in [None, Some(3), Some(5), Some(0)] {
+                    round.config.entered_codex = actual.map(|id| CodexDetails {
+                        element: Some(id),
+                        map: Some(1),
+                    });
+                    let season = actual.unwrap_or(element);
+                    let plan = BuildPlan::from_round(&round);
+                    let expected = if season == 5 {
+                        "环绕之光"
+                    } else if second {
+                        "能量护盾"
+                    } else {
+                        "不开局刷卡"
+                    };
+                    assert!(plan.focus.contains(expected), "{season} {plan:?}");
+                    for name in ["环绕之光", "能量护盾"] {
+                        let choices = boot["neutralCardMetadata"][name]["openingElements"]
+                            .as_array()
+                            .unwrap();
+                        assert_eq!(
+                            choices.contains(&json!(season)),
+                            name == "能量护盾" || season == 5
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s34_mask_marks_stay_drafts_until_a_body_is_enabled() {
+        use sugar_core::{GoalKind, GoalLedger, round::Round};
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        for (i, enabled) in [false, true, false].into_iter().enumerate() {
+            let mut draft = edit(&store, 1);
+            let values = &mut draft["values"];
+            values["c20"] = json!(true);
+            values["c21"] = json!(0);
+            values["c22"] = json!(1);
+            values["c23"] = json!(0);
+            values["c40"] = json!(0);
+            let s = &mut draft["seasonOptions"];
+            s["season"] = json!(3);
+            s["mask"] = json!(0);
+            s["codexSeason"] = json!(3);
+            s["targetEnabled"] = json!({"engraving":false,"memory":true,"mask":true});
+            s["s3"]["mask"] = json!(if enabled { "丢牌增伤" } else { "" });
+            if i == 0 {
+                s["s3"]["marks"] = json!(["自身增伤", ""]);
+                s["s3"]["markStrict"] = json!([true, false]);
+            }
+            store.action(assets(), "save_script", draft).unwrap();
+            let saved = LocalSettings::new(folder.path().into())
+                .active(assets())
+                .unwrap();
+            let code = SettingsProfile::new("S3", saved)
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let profile = SettingsProfile::import_ds1(&code, None, &catalog).unwrap();
+            let settings = profile.settings();
+            assert_eq!(settings.controls().checked(20), Some(enabled));
+            let targets = settings.season().target_enabled.as_ref().unwrap();
+            assert_eq!(targets.mask, enabled);
+            assert!(targets.memory);
+            assert_eq!(settings.season().s3.marks[0], "自身增伤");
+            assert!(settings.season().s3.mark_strict[0]);
+            let cfg = settings.compile(&catalog, false).unwrap();
+            let run = Round::new(cfg.engine, cfg.round, GoalLedger::new(cfg.goals), 0);
+            assert_eq!(run.config.power.mask_enabled, enabled);
+            assert_eq!(run.goals.item(GoalKind::Mask).is_some(), enabled);
+            assert_eq!(
+                run.goals
+                    .progress_rows()
+                    .iter()
+                    .any(|row| { row.kind == GoalKind::MaskEngraving && row.required }),
+                enabled
+            );
+            assert_eq!(
+                run.goals
+                    .item(GoalKind::MaskEngraving)
+                    .map(|g| g.required()),
+                enabled.then_some(true)
+            );
+        }
+    }
+
+    #[test]
+    fn s33_power_strictness_survives_save_ds1_and_actual_codex_switches() {
+        use sugar_core::{GoalKind, GoalLedger, codex_entry::CodexDetails, round::Round};
+        let catalog = SettingsCatalog::new(assets()).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        for (mask, memory, legacy) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            let mut draft = edit(&store, 1);
+            let values = &mut draft["values"];
+            values["c19"] = json!(u8::from(memory));
+            values["c21"] = json!(10);
+            values["c22"] = json!(1);
+            values["c23"] = json!(0);
+            values["c40"] = json!(0);
+            let s = &mut draft["seasonOptions"];
+            s["season"] = json!(5);
+            s["memory"] = json!(10);
+            s["codexSeason"] = json!(5);
+            s["targetEnabled"] = json!({"engraving":false,"memory":true,"mask":true});
+            s["s3"]["mask"] = json!("丢牌增伤");
+            s["s3"]["marks"] = json!(["自身增伤", ""]);
+            s["s3"]["markStrict"] = json!([!mask, false]);
+            if legacy {
+                s.as_object_mut().unwrap().remove("maskStrict");
+                s.as_object_mut().unwrap().remove("memoryStrict");
+            } else {
+                s["maskStrict"] = json!(mask);
+                s["memoryStrict"] = json!(memory);
+            }
+            store.action(assets(), "save_script", draft).unwrap();
+            let saved = LocalSettings::new(folder.path().into())
+                .active(assets())
+                .unwrap();
+            let wire: Value = serde_json::from_slice(&saved.encode_active().unwrap()).unwrap();
+            let ui = store.bootstrap(assets()).unwrap();
+            for (key, expected) in [("maskStrict", mask), ("memoryStrict", memory)] {
+                assert_eq!(wire["seasonOptions"].get(key).is_none(), mask == memory);
+                assert_eq!(ui["seasonOptions"][key], expected);
+            }
+            let ds = SettingsProfile::new("S3 S5", saved)
+                .unwrap()
+                .export_ds1()
+                .unwrap();
+            let imported = SettingsProfile::import_ds1(&ds, None, &catalog).unwrap();
+            assert_eq!(
+                imported.settings().controls().choice(19),
+                Some(u8::from(memory))
+            );
+            let cfg = imported.settings().compile(&catalog, false).unwrap();
+            let fresh = || GoalLedger::new(cfg.goals.clone());
+            let mut run = Round::new(cfg.engine, cfg.round.clone(), fresh(), 0);
+            for (i, element) in [3, 5, 3].into_iter().enumerate() {
+                run.config.entered_codex = Some(CodexDetails {
+                    element: Some(element),
+                    map: Some(1),
+                });
+                run.restart_with_config(i as u64 + 1, cfg.engine, cfg.round.clone(), fresh());
+                for (kind, season, required) in [
+                    (GoalKind::Mask, 3, mask),
+                    (GoalKind::MaskEngraving, 3, !mask),
+                    (GoalKind::Memory, 5, memory),
+                ] {
+                    assert_eq!(
+                        run.goals.item(kind).map(|g| g.required()),
+                        (element == season).then_some(required),
+                        "{kind:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -664,11 +866,18 @@ mod tests {
     #[test]
     fn neutral_card_labels_keep_rarity_and_event_maps_without_gameplay_data() {
         let metadata = json!({
-            "configured": {"环绕之光": {"rarity": "legend", "tag": "ds05"}},
+            "configured": {"环绕之光": {"id":"test", "rarity": "legend", "tag": "ds05"}},
             "eventCards": {"无脸女": {"gameRarity":"legend", "maps":["幻象剧场"], "recipientGlyph": {"shape": 1}}},
         });
-        let labels = neutral_card_labels(&metadata);
-        assert_eq!(labels["环绕之光"], json!({"rarity":"legend"}));
+        let cards = sugar_core::opening_neutral::NeutralCatalog {
+            configured: serde_json::from_value(metadata["configured"].clone()).unwrap(),
+            ..Default::default()
+        };
+        let labels = neutral_card_labels(&metadata, &cards);
+        assert_eq!(
+            labels["环绕之光"],
+            json!({"rarity":"legend","openingElements":[5]})
+        );
         assert_eq!(
             labels["无脸女"],
             json!({"rarity":"event", "gameRarity":"legend", "maps":["幻象剧场"]})
@@ -819,7 +1028,7 @@ mod tests {
                 .is_some_and(|pool| !pool.is_empty())
         );
         assert!(
-            boot["eventCoverage"]["zh-CN"]
+            boot["eventCoverage"]
                 .as_object()
                 .is_some_and(|coverage| !coverage.is_empty())
         );

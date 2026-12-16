@@ -63,13 +63,9 @@ pub(crate) fn affix_tag(
         .find(|ch: char| ch.is_ascii_digit())
         .unwrap_or(text.len());
     let (name, tier) = text.split_at(split);
-    let mut matches = AffixFamily::ALL.into_iter().filter(|family| {
-        let label = &labels[family.name()];
-        label["name"].as_str() == Some(name)
-            || label["aliases"]
-                .as_array()
-                .is_some_and(|names| names.iter().any(|alias| alias.as_str() == Some(name)))
-    });
+    let mut matches = AffixFamily::ALL
+        .into_iter()
+        .filter(|family| labels[family.name()]["name"].as_str() == Some(name));
     let family = matches
         .next()
         .filter(|_| matches.next().is_none())

@@ -16,44 +16,26 @@ const CENTERS: [i32; 4] = [541, 754, 965, 1177];
 const COPY_ANCHORS: [i32; 5] = [531, 209, 853, 370, 692];
 const FATE_ANCHORS: [i32; 3] = [639, 325, 953];
 
-impl Recognizer<'_> {
-    pub(crate) fn read_opening_destiny_ocr(
-        &self,
-        pixels: Pixels<'_>,
-        config: &Config,
-        ocr: &dyn OcrProvider,
-        slots: &mut [DestinySlot; 3],
-    ) {
-        let Some(Asset::Reference(reference)) = self.rule_assets().entries.get("reference.json")
-        else {
-            return;
-        };
-        let Some(names) = reference.data.get("命运项矩阵").and_then(Value::as_array) else {
-            return;
-        };
-        let mut eval = self.rule_eval(pixels, config);
-        *slots = FATE_ANCHORS.map(|x| match eval.probe("判据_选赠命运存在", &[640, x]) {
-            Some(1) => {
-                let name = crate::entry_ocr::line(
-                    pixels,
-                    ocr,
-                    crate::OcrSite::DestinyTitle,
-                    rect(x - 64, 379, 128, 32),
-                )
-                .filter(|text| {
-                    names
-                        .iter()
-                        .filter_map(destiny_entry_name)
-                        .any(|name| name == text)
-                })
-                .map(DestinyName::from);
-                DestinySlot::Present(name)
-            }
-            Some(_) => DestinySlot::Empty,
-            None => DestinySlot::Unread,
-        });
-    }
+fn destiny_title(
+    pixels: Pixels<'_>,
+    assets: &Assets,
+    ocr: Option<&dyn OcrProvider>,
+    x: i32,
+) -> Option<DestinyName> {
+    let site = crate::OcrSite::DestinyTitle;
+    let provider = crate::entry_ocr::for_site(ocr, site)?;
+    let Asset::Reference(reference) = assets.entries.get("reference.json")? else {
+        return None;
+    };
+    let names = reference.data.get("命运项矩阵")?.as_array()?;
+    let text = crate::entry_ocr::line(pixels, provider, site, rect(x - 64, 379, 128, 32))?;
+    names
+        .iter()
+        .filter_map(destiny_entry_name)
+        .find(|&name| name == text)
+        .map(DestinyName::from)
 }
+
 const OPENING_TITLES: [Rect; 3] = [
     Rect {
         x: 281,
@@ -75,31 +57,45 @@ const OPENING_TITLES: [Rect; 3] = [
     },
 ];
 
-// The type and energy digits turn grey together on a disabled card. The
-// class icon or a bright neighboring slot distinguishes this from a row fade.
-fn unavailable_offer(pixels: Pixels<'_>, areas: &[Rect; 3], index: usize) -> bool {
-    let title = areas[index];
-    let white = |dx, dy, w, h| {
-        let mut count = 0;
-        for y in (0..h).step_by(2) {
-            for x in (0..w).step_by(2) {
-                let rgb = pixels.absolute(title.x + dx + x, title.y + dy + y)?;
-                if bright(rgb, 160) {
-                    count += 1;
-                    if count >= 4 {
-                        return Some(true);
-                    }
+// The fourth brightest neutral sample keeps the original four-pixel test.
+// Above the normal white threshold no further sampling is needed.
+fn offer_ink(pixels: Pixels<'_>, area: Rect) -> Option<u8> {
+    let mut top = [0; 4];
+    for y in (0..area.h).step_by(2) {
+        for x in (0..area.w).step_by(2) {
+            let [r, g, b] = pixels.absolute(area.x + x, area.y + y)?;
+            let value = r.min(g).min(b);
+            if value > top[0] {
+                top[0] = value;
+                top.sort_unstable();
+                if top[0] >= 160 {
+                    return Some(160);
                 }
             }
         }
-        Some(false)
-    };
-    white(30, 33, 44, 21) == Some(false)
-        && white(-42, 4, 38, 41) == Some(false)
-        && (white(-39, 65, 23, 25) == Some(true)
-            || areas
-                .iter()
-                .any(|other| white(other.x - title.x + 30, 33, 44, 21) == Some(true)))
+    }
+    Some(top[0])
+}
+
+fn unavailable_offers(pixels: Pixels<'_>, areas: [Rect; 3]) -> [bool; 3] {
+    let labels = areas.map(|t| offer_ink(pixels, rect(t.x + 30, t.y + 33, 44, 21)));
+    let row = labels.iter().flatten().max().copied();
+    std::array::from_fn(|i| {
+        let Some(label) = labels[i].filter(|&v| v < 160) else {
+            return false;
+        };
+        let title = areas[i];
+        let Some(cost) =
+            offer_ink(pixels, rect(title.x - 42, title.y + 4, 38, 41)).filter(|&v| v < 160)
+        else {
+            return false;
+        };
+        // A disabled card dims both its cost and type, but not its class badge.
+        // During a row fade compare those same UI elements at their current brightness.
+        let brighter = |v| v >= 160 || v > cost.max(label).saturating_mul(2);
+        row.is_some_and(brighter)
+            || offer_ink(pixels, rect(title.x - 39, title.y + 65, 23, 25)).is_some_and(brighter)
+    })
 }
 
 pub(crate) fn opening_other_titles(
@@ -229,7 +225,16 @@ impl Recognizer<'_> {
         result: &Recognition,
         ocr: Option<&dyn OcrProvider>,
     ) -> CardsEvidence {
-        self.card_reward_with_items(image, config, result, ocr, self.item_reader(ocr, config))
+        let card_ocr = ocr.filter(|_| {
+            config.season == Some(1) || result.frame.page_id == PageId::OpeningDestiny.raw()
+        });
+        self.card_reward_with_items(
+            image,
+            config,
+            result,
+            card_ocr,
+            self.item_reader(ocr, config),
+        )
     }
 
     pub(crate) fn card_reward_with_items(
@@ -250,26 +255,30 @@ impl Recognizer<'_> {
         let subtype = result.frame.subtype.unwrap_or_default();
         let pixels = self.rule_pixels(image, result);
         let assets = self.rule_assets();
-        let locale = config
-            .locale
-            .as_deref()
-            .filter(|name| matches!(*name, "zh-CN" | "zh-TW"));
-        let taboo = (config.season == Some(1)).then_some(ocr).flatten();
+        let locale = Some("zh-CN");
         let private = assets.private();
 
         use PageId::*;
         match page {
             OpeningDestiny => {
                 let mut eval = self.rule_eval(pixels, config);
-                out.destiny =
-                    FATE_ANCHORS.map(|x| match eval.probe("判据_选赠命运存在", &[640, x]) {
-                        Some(1) => DestinySlot::Present(
-                            eval.text_probe_args("判据_命运", &[640, x])
-                                .map(DestinyName::from),
-                        ),
-                        Some(_) => DestinySlot::Empty,
-                        None => DestinySlot::Unread,
-                    });
+                out.confirm_ready = flash::confirm(pixels);
+                out.destiny = FATE_ANCHORS.map(|x| {
+                    let corner = eval.probe("判据_选赠命运存在", &[640, x]);
+                    // The white rim below the title remains visible under an art overlay.
+                    if corner != Some(1)
+                        && ![x - 127, x + 129]
+                            .into_iter()
+                            .all(|p| pixels.absolute(p, 502).is_some_and(|rgb| bright(rgb, 150)))
+                    {
+                        return corner.map_or(DestinySlot::Unread, |_| DestinySlot::Empty);
+                    }
+                    DestinySlot::Present(
+                        eval.destiny_art(x)
+                            .map(DestinyName::from)
+                            .or_else(|| destiny_title(pixels, assets, ocr, x)),
+                    )
+                });
             }
             CardOffer | TrainingCard => {
                 let positions = if page == TrainingCard {
@@ -290,9 +299,10 @@ impl Recognizer<'_> {
                 } else {
                     OPENING_TITLES
                 };
+                let unavailable = unavailable_offers(pixels, areas);
                 out.offered = std::array::from_fn(|i| {
                     let area = areas[i];
-                    if unavailable_offer(pixels, &areas, i) {
+                    if unavailable[i] {
                         return CardIdentity::Unavailable;
                     }
                     if let Some(items) = items {
@@ -320,11 +330,13 @@ impl Recognizer<'_> {
                     out.actor_selected = std::array::from_fn(|i| flash_actor(pixels, i as i32));
                     // Compare the matching corner stars, not the character art.
                     // Whole-screen fading cannot prove an individual slot is exhausted.
-                    let stars = [313, 640, 967].map(|x| {
-                        let left = pixels.absolute(x - 129, 189)?[1];
-                        let right = pixels.absolute(x + 128, 189)?[1];
-                        Some((left, right))
-                    });
+                    let peak = |x| {
+                        (188..=190)
+                            .flat_map(|y| (x - 1..=x + 1).map(move |i| (i, y)))
+                            .filter_map(|(i, y)| pixels.absolute(i, y).map(|rgb| rgb[1]))
+                            .max()
+                    };
+                    let stars = [313, 640, 967].map(|x| Some((peak(x - 129)?, peak(x + 128)?)));
                     if stars.iter().flatten().any(|&(l, r)| l >= 150 && r >= 120) {
                         // On the bright S3 event backdrop, dimmed corners reach 120
                         // while a neighbouring portrait still has two bright stars.
@@ -337,7 +349,7 @@ impl Recognizer<'_> {
                 }
             }
             FlashList | Removal => {
-                out.deck = deck(pixels, private, page, None, locale);
+                out.deck = deck(pixels, private, page, None);
                 out.confirm_ready = flash::confirm(pixels);
                 out.flash_exit_visible =
                     (page == FlashList).then(|| exit_visible(pixels)).flatten();
@@ -346,7 +358,7 @@ impl Recognizer<'_> {
             CopyList => {
                 out.confirm_ready = flash::confirm(pixels);
                 match subtype {
-                    0 => out.deck = deck(pixels, private, page, taboo, locale),
+                    0 => out.deck = deck(pixels, private, page, ocr),
                     1 => {
                         let mut eval = self.rule_eval(pixels, config);
                         if let Some(pin) = pin_points(private) {
@@ -355,23 +367,18 @@ impl Recognizer<'_> {
                                 let pin = effect_pin(pixels, x + 241, 178, &pin, 1, false);
                                 out.recommendations[index] = tri_or(recommend.map(|n| n == 1), pin);
                                 if let Some(ocr) =
-                                    taboo.filter(|_| out.recommendations[index] == Some(true))
+                                    ocr.filter(|_| out.recommendations[index] == Some(true))
                                 {
-                                    out.copy_titles[index] = taboo_title(
-                                        pixels,
-                                        ocr,
-                                        rect(x + 42, 188, 182, 43),
-                                        locale,
-                                        false,
-                                    );
+                                    out.copy_titles[index] =
+                                        taboo_title(pixels, ocr, rect(x + 42, 188, 182, 43), false);
                                 }
                             }
                         }
                     }
                     2 => {
-                        if let Some(ocr) = taboo {
+                        if let Some(ocr) = ocr {
                             out.copy_preview_title =
-                                taboo_title(pixels, ocr, rect(562, 135, 230, 35), locale, false);
+                                taboo_title(pixels, ocr, rect(562, 135, 230, 35), false);
                         }
                     }
                     _ => {}
@@ -385,9 +392,12 @@ impl Recognizer<'_> {
                     [208, 531, 854]
                 };
                 let top = if divine { 137 } else { 171 };
-                out.flash_visible = xs.map(|x| flash_art(pixels, x - 30, top));
+                let mut title_light = false;
+                out.flash_visible = xs.map(|x| flash_art(pixels, x - 30, top, &mut title_light));
                 out.flash_badges = [222, 546, 870].map(|x| flash::effect_badge(pixels, x));
-                out.flash_blank_candidate = out.flash_visible == [Some(false); 3];
+                // The backdrop can be colorful before any of the three titles or badges appear.
+                out.flash_blank_candidate = out.flash_visible == [Some(false); 3]
+                    || !divine && !title_light && out.flash_badges == [None; 3];
                 out.skip_ready = skip_ready(pixels, false);
                 out.flash_right_skip_ready = skip_ready(pixels, true);
                 if let Some(pin) = pin_points(private) {
@@ -436,11 +446,6 @@ impl Recognizer<'_> {
                 {
                     let partial = value_map(&objects.removal_partial);
                     let skip = value_map(&objects.removal_skip);
-                    let skip_glyph = if locale == Some("zh-TW") && !skip["traditional"].is_null() {
-                        &skip["traditional"]
-                    } else {
-                        &skip
-                    };
                     out.readback.removal_modal = if shifts
                         .iter()
                         .copied()
@@ -450,7 +455,7 @@ impl Recognizer<'_> {
                     } else if shifts
                         .iter()
                         .copied()
-                        .any(|dy| footer_glyph_at_y(pixels, &skip, skip_glyph, dy))
+                        .any(|dy| footer_glyph_at_y(pixels, &skip, &skip, dy))
                     {
                         Some(RemovalModal::Skip)
                     } else {
@@ -461,13 +466,10 @@ impl Recognizer<'_> {
             Notice | ItemReceipt => {
                 if let Some(Asset::Objects(objects)) = assets.entries.get("object_data.json") {
                     let glyph = value_map(&objects.removal_complete);
-                    out.readback.removal_complete = locale == Some("zh-TW")
-                        && footer_glyph(pixels, &glyph, &glyph["traditional"])
-                        || footer_glyph(pixels, &glyph, &glyph)
+                    out.readback.removal_complete = footer_glyph(pixels, &glyph, &glyph)
                         // The white flash brightens antialiased edges and particles below
                         // the text. Resample the title only, retaining the full shape test.
-                        || locale != Some("zh-TW")
-                            && Glyph::sample(pixels, rect(550, 67, 190, 29), |c| bright(c, 225))
+                        || Glyph::sample(pixels, rect(550, 67, 190, 29), |c| bright(c, 225))
                                 .zip(Glyph::from_json(&glyph))
                                 .is_some_and(|(sample, model)| matches_shape(&sample, &model, 0.0));
                 }
@@ -482,20 +484,20 @@ impl Recognizer<'_> {
                             | "卡牌闪光结果"
                     )
                 {
-                    out.readback.copy_notice = copy_notice(pixels, assets, locale);
+                    out.readback.copy_notice = copy_notice(pixels, assets);
                     if out.readback.copy_notice
-                        && let Some(ocr) = taboo
+                        && let Some(ocr) = ocr
                     {
                         out.readback.notice_name =
-                            taboo_title(pixels, ocr, rect(565, 142, 215, 37), locale, false);
+                            taboo_title(pixels, ocr, rect(565, 142, 215, 37), false);
                     }
                 }
             }
             TabooOffer => {
                 out.confirm_ready = flash::confirm(pixels);
-                if let Some(ocr) = taboo {
-                    out.taboo_offer = [135, 730]
-                        .map(|x| taboo_title(pixels, ocr, rect(x, 170, 230, 43), locale, true));
+                if let Some(ocr) = ocr {
+                    out.taboo_offer =
+                        [135, 730].map(|x| taboo_title(pixels, ocr, rect(x, 170, 230, 43), true));
                 }
             }
             _ => {}
@@ -541,7 +543,7 @@ fn flash_actor(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
     Some(true)
 }
 
-fn flash_art(pixels: Pixels<'_>, left: i32, top: i32) -> Option<bool> {
+fn flash_art(pixels: Pixels<'_>, left: i32, top: i32, title_light: &mut bool) -> Option<bool> {
     let crop = pixels.crop(rect(left, top, 270, 78))?;
     let mut colored = 0;
     let mut white = 0;
@@ -554,6 +556,7 @@ fn flash_art(pixels: Pixels<'_>, left: i32, top: i32) -> Option<bool> {
             white += usize::from(min >= 220);
         }
     }
+    *title_light |= white > 0;
     // During the reveal the gold border is already colored, but the title is white.
     // Keep this distinct from a genuinely empty slot (which can allow a skip).
     (white < 170).then_some(colored >= 8)
@@ -626,7 +629,6 @@ fn deck(
     private: &PrivateScenes,
     page: PageId,
     ocr: Option<&dyn OcrProvider>,
-    locale: Option<&str>,
 ) -> Option<DeckEvidence> {
     let removal_required = if page == PageId::Removal {
         Some(removal_count(pixels, private)?)
@@ -687,7 +689,7 @@ fn deck(
                         preset: true,
                     };
                     let title = ocr.filter(|_| presets.len() < 8).and_then(|ocr| {
-                        taboo_title(pixels, ocr, rect(x - 141, y + 10, 139, 23), locale, false)
+                        taboo_title(pixels, ocr, rect(x - 141, y + 10, 139, 23), false)
                     });
                     presets.push(DeckCard {
                         id,
@@ -805,20 +807,35 @@ fn selected(pixels: Pixels<'_>, x: i32, y: i32, preset: bool) -> Option<bool> {
 
 fn removal_count(pixels: Pixels<'_>, private: &PrivateScenes) -> Option<u8> {
     let mut matches = [false; 2];
-    for (index, key) in [(0, "countOne"), (1, "countTwo"), (1, "countTwoTW")] {
+    for (index, key) in [(0, "countOne"), (1, "countTwo")] {
         let Some(rows) = private.removal_patterns.get(key).and_then(Value::as_array) else {
             continue;
         };
-        let mut total = 0;
-        let mut misses = 0;
-        for (row, bits) in rows.iter().enumerate() {
-            for (col, bit) in bits.as_str()?.bytes().enumerate() {
-                let [r, g, b] = pixels.absolute(201 + col as i32, 23 + row as i32)?;
-                total += 1;
-                misses += usize::from((r > 220 && g < 160 && b < 190) != (bit == b'1'));
+        let total = rows.len() * rows.first()?.as_str()?.len();
+        'offset: for (dx, dy) in [
+            (0, 0),
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ] {
+            let mut misses = 0;
+            for (row, bits) in rows.iter().enumerate() {
+                for (col, bit) in bits.as_str()?.bytes().enumerate() {
+                    let [r, g, b] = pixels.absolute(201 + dx + col as i32, 23 + dy + row as i32)?;
+                    misses += usize::from((r > 220 && g < 160 && b < 190) != (bit == b'1'));
+                    if misses > total * 3 / 100 {
+                        continue 'offset;
+                    }
+                }
             }
+            matches[index] = total > 0;
+            break;
         }
-        matches[index] |= total > 0 && misses <= total * 3 / 100;
     }
     match matches {
         [true, false] => Some(1),
@@ -975,17 +992,12 @@ fn footer_glyph_at_y(pixels: Pixels<'_>, spec: &Value, model: &Value, dy: i32) -
     Glyph::from_json(model).is_some_and(|model| matches_shape(&sample, &model, 0.0))
 }
 
-fn copy_notice(pixels: Pixels<'_>, assets: &Assets, locale: Option<&str>) -> bool {
+fn copy_notice(pixels: Pixels<'_>, assets: &Assets) -> bool {
     let Some(Asset::Desire(data)) = assets.entries.get("desire_data.json") else {
         return false;
     };
     let Some(sample) = white_title(pixels, rect(573, 62, 135, 39)) else {
         return false;
-    };
-    let tail = |glyph: &Glyph, w: usize| {
-        Glyph::from_mask(w, glyph.h, |x, y| {
-            glyph.bits()[y * glyph.w + glyph.w - w + x] == b'1'
-        })
     };
     data.pages
         .iter()
@@ -994,16 +1006,7 @@ fn copy_notice(pixels: Pixels<'_>, assets: &Assets, locale: Option<&str>) -> boo
             let Some(glyph) = Glyph::from_json(&row["glyph"]) else {
                 return false;
             };
-            if locale == Some("zh-TW") {
-                let w = glyph.w * 3 / 4;
-                if sample.w < w || sample.w.abs_diff(glyph.w) > 2 || sample.h.abs_diff(glyph.h) > 2
-                {
-                    return false;
-                }
-                matches_shape(&tail(&sample, w), &tail(&glyph, w), 0.92)
-            } else {
-                matches_shape(&sample, &glyph, 0.92)
-            }
+            matches_shape(&sample, &glyph, 0.92)
         })
 }
 
@@ -1058,7 +1061,6 @@ pub(crate) fn taboo_title(
     pixels: Pixels<'_>,
     ocr: &dyn OcrProvider,
     area: Rect,
-    locale: Option<&str>,
     sealed: bool,
 ) -> Option<GoalName> {
     let OcrResult::Text(lines) = OcrProbe::S1TabooTitle(area).read(pixels, ocr)? else {
@@ -1081,29 +1083,14 @@ pub(crate) fn taboo_title(
         .map(|pair| format!("禁忌:{}", pair[1].trim_start_matches(':')))
         .collect::<Vec<_>>();
     words.extend(joined);
-    let traditional = [
-        ("刻印的惡意", "刻印的惡意"),
-        ("憤怒的肖像", "憤怒的肖像"),
-        ("暴力的歡愉", "暴力的歡愉"),
-        ("虛無的引導", "虛無的引導"),
-        ("一次性自我", "一次性自我"),
-        ("自由的召喚", "自由的手勢"),
-        ("永生的飢餓", "永恆的飢餓"),
-    ];
     let mut matched = sugar_core::season_s1::TABOO_TITLES_CN
         .into_iter()
-        .zip(traditional)
-        .filter(|((_, cn), (tw, tw_sealed))| {
-            let (title, short) = if locale == Some("zh-TW") {
-                (*tw, *tw_sealed)
-            } else {
-                let cn = cn.trim_start_matches("禁忌：");
-                (cn, cn)
-            };
+        .filter(|(_, cn)| {
+            let title = cn.trim_start_matches("禁忌：");
             words
                 .iter()
-                .any(|name| name.strip_prefix("禁忌:") == Some(title) || sealed && name == short)
+                .any(|name| name.strip_prefix("禁忌:") == Some(title) || sealed && name == title)
         });
-    let ((key, _), _) = matched.next()?;
+    let (key, _) = matched.next()?;
     matched.next().is_none().then(|| GoalName::from(key))
 }

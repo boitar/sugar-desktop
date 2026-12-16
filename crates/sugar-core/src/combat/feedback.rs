@@ -201,10 +201,10 @@ impl Pending {
         let obs = now.obs;
         let old = &self.before.obs.combat;
         let new = &obs.combat;
-        // Some cards open a task/choice prompt before the hand comes back.
-        // That distinct affordance releases the old gesture without inventing
-        // an AP receipt or consuming the next prompt's input slot.
-        if matches!(self.effect, Effect::Play(_) | Effect::End)
+        // A new choice panel hides the hand and auto switch. It proves progress,
+        // not that a card was played, a turn ended or auto was switched off.
+        if (matches!(self.effect, Effect::Play(_) | Effect::End)
+            || self.effect == Effect::Auto(false) && self.report == Some(DeliveryReport::Sent))
             && !self.before.obs.card_choice
             && obs.card_choice
             && new.choices.iter().flatten().count() >= 2

@@ -368,13 +368,12 @@ mod tests {
         assert!(mark.get_pixel(14, 70).0[0] >= 200);
     }
 
-    const SITES: [(OcrSite, bool); 10] = [
+    const SITES: [(OcrSite, bool); 9] = [
         (OcrSite::CrystalDialog, false),
         (OcrSite::CodexConfirmation, false),
         (OcrSite::MaskEngravingReceipt, false),
         (OcrSite::EventTitle, false),
         (OcrSite::FreeEquipmentRefresh, false),
-        (OcrSite::S5BossTitle, false),
         (OcrSite::MemoryTitle, false),
         (OcrSite::MemoryRefreshCount, true),
         (OcrSite::ShopCredits, true),

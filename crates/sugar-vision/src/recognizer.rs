@@ -1,6 +1,6 @@
 use crate::{
-    Color, ColorOrder, Glyph, GridModels, MaskPoint, OcrProbe, OcrProvider, OcrResult, Pixels,
-    Rect, RgbaFrame, Rotation, Search,
+    Color, ColorOrder, Glyph, GridModels, MaskPoint, OcrProvider, Pixels, Rect, RgbaFrame,
+    Rotation, Search,
     auxiliary::{codex_affixes, codex_storage, route_link, route_node, route_reward, route_upper},
     program::{Eval, Program},
     safety::gold_flash,
@@ -22,8 +22,6 @@ pub struct Config {
     pub season: Option<i64>,
     #[serde(rename = "开启模式卡厄思")]
     pub farming_mode: bool,
-    #[serde(rename = "region", default)]
-    pub region: u8,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -44,6 +42,7 @@ pub struct Recognition {
     pub(crate) crystal_spend: Option<CrystalSpend>,
     pub(crate) title: String,
     pub(crate) sampled_rotation: Rotation,
+    entry_offset: [i32; 2],
 }
 
 impl Recognition {
@@ -62,6 +61,7 @@ impl Recognition {
             missing: BTreeSet::new(),
             crystal_spend: None,
             sampled_rotation: pixels.rotation,
+            entry_offset: [0, 0],
         }
     }
 
@@ -585,7 +585,9 @@ impl<'a> Recognizer<'a> {
         &self.assets
     }
     pub(crate) fn rule_pixels<'b>(&self, image: &'b RgbaFrame, result: &Recognition) -> Pixels<'b> {
-        image.view(result.sampled_rotation, self.exclusion)
+        image
+            .view(result.sampled_rotation, self.exclusion)
+            .aligned(result.entry_offset)
     }
     pub(crate) fn rule_eval<'b>(&'b self, pixels: Pixels<'b>, config: &'b Config) -> Eval<'b> {
         Eval::new(pixels, &self.program, &self.models, &self.assets, config)
@@ -966,19 +968,21 @@ impl<'a> Recognizer<'a> {
                 == 8
     }
 
-    fn entry_page(
-        &self,
-        pixels: Pixels<'_>,
-        config: &Config,
-        eval: &mut Eval<'_>,
-    ) -> Option<Recognition> {
-        let tw = config.locale.as_deref() == Some("zh-TW");
+    fn entry_offset(&self, pixels: Pixels<'_>, name: &str, cut: u8) -> Option<[i32; 2]> {
+        let points = self.points(name);
+        // One translation for the entire title and its panel, never per glyph.
+        let offsets = [0, -1, 1, -2, 2];
+        offsets.into_iter().find_map(|dx| {
+            offsets
+                .into_iter()
+                .find_map(|dy| pixels.mask(points, cut, dx, dy, false).then_some([dx, dy]))
+        })
+    }
+
+    fn entry_page(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<Recognition> {
         let m = |name, cut| self.mask(pixels, name, cut, false);
         let strict = |name, cut| self.mask(pixels, name, cut, true);
         let page = |id, s, title| Recognition::page(id, s, pixels, title, "own-entry-foreground");
-        if tw && strict("difficultyUnlockTW", 220) {
-            return Some(page(8, None, "征服新难度提示"));
-        }
         let task_header = mask_array([
             [550, 78, 1],
             [560, 80, 1],
@@ -1017,12 +1021,11 @@ impl<'a> Recognizer<'a> {
         {
             return Some(page(71, Some(2), "闪光卡牌详情预览"));
         }
-        if !tw
-            && [(665, 650), (965, 650), (665, 690), (965, 690)]
-                .into_iter()
-                .filter(|&(x, y)| rgb_is(pixels, x, y, rgb_orange))
-                .count()
-                >= 3
+        if [(665, 650), (965, 650), (665, 690), (965, 690)]
+            .into_iter()
+            .filter(|&(x, y)| rgb_is(pixels, x, y, rgb_orange))
+            .count()
+            >= 3
             && layout(
                 pixels,
                 self.points("COPY_PREVIEW_TITLE_CN"),
@@ -1039,32 +1042,8 @@ impl<'a> Recognizer<'a> {
         {
             return Some(page(71, None, "卡牌查看详情"));
         }
-        if m("communicationRetryLive", 220) || m("communicationRetryLiveTW", 220) {
+        if m("communicationRetryLive", 220) {
             return Some(page(3, Some(4), "通讯不稳定重试").mark("networkRetry", json!(true)));
-        }
-        let toolbar = mask_array([
-            [91, 64, 1],
-            [192, 76, 1],
-            [321, 101, 1],
-            [402, 80, 1],
-            [587, 93, 1],
-            [750, 65, 1],
-            [1188, 65, 1],
-            [1150, 79, 1],
-            [1184, 86, 1],
-            [117, 70, 0],
-            [111, 76, 0],
-            [105, 92, 0],
-            [117, 98, 0],
-            [351, 82, 0],
-            [370, 79, 0],
-            [1153, 73, 0],
-            [1178, 73, 0],
-            [1154, 97, 0],
-            [1177, 96, 0],
-        ]);
-        if pixels.mask(&toolbar, 210, 0, 0, true) {
-            return Some(page(52, Some(1), "国际服公告界面"));
         }
         if let Some(id) = self.start(pixels) {
             return Some(page(
@@ -1109,54 +1088,30 @@ impl<'a> Recognizer<'a> {
         if strict("cardRecipientFreeLive", 220) {
             return Some(page(30, Some(0), "佩戴卡牌界面"));
         }
-        if tw {
-            for (name, title) in [
-                ("explorationUnlockTW", "探索记录解锁提示"),
-                ("bestiaryUnlockTW", "图鉴解锁提示"),
-                ("rewardResetTW", "法典坐标提示"),
-                ("coordinateResetTW", "法典坐标提示"),
-            ] {
-                if strict(name, 220) {
-                    let frame = page(8, None, title);
-                    return Some(if name == "coordinateResetTW" {
-                        frame.mark("coordinateReset", json!(true))
-                    } else {
-                        frame
-                    });
-                }
-            }
-        }
         let confirm = mask_array([[1123, 660, 1], [1123, 676, 1]]);
         if m("copyCardChoiceLive", 220)
-            || m("copyCardChoiceTW", 220)
             || strict("UPDATED_COPY_CHOICE", 220)
-            || strict("UPDATED_COPY_CHOICE_TW", 220)
             || pixels.mask(&confirm, 205, 0, 0, true)
-                && [
-                    "UPDATED_COPY_CHOICE",
-                    "UPDATED_COPY_CHOICE_TW",
-                    "copyCardChoiceLive",
-                    "copyCardChoiceTW",
-                ]
-                .into_iter()
-                .any(|name| layout(pixels, self.points(name), &[]))
+                && ["UPDATED_COPY_CHOICE", "copyCardChoiceLive"]
+                    .into_iter()
+                    .any(|name| layout(pixels, self.points(name), &[]))
         {
             return Some(page(34, Some(1), "复制卡牌界面"));
         }
-        if m("memoryChoiceGoldLive", 220)
-            && (0..3).all(|slot| {
-                (-3..=3).any(|dy| {
-                    (-3..=3).any(|dx| {
-                        pixels.mask(
-                            self.points("memoryCardReady"),
-                            220,
-                            210 + 322 * slot + dx,
-                            163 + dy,
-                            false,
-                        )
-                    })
-                })
-            })
+        if (m("memoryChoiceGoldLive", 220)
+            // Keep the vertical probes for taller shifts as well as the four diagonals.
+            || [(-1, -1), (-1, 1), (1, -1), (1, 1), (0, -2), (0, 2)]
+                .into_iter()
+                .any(|(dx, dy)| pixels.mask(self.points("memoryChoiceGoldLive"), 220, dx, dy, true)))
+            && crate::power_evidence::memory_cost_corners(
+                pixels,
+                self.points("memoryCardReady"),
+                163,
+            )
+            .into_iter()
+            .filter(|&visible| visible)
+            .count()
+                >= 2
         {
             return Some(page(60, None, "选赠记忆卡牌界面"));
         }
@@ -1175,39 +1130,29 @@ impl<'a> Recognizer<'a> {
                 });
             }
         }
-        if tw && (strict("maskCardTW", 220) || strict("maskCardTWNoPT", 220)) {
-            return Some(page(57, None, "选赠面具卡牌界面"));
-        }
-        if m("ownerFateNotice", 200) && (m("ownerFateClose", 190) || m("ownerFateClose", 120))
-            || tw && m("ownerFateNoticeTW", 220)
-        {
+        if m("ownerFateNotice", 200) && (m("ownerFateClose", 190) || m("ownerFateClose", 120)) {
             return Some(page(8, None, "获得物主命运提示"));
         }
         let team = || page(15, None, "编队界面");
-        if tw && strict("teamTW", 220) {
+        if m("team", 200) {
             return Some(self.team_markers(pixels, eval, team()));
         }
         for (name, id, title, cut) in [
-            ("team", 15, "编队界面", 200),
             ("openingFate", 25, "选赠命运界面", 210),
+            // The reward layout also contains the ordinary choice title.
             ("rewardChoice", 69, "通关奖励法典界面", 220),
             ("choice", 68, "获得法典界面", 220),
             ("synthesis", 67, "法典合成界面", 220),
             ("slot", 14, "零式图简介界面", 220),
-            ("reset", 8, "法典坐标提示", 220),
-            ("rewardReset", 8, "法典坐标提示", 220),
         ] {
-            if m(name, cut)
-                || (name == "slot" && m("slotTW", cut))
-                || (name == "synthesis" && m("synthesisTW", cut))
-            {
-                let result = page(id, None, title);
-                return Some(if id == 15 {
-                    self.team_markers(pixels, eval, result)
-                } else {
-                    result
-                });
+            if let Some(offset) = self.entry_offset(pixels, name, cut) {
+                let mut result = page(id, None, title);
+                result.entry_offset = offset;
+                return Some(result);
             }
+        }
+        if m("reset", 220) || m("rewardReset", 220) {
+            return Some(page(8, None, "法典坐标提示"));
         }
         None
     }
@@ -1260,25 +1205,21 @@ impl<'a> Recognizer<'a> {
             Some(false) => return Some(false),
             Some(true) => {}
         }
-        for (title, warning) in [
-            (&private.clinic_title, &private.clinic_warning),
-            (&private.clinic_title_t_w, &private.clinic_warning_t_w),
-        ] {
-            let check = |points: &[Value], color: fn([u8; 3]) -> bool| -> Option<bool> {
-                let mut mismatch = 0;
-                for point in points {
-                    let [x, y, on] = std::array::from_fn(|i| array_num(point, i));
-                    mismatch += usize::from(color(pixels.absolute(x, y)?) != (on != 0));
-                }
-                Some(mismatch <= 2)
-            };
-            if check(title, |rgb| rgb.into_iter().max().unwrap() < 145)?
-                && check(warning, |[r, g, b]| r > 220 && g < 160 && b < 190)?
-            {
-                return Some(true);
+        let check = |points: &[Value], color: fn([u8; 3]) -> bool| -> Option<bool> {
+            let mut mismatch = 0;
+            for point in points {
+                let [x, y, on] = std::array::from_fn(|i| array_num(point, i));
+                mismatch += usize::from(color(pixels.absolute(x, y)?) != (on != 0));
             }
-        }
-        Some(false)
+            Some(mismatch <= 2)
+        };
+        Some(
+            check(&private.clinic_title, |rgb| {
+                rgb.into_iter().max().unwrap() < 145
+            })? && check(&private.clinic_warning, |[r, g, b]| {
+                r > 220 && g < 160 && b < 190
+            })?,
+        )
     }
 
     fn caption(&self, pixels: Pixels<'_>, name: &str) -> Option<bool> {
@@ -1320,12 +1261,16 @@ impl<'a> Recognizer<'a> {
 
     fn story(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<String> {
         let arrow = self.points("STORY_CONTINUE_ARROW");
-        if colors(pixels, self.defined_colors("STORY_CONTINUE_FOOTER"), 0, 0) != Some(true)
-            || eval.top_season_mark() != Some(1)
-            // As the arrow bobs its horizontal stroke blends down to ~160.
-            // Keep the full silhouette, fixed x and footer for these fainter frames.
+        let footer = self.defined_colors("STORY_CONTINUE_FOOTER");
+        // Keep the footer intact. The arrow above it also bobs independently.
+        let (_, dy) = [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)]
+            .into_iter()
+            .find(|&(dx, dy)| colors(pixels, footer.iter().copied(), dx, dy) == Some(true))?;
+        if eval.top_season_mark() != Some(1)
             || !(layout(pixels, arrow, &[])
-                || (-8..=8).any(|dy| pixels.mask(arrow, 150, 0, dy, true)))
+                || [0, -1, 1]
+                    .into_iter()
+                    .any(|dx| (-8..=8).any(|bob| pixels.mask(arrow, 150, dx, dy + bob, true))))
         {
             return None;
         }
@@ -1386,9 +1331,6 @@ impl<'a> Recognizer<'a> {
             "征服新难度提示" => Some("difficulty-unlock-notice"),
             _ => None,
         };
-        if semantic.is_none() && self.mask(pixels, "pureMemoryNoticeTW", 220, true) {
-            return;
-        }
         let region = if result.frame.page_id == 9 {
             (86, 406, 1194, 430)
         } else if semantic == Some("owner-fate-notice") {
@@ -1446,7 +1388,7 @@ impl<'a> Recognizer<'a> {
         ocr: &dyn OcrProvider,
     ) -> Recognition {
         let mut eval = Eval::new(pixels, &self.program, &self.models, &self.assets, config);
-        if let Some(page) = self.entry_page(pixels, config, &mut eval) {
+        if let Some(page) = self.entry_page(pixels, &mut eval) {
             return self.dice(pixels, page);
         }
         if colors(
@@ -1471,16 +1413,15 @@ impl<'a> Recognizer<'a> {
             }
             _ => {}
         }
-        if let Some(frame) = self.safety(pixels, config, &mut eval) {
+        if let Some(frame) = self.safety(pixels, &mut eval) {
             return frame;
         }
         if config.season == Some(5)
-            && let Some(frame) = self.s5_boss(pixels, config, ocr)
+            && let Some(frame) = self.s5_boss(pixels)
         {
             return frame;
         }
-        if config.locale.as_deref() != Some("zh-TW")
-            && ocr.supports(crate::OcrSite::ItemTitle)
+        if ocr.supports(crate::OcrSite::ItemTitle)
             && crate::reward_equipment_evidence::gear_engraving_page(
                 pixels,
                 &self.rule_assets().private().gear_engraving_flow,
@@ -1567,18 +1508,6 @@ impl<'a> Recognizer<'a> {
                     frame.proof = Some("story-continue-arrow".into());
                     frame = frame.mark("storyContinue", json!(story));
                 }
-                if page == 40 && config.locale.as_deref() == Some("zh-TW") {
-                    for (name, outcome) in [
-                        ("resultNormalBestTW", "normal"),
-                        ("resultFailureTW", "failure"),
-                    ] {
-                        if self.mask(pixels, name, 220, true) {
-                            frame.proof = Some(name.into());
-                            frame = frame.mark("resultOutcome", json!(outcome));
-                            break;
-                        }
-                    }
-                }
                 frame.missing = eval.missing;
                 return self.dice(pixels, frame);
             }
@@ -1633,57 +1562,33 @@ impl<'a> Recognizer<'a> {
         frame
     }
 
-    fn s5_boss(
-        &self,
-        pixels: Pixels<'_>,
-        config: &Config,
-        provider: &dyn OcrProvider,
-    ) -> Option<Recognition> {
+    fn s5_boss(&self, pixels: Pixels<'_>) -> Option<Recognition> {
         let points = [self.points("S5_BOSS_CHOICE"), self.points("S5_BOSS_CARDS")].concat();
-        let known = layout(pixels, &points, &[]);
-        let tw = config.locale.as_deref() == Some("zh-TW");
-        if !(known || tw && self.mask(pixels, "S5_BOSS_CARDS", 205, true)) {
+        if !layout(pixels, &points, &[]) {
             return None;
         }
         let ids = ["nb_en_00734", "nb_en_00735"];
         let candidates = [460, 820].map(|center| {
-            let matched = if tw {
-                match (OcrProbe::S5BossTitle { center }).read(pixels, provider) {
-                    Some(OcrResult::Text(lines)) => ["審判的使者", "瓦爾特勞特"].map(|title| {
-                        lines.iter().any(|line| {
-                            line.text
-                                .chars()
-                                .filter(|c| !c.is_whitespace())
-                                .eq(title.chars())
-                        })
-                    }),
-                    _ => [false, false],
-                }
-            } else {
-                let title = mask_array([
-                    [63, 502, 1],
-                    [-34, 503, 1],
-                    [36, 509, 1],
-                    [-66, 511, 1],
-                    [61, 516, 1],
-                    [-5, 511, 0],
-                ]);
-                let inverse = title.map(|p| MaskPoint { on: !p.on, ..p });
-                [title, inverse].map(|points| {
-                    [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
-                        .into_iter()
-                        .any(|(dx, dy)| pixels.mask(&points, 205, center + dx, dy, true))
-                })
-            };
+            let title = mask_array([
+                [63, 502, 1],
+                [-34, 503, 1],
+                [36, 509, 1],
+                [-66, 511, 1],
+                [61, 516, 1],
+                [-5, 511, 0],
+            ]);
+            let inverse = title.map(|p| MaskPoint { on: !p.on, ..p });
+            let matched = [title, inverse].map(|points| {
+                [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .any(|(dx, dy)| pixels.mask(&points, 205, center + dx, dy, true))
+            });
             match matched {
                 [true, false] => Some(ids[0]),
                 [false, true] => Some(ids[1]),
                 _ => None,
             }
         });
-        if !known && (candidates.contains(&None) || candidates[0] == candidates[1]) {
-            return None;
-        }
         let mut ready = colors(
             pixels,
             [[1067, 659, 246, 144, 48, 24], [1170, 685, 241, 129, 44, 24]],
@@ -1779,12 +1684,7 @@ impl<'a> Recognizer<'a> {
         frame
     }
 
-    fn safety(
-        &self,
-        pixels: Pixels<'_>,
-        config: &Config,
-        eval: &mut Eval<'_>,
-    ) -> Option<Recognition> {
+    fn safety(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<Recognition> {
         if colors(pixels, [[1130, 671, 248, 144, 48, 32]], 0, 0) != Some(true)
             || eval.top_season_mark() != Some(1)
         {
@@ -1879,7 +1779,7 @@ impl<'a> Recognizer<'a> {
             }
         }
         if (exit || layout(pixels, self.points("SAFETY_EXIT_ICON_DIM"), &guards))
-            && meditation_disabled(pixels, config.locale.as_deref())
+            && meditation_disabled(pixels, 16)
         {
             return Some(
                 page("safety-meditation-disabled", false)
@@ -1890,7 +1790,7 @@ impl<'a> Recognizer<'a> {
     }
 }
 
-fn meditation_disabled(pixels: Pixels<'_>, locale: Option<&str>) -> bool {
+pub(super) fn meditation_disabled(pixels: Pixels<'_>, min_hits: usize) -> bool {
     let Some(crop) = pixels.crop(Rect {
         x: 984,
         y: 419,
@@ -1899,53 +1799,28 @@ fn meditation_disabled(pixels: Pixels<'_>, locale: Option<&str>) -> bool {
     }) else {
         return false;
     };
-    let points = if locale == Some("zh-CN") {
-        [
-            (1025, 452, -1),
-            (1017, 439, -1),
-            (1024, 438, -1),
-            (1025, 443, -1),
-            (1014, 441, 1),
-            (1038, 438, 1),
-            (1037, 447, 1),
-            (1028, 443, 1),
-            (1043, 450, -1),
-            (1038, 443, 1),
-            (1052, 443, -1),
-            (1052, 453, -1),
-            (1050, 450, 1),
-            (1054, 448, 1),
-            (1060, 451, -1),
-            (1070, 450, 1),
-            (1076, 454, 1),
-            (1069, 454, 1),
-            (1085, 452, -1),
-            (1083, 445, 1),
-        ]
-    } else {
-        [
-            (1014, 438, -1),
-            (1027, 441, -1),
-            (1026, 449, -1),
-            (1027, 436, -1),
-            (1021, 439, -1),
-            (1046, 449, -1),
-            (1030, 440, 1),
-            (1039, 445, 1),
-            (1034, 435, -1),
-            (1031, 449, 1),
-            (1054, 440, -1),
-            (1062, 449, -1),
-            (1052, 445, 1),
-            (1054, 450, -1),
-            (1058, 450, 1),
-            (1072, 448, 1),
-            (1072, 443, 1),
-            (1073, 452, -1),
-            (1072, 439, 1),
-            (1068, 445, -1),
-        ]
-    };
+    let points = [
+        (1025, 452, -1),
+        (1017, 439, -1),
+        (1024, 438, -1),
+        (1025, 443, -1),
+        (1014, 441, 1),
+        (1038, 438, 1),
+        (1037, 447, 1),
+        (1028, 443, 1),
+        (1043, 450, -1),
+        (1038, 443, 1),
+        (1052, 443, -1),
+        (1052, 453, -1),
+        (1050, 450, 1),
+        (1054, 448, 1),
+        (1060, 451, -1),
+        (1070, 450, 1),
+        (1076, 454, 1),
+        (1069, 454, 1),
+        (1085, 452, -1),
+        (1083, 445, 1),
+    ];
     let light = |x, y| crop.rgb(x, y).map(i16::from).into_iter().sum::<i16>();
     (0..33).any(|dy| {
         (0..61).any(|dx| {
@@ -1957,7 +1832,7 @@ fn meditation_disabled(pixels: Pixels<'_>, locale: Option<&str>) -> bool {
                     sign * (light(x + 2, y) - light(x, y)) >= 120
                 })
                 .count()
-                >= 16
+                >= min_hits
         })
     })
 }

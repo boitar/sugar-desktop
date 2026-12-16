@@ -9,6 +9,7 @@ use crate::{
 };
 
 const SKIP: LogicalPoint = LogicalPoint::new(915, 669);
+const FLASH_RIGHT_SKIP: LogicalPoint = LogicalPoint::new(1160, 669);
 const CONFIRM: LogicalPoint = LogicalPoint::new(1130, 669);
 const CONFIRM_LIST: LogicalPoint = LogicalPoint::new(1150, 669);
 const ESCAPE_MENU: LogicalPoint = LogicalPoint::new(1220, 41);
@@ -117,6 +118,7 @@ pub struct CardsEvidence {
     pub readback: RewardReadback,
     pub linked_page: Option<PageId>,
     pub opening_card_expected: bool,
+    pub offer_exhausted: Option<ActionTag>,
     pub escaping: bool,
     pub other_transaction: bool,
     pub removal_request: Option<RemovalRequest>,
@@ -163,7 +165,7 @@ struct Selection {
     page: PageId,
     visit: PageVisit,
     at: u64,
-    actor: Option<usize>,
+    slot: Option<usize>,
     ready_before: bool,
     card: Option<GoalName>,
     taboo_slot: Option<(usize, bool)>,
@@ -216,7 +218,7 @@ impl Removal {
 
 #[derive(Clone, Debug, Default)]
 struct ListState {
-    owner: Option<PageId>,
+    owner: Option<(PageId, PageVisit)>,
     anchor: Option<(DeckEvidence, u64)>,
     selected: Option<(DeckCardId, u64)>,
     ready_at: u64,
@@ -244,6 +246,7 @@ enum OpeningCardPhase {
     Seek,
     Offer,
     Restart,
+    Failed(&'static str),
     Done,
 }
 
@@ -252,6 +255,7 @@ struct OpeningCard {
     target: GoalName,
     rarity: NeutralRarity,
     phase: OpeningCardPhase,
+    review_since: Option<u64>,
     miss: Option<([Option<GoalName>; 3], u64, u64)>,
 }
 
@@ -298,19 +302,12 @@ impl CardsState {
         if self.opening_card.is_some() {
             return;
         }
-        if let Some((target, card)) = goals.live(GoalKind::Card).and_then(|goal| {
-            goal.accepted.into_iter().find_map(|target| {
-                catalog
-                    .configured
-                    .get(target.as_str())
-                    .filter(|card| card.rarity.opening_drop() && card.available_in(season))
-                    .map(|card| (target, card))
-            })
-        }) {
+        if let Some((target, rarity)) = catalog.opening_target(goals, season) {
             self.opening_card = Some(OpeningCard {
                 target: target.clone(),
-                rarity: card.rarity,
+                rarity,
                 phase: OpeningCardPhase::Seek,
+                review_since: None,
                 miss: None,
             });
         }
@@ -336,26 +333,29 @@ impl CardsState {
         }
     }
 
-    pub(crate) fn restart_opening_card(&self) -> bool {
-        self.opening_card.as_ref().is_some_and(|card| {
-            matches!(
-                card.phase,
-                OpeningCardPhase::Offer | OpeningCardPhase::Restart
-            )
-        })
+    pub(crate) fn opening_restart_reason(&self) -> Option<&'static str> {
+        match self.opening_card.as_ref()?.phase {
+            OpeningCardPhase::Offer => Some("开局未取得指定中立卡"),
+            OpeningCardPhase::Restart => Some("开局未刷到指定中立卡"),
+            OpeningCardPhase::Failed(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub(crate) fn opening_card_held(&self, held: &GoalName) -> bool {
-        self.opening_card
-            .as_ref()
-            .is_some_and(|card| card.phase == OpeningCardPhase::Offer && &card.target == held)
+        self.held_card.as_ref() == Some(held)
+            && self.opening_restart_reason().is_some()
+            && self
+                .opening_card
+                .as_ref()
+                .is_some_and(|card| &card.target == held)
     }
 
     pub(crate) fn confirm_opening_card(&mut self, name: &GoalName) {
         if let Some(card) = self
             .opening_card
             .as_mut()
-            .filter(|card| card.phase == OpeningCardPhase::Offer && &card.target == name)
+            .filter(|card| &card.target == name)
         {
             card.phase = OpeningCardPhase::Done;
         }
@@ -404,7 +404,7 @@ impl CardsState {
     }
 
     pub fn observe_confirmed(&mut self, ctx: &RuleContext, obs: &CardsEvidence) {
-        if !ctx.frame.is_complete() || crate::modal::is_reconnect(ctx) {
+        if !ctx.frame.is_complete() || ctx.frame.is_reconnect() {
             return;
         }
         let page = ctx.frame.page;
@@ -420,24 +420,43 @@ impl CardsState {
         self.flash_revealing = false;
         self.entered_at = ctx.now_ms;
         let on_list = matches!(page, PageId::FlashList | PageId::CopyList | PageId::Removal);
-        let same_list =
-            previous == Some(page) && page == PageId::CopyList && ctx.frame.subtype == Some(2);
-        if on_list
-            && (self.list.owner != Some(page)
-                || !same_list && !previous.is_some_and(is_interrupt_page))
-        {
+        let same_list = if page == PageId::FlashList {
+            self.list.owner == self.seen
+        } else {
+            self.list.owner.map(|(owner, _)| owner) == Some(page)
+                && (previous.is_some_and(is_interrupt_page)
+                    || previous == Some(page)
+                        && page == PageId::CopyList
+                        && ctx.frame.subtype == Some(2))
+        };
+        if on_list && !same_list {
             self.list = ListState {
-                owner: Some(page),
+                owner: self.seen,
                 ..Default::default()
             };
+        }
+        // A flash effect completes the list confirmation even though it is an engine interrupt.
+        if matches!(page, PageId::FlashEffect | PageId::FlashEffectNext)
+            && matches!(self.list.owner, Some((PageId::FlashList, _)))
+        {
+            self.list = ListState::default();
         }
         if !is_interrupt_page(page) {
             if !on_list {
                 self.list = ListState::default();
             }
-            if page != PageId::CardRecipient
-                && !matches!(page, PageId::CardOffer | PageId::TrainingCard)
-            {
+            // Ending a pick (even by trying Skip) does not revoke a sent confirm.
+            // An interrupt can return to the same offer before free assignment.
+            let keep_card = if self.opening_restart_reason().is_some() {
+                page == PageId::CardRecipient && ctx.frame.subtype != Some(2)
+                    || page == PageId::CardOffer && self.choice_for(ctx).is_some()
+            } else {
+                matches!(
+                    page,
+                    PageId::CardRecipient | PageId::CardOffer | PageId::TrainingCard
+                )
+            };
+            if !keep_card {
                 self.held_card = None;
             }
             if page != PageId::Removal
@@ -477,7 +496,7 @@ impl CardsState {
 
     pub(crate) fn finish_removal(&mut self) {
         self.removal = None;
-        if self.list.owner == Some(PageId::Removal) {
+        if matches!(self.list.owner, Some((PageId::Removal, _))) {
             self.list = ListState::default();
         }
     }
@@ -586,7 +605,7 @@ impl CardsState {
             page: ctx.frame.page,
             visit: ctx.visit,
             at: ctx.now_ms,
-            actor: None,
+            slot: None,
             ready_before: false,
             card,
             taboo_slot: None,
@@ -602,72 +621,99 @@ impl CardsState {
         obs: &CardsEvidence,
         ledger: &GoalLedger,
     ) -> RewardPlan {
-        if !cfg.enabled || obs.escaping || obs.opening_card_expected {
-            return skip(LogicalPoint::new(975, 669));
+        use DestinySlot::{Empty, Present, Unread};
+        let leave = || skip(LogicalPoint::new(975, 669));
+        let point = |index: usize| LogicalPoint::new([639, 325, 953][index], 420);
+        if obs.offer_exhausted == Some(ActionTag::SkipReward) {
+            return hold();
         }
-        if let Some(choice) = self.choice_for(ctx)
-            && !choice.submitted
+        if !cfg.enabled
+            || obs.escaping
+            || obs.opening_card_expected
+            || obs.offer_exhausted.is_some()
         {
-            if ctx.now_ms.saturating_sub(choice.at) < 500 {
+            return leave();
+        }
+        let confirm = || {
+            tap(
+                ActionTag::SimpleRewardConfirm,
+                CONFIRM,
+                Completion::Advanced,
+            )
+        };
+        if let Some(choice) = self.choice_for(ctx)
+            && (!choice.submitted || obs.confirm_ready == Some(true))
+        {
+            let age = ctx.now_ms.saturating_sub(choice.at);
+            if age < 500 {
                 return idle();
+            }
+            if obs.confirm_ready == Some(false) {
+                // A disabled button means the selection did not land. The
+                // original slot permits one retry, consumed by choose().
+                let timeout = ActionTag::SelectCard.policy().timeout_ms;
+                if let Some(index) = choice.slot
+                    && age >= timeout / 2
+                    && matches!(obs.destiny[index], Present(_))
+                {
+                    return self.choose(ctx, point(index), None);
+                }
+                return if age < timeout { idle() } else { leave() };
             }
             self.choice
                 .as_mut()
                 .expect("current destiny selection")
                 .submitted = true;
-            return tap(
-                ActionTag::SimpleRewardConfirm,
-                CONFIRM,
-                Completion::Advanced,
-            );
+            return confirm();
         }
-        if ctx.now_ms.saturating_sub(self.entered_at) < 1000
-            || obs.destiny.contains(&DestinySlot::Unread)
-        {
+        let elapsed = ctx.now_ms.saturating_sub(self.entered_at);
+        if elapsed < 1000 {
             return idle();
         }
-        let visible: Vec<_> = obs
-            .destiny
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| match slot {
-                DestinySlot::Present(name) => Some((index, name.clone())),
-                _ => None,
-            })
-            .collect();
-        let points = [639, 325, 953];
-        if visible.len() == 1 {
-            if self.choice_for(ctx).is_none() {
-                self.choose(ctx, CONFIRM, None);
-                self.choice
-                    .as_mut()
-                    .expect("single destiny state")
-                    .submitted = true;
-                return tap(
-                    ActionTag::SimpleRewardConfirm,
-                    CONFIRM,
-                    Completion::Advanced,
-                );
-            }
-            return self.choose(ctx, LogicalPoint::new(points[visible[0].0], 420), None);
-        }
-        let Some(scoring) = &cfg.destiny_scoring else {
-            return idle();
+        let slots = &obs.destiny;
+        let select = |state: &mut Self, index| {
+            let plan = state.choose(ctx, point(index), None);
+            state.choice.as_mut().expect("destiny selection").slot = Some(index);
+            plan
         };
+        // Only a complete single-card layout can be preselected by the game.
+        let single = match slots {
+            [Present(_), Empty, Empty] => Some(0),
+            [Empty, Present(_), Empty] => Some(1),
+            [Empty, Empty, Present(_)] => Some(2),
+            _ => None,
+        };
+        if let Some(index) = single {
+            return if obs.confirm_ready != Some(false) {
+                confirm()
+            } else {
+                select(self, index)
+            };
+        }
+
         let priorities = self
             .opening
             .priorities(&cfg.destiny_priority, ledger.checkpoint() > 0.0);
-        let names = visible
-            .iter()
-            .map(|(_, name)| name.clone())
-            .collect::<Vec<_>>();
-        match scoring.choose(ledger, &names, priorities, cfg.debug) {
-            DestinySelection::Wait | DestinySelection::Single => idle(),
-            DestinySelection::StopUnknown => hold(),
-            DestinySelection::Skip { .. } => skip(LogicalPoint::new(975, 669)),
-            DestinySelection::Choose { index, .. } => {
-                self.choose(ctx, LogicalPoint::new(points[visible[index].0], 420), None)
-            }
+        let names = slots.iter().map(|slot| match slot {
+            DestinySlot::Present(name) => name.as_ref(),
+            _ => None,
+        });
+        if elapsed < 2_500
+            && slots.iter().any(|s| matches!(s, Unread | Present(None)))
+            && !priorities
+                .first()
+                .is_some_and(|top| names.clone().flatten().any(|name| name == top))
+        {
+            return idle();
+        }
+        match cfg
+            .destiny_scoring
+            .as_ref()
+            .map(|s| s.best_known(ledger, names, priorities, cfg.debug))
+        {
+            Some(DestinySelection::Choose { index, .. }) => select(self, index),
+            Some(DestinySelection::StopUnknown) => hold(),
+            _ => leave(),
         }
     }
 
@@ -687,48 +733,37 @@ impl CardsState {
                 escape_menu()
             };
         }
-        if cfg.enabled
-            && !training
-            && self
-                .opening_card
-                .as_ref()
-                .is_some_and(|card| card.phase == OpeningCardPhase::Restart)
-        {
-            return if obs.other_transaction {
-                idle()
+        if cfg.enabled && !training && self.opening_restart_reason().is_some() {
+            return self.opening_card_offer(ctx, obs, skip_point);
+        }
+        if let Some(exhausted) = obs.offer_exhausted {
+            return if exhausted == ActionTag::SkipReward {
+                hold()
             } else {
                 self.skip_offer(ctx, skip_point)
             };
         }
-        let opening = cfg.enabled
-            && !training
-            && self
-                .opening_card
-                .as_ref()
-                .is_some_and(|card| card.phase == OpeningCardPhase::Offer);
-        if let Some(choice) = self.choice_for(ctx)
-            && !training
-            && !choice.submitted
+        if !training
+            && let Some(choice) = self.choice_for(ctx)
+            && let Some(slot) = choice.slot
         {
-            if obs.other_transaction
-                || self.removal.is_some()
-                || ctx.now_ms.saturating_sub(choice.at) < 500
+            // Selection can darken or obscure a title. A different identified card,
+            // or the same desired card now visible elsewhere, is a new decision.
+            let same = |id: &CardIdentity| matches!(id, CardIdentity::Named(name) if Some(name) == choice.card.as_ref());
+            let selection_unavailable =
+                obs.offered[slot] == CardIdentity::Unavailable && obs.confirm_ready == Some(false);
+            if selection_unavailable
+                || !same(&obs.offered[slot])
+                    && (matches!(obs.offered[slot], CardIdentity::Named(_))
+                        || obs.offered.iter().any(same))
             {
-                return idle();
+                self.choice = None;
+                self.held_card = None;
+            } else if !choice.submitted
+                || obs.confirm_ready == Some(true) && same(&obs.offered[slot])
+            {
+                return self.confirm_offer(ctx, obs);
             }
-            self.held_card = choice.card.clone();
-            self.choice
-                .as_mut()
-                .expect("current card selection")
-                .submitted = true;
-            return tap(
-                ActionTag::SimpleRewardConfirm,
-                CONFIRM,
-                Completion::Page(PageId::CardRecipient),
-            );
-        }
-        if opening {
-            return self.opening_card_offer(ctx, obs, skip_point);
         }
         let mut unknown = false;
         let mut unread = false;
@@ -751,8 +786,7 @@ impl CardsState {
                                 Completion::Page(PageId::CardRecipient),
                             );
                         }
-                        let point = LogicalPoint::new([345, 639, 933][index], 348);
-                        return self.choose(ctx, point, Some(name.clone()));
+                        return self.choose_offer(ctx, index, name.clone());
                     }
                     CardIdentity::Named(_) => {}
                 }
@@ -781,56 +815,118 @@ impl CardsState {
         }
     }
 
+    fn choose_offer(&mut self, ctx: &RuleContext, index: usize, name: GoalName) -> RewardPlan {
+        let point = LogicalPoint::new([345, 639, 933][index], 348);
+        let plan = self.choose(ctx, point, Some(name));
+        self.choice.as_mut().expect("card selection").slot = Some(index);
+        plan
+    }
+
+    fn confirm_offer(&mut self, ctx: &RuleContext, obs: &CardsEvidence) -> RewardPlan {
+        let choice = self.choice.as_mut().expect("current card selection");
+        if obs.other_transaction
+            || self.removal.is_some()
+            || ctx.now_ms.saturating_sub(choice.at) < 500
+        {
+            return idle();
+        }
+        self.held_card = choice.card.clone();
+        choice.submitted = true;
+        tap(
+            ActionTag::SimpleRewardConfirm,
+            CONFIRM,
+            Completion::Page(PageId::CardRecipient),
+        )
+    }
+
     fn opening_card_offer(
         &mut self,
         ctx: &RuleContext,
         obs: &CardsEvidence,
         skip_point: LogicalPoint,
     ) -> RewardPlan {
-        if obs.other_transaction || self.choice_for(ctx).is_some_and(|choice| choice.submitted) {
+        if obs.other_transaction {
             return idle();
         }
+        let choice = self
+            .choice_for(ctx)
+            .and_then(|c| Some((c.slot?, c.submitted)));
         let card = self.opening_card.as_mut().expect("active opening card");
-        if let Some(index) = obs
-            .offered
-            .iter()
-            .position(|candidate| *candidate == CardIdentity::Named(card.target.clone()))
+        if card.phase != OpeningCardPhase::Offer {
+            return if obs.offer_exhausted == Some(ActionTag::SkipReward) {
+                hold()
+            } else {
+                self.skip_offer(ctx, skip_point)
+            };
+        }
+        let target = |candidate: &CardIdentity| matches!(candidate, CardIdentity::Named(name) if name == &card.target);
+        if let Some(index) = choice
+            .map(|(slot, _)| slot)
+            .filter(|&slot| target(&obs.offered[slot]))
+            .or_else(|| obs.offered.iter().position(target))
         {
             card.miss = None;
+            card.review_since = None;
+            if obs.offer_exhausted == Some(ActionTag::SimpleRewardConfirm) {
+                card.phase = OpeningCardPhase::Failed("开局中立卡确认后未进入分配");
+                return self.skip_offer(ctx, skip_point);
+            }
+            // Only a timed-out confirmation reaches the rule again on this offer.
+            // The initial confirm keeps its usual timing even if the button is dim.
+            if let Some((slot, submitted)) = choice
+                && slot == index
+                && (!submitted || obs.confirm_ready == Some(true))
+            {
+                return self.confirm_offer(ctx, obs);
+            }
             let name = card.target.clone();
-            return self.choose(
-                ctx,
-                LogicalPoint::new([345, 639, 933][index], 348),
-                Some(name),
-            );
+            return self.choose_offer(ctx, index, name);
         }
         let observed = std::array::from_fn(|index| match &obs.offered[index] {
             CardIdentity::Named(name) => Some(name.clone()),
             CardIdentity::Unmatched => obs.opening_other_titles[index].clone(),
             CardIdentity::Unread | CardIdentity::Unavailable => None,
         });
-        if observed.iter().zip(&obs.offered).any(|(name, slot)| {
+        // A dim frame cannot authorize a click or prove the slot changed.
+        if let Some((slot, _)) = choice
+            && observed[slot]
+                .as_ref()
+                .is_some_and(|name| name != &card.target)
+        {
+            self.choice = None;
+        }
+        let unread = observed.iter().zip(&obs.offered).any(|(name, slot)| {
             *slot != CardIdentity::Unavailable
                 && name.as_ref().is_none_or(|name| name == &card.target)
-        }) {
+        });
+        if unread {
             card.miss = None;
-            return idle();
-        }
-        if card.miss.as_ref().is_some_and(|(prior, sequence, at)| {
-            *prior == observed
-                && *sequence != ctx.frame.sequence
-                && ctx.now_ms.saturating_sub(*at) >= 250
-        }) {
-            card.phase = OpeningCardPhase::Restart;
-            self.held_card = None;
-            return self.skip_offer(ctx, skip_point);
-        }
-        if card
-            .miss
-            .as_ref()
-            .is_none_or(|(prior, _, _)| *prior != observed)
+        } else if let Some((prior, sequence, at)) = &card.miss
+            && *prior == observed
         {
+            if *sequence == ctx.frame.sequence {
+                return idle();
+            }
+            if ctx.now_ms.saturating_sub(*at) >= 250 {
+                card.phase = OpeningCardPhase::Restart;
+                return self.skip_offer(ctx, skip_point);
+            }
+        } else {
             card.miss = Some((observed, ctx.frame.sequence, ctx.now_ms));
+        }
+        // An unstable offer and an unread title share one review window.
+        let since = *card.review_since.get_or_insert(ctx.now_ms);
+        if ctx.now_ms.saturating_sub(since) >= 5_000 {
+            let plan = self.skip_offer(ctx, skip_point);
+            if matches!(plan.decision(), RuleDecision::Offer(_)) {
+                let card = self.opening_card.as_mut().expect("active opening card");
+                card.phase = OpeningCardPhase::Failed(if unread {
+                    "开局中立卡名称未读清"
+                } else {
+                    "开局中立卡候选未稳定"
+                });
+            }
+            return plan;
         }
         idle()
     }
@@ -867,7 +963,7 @@ impl CardsState {
                 && (!flash
                     || !choice.ready_before
                     || choice
-                        .actor
+                        .slot
                         .is_some_and(|index| obs.actor_selected[index] == Some(true)));
             if verified {
                 self.choice
@@ -907,7 +1003,7 @@ impl CardsState {
         self.borrowed = selected != target;
         let plan = self.choose(ctx, LogicalPoint::new([313, 640, 967][selected], 359), None);
         let choice = self.choice.as_mut().expect("new actor selection");
-        choice.actor = Some(selected);
+        choice.slot = Some(selected);
         choice.ready_before = obs.confirm_ready != Some(false);
         if cfg.enabled { consume(plan) } else { plan }
     }
@@ -1146,7 +1242,9 @@ impl CardsState {
     fn preview(&mut self, ctx: &RuleContext) -> Option<RewardPlan> {
         let subtype = ctx.frame.subtype.unwrap_or_default();
         if matches!(subtype, 0 | 2) && self.removal.is_none() {
-            self.list.selected = None;
+            if !(self.list.submitted && matches!(self.list.owner, Some((PageId::FlashList, _)))) {
+                self.list.selected = None;
+            }
             self.list.anchor = None;
             return None;
         }
@@ -1493,16 +1591,28 @@ impl CardsState {
         {
             return skip(SKIP);
         }
-        if copy && self.list.submitted && !obs.other_transaction && !cfg.debug {
-            return skip(SKIP);
+        if copy && self.list.submitted {
+            return if obs.other_transaction || cfg.debug {
+                idle()
+            } else {
+                skip(SKIP)
+            };
         }
-        if self.list.submitted || ctx.now_ms.saturating_sub(self.entered_at) < 1000 {
+        if !self.list.submitted && ctx.now_ms.saturating_sub(self.entered_at) < 1000 {
             return idle();
         }
-        if self.borrowed && !copy && obs.skip_ready == Some(true) && !obs.other_transaction {
+        if self.borrowed
+            && !self.list.submitted
+            && !copy
+            && obs.skip_ready == Some(true)
+            && !obs.other_transaction
+        {
             return tap(ActionTag::BorrowedFlashSkip, SKIP, Completion::Advanced);
         }
         let Some(view) = obs.deck.as_ref() else {
+            if self.list.submitted {
+                return hold();
+            }
             return self.list_unread(ctx, cfg, obs, None, copy, reflash);
         };
         if !self.list.settle_scroll(view, ctx.now_ms) {
@@ -1512,15 +1622,21 @@ impl CardsState {
             if ctx.now_ms.saturating_sub(at) < 1000 {
                 return idle();
             }
-            let listed = view
+            let mut selected = view
                 .presets
                 .iter()
                 .chain(view.ordinary.iter().flatten())
-                .any(|c| {
-                    c.id == target
-                        && c.selected == Some(true)
-                        && reserved.is_none_or(|name| c.title.as_ref() == Some(name))
-                });
+                .filter(|c| c.selected == Some(true));
+            let matches_target = |c: &DeckCard| {
+                c.id == target && reserved.is_none_or(|name| c.title.as_ref() == Some(name))
+            };
+            let listed = if self.list.submitted {
+                // The preset and ordinary scans can report the same highlighted slot.
+                selected.clone().any(matches_target)
+                    && selected.all(|c| c.id.row == target.row && c.id.column == target.column)
+            } else {
+                selected.any(matches_target)
+            };
             if obs.confirm_ready == Some(true) && listed {
                 if obs.other_transaction {
                     return idle();
@@ -1535,6 +1651,10 @@ impl CardsState {
                         Completion::OneOf(&[PageId::FlashEffect, PageId::FlashEffectNext]),
                     ))
                 };
+            }
+            // A sent confirmation may only retry the same selection, never reverse to Skip.
+            if self.list.submitted {
+                return hold();
             }
             if ctx.now_ms.saturating_sub(at) < 3000 {
                 return idle();
@@ -1741,6 +1861,26 @@ fn copy_confirm(
     })
 }
 
+impl CardsEvidence {
+    fn flash_skip_point(&self) -> Option<LogicalPoint> {
+        if self.skip_ready == Some(true) {
+            Some(SKIP)
+        } else {
+            (self.flash_right_skip_ready == Some(true)).then_some(FLASH_RIGHT_SKIP)
+        }
+    }
+
+    pub(crate) fn flash_exit(&self, allow_skip: bool) -> RewardPlan {
+        if allow_skip
+            && !self.other_transaction
+            && let Some(point) = self.flash_skip_point()
+        {
+            return tap(ActionTag::FlashEffectSkip, point, Completion::Advanced);
+        }
+        hold()
+    }
+}
+
 impl CardsState {
     fn flash(&mut self, ctx: &RuleContext, cfg: &CardsConfig, obs: &CardsEvidence) -> RewardPlan {
         let divine = ctx.frame.page == PageId::FlashEffectNext;
@@ -1750,13 +1890,17 @@ impl CardsState {
             self.flash_revealing = true;
             return idle();
         }
+        if !divine && obs.flash_blank_candidate && obs.flash_badges == [None; 3] {
+            self.flash_pin = None;
+            // Keep the former exit horizon without spending the four choices on the backdrop.
+            return if age < 8_000 {
+                idle()
+            } else {
+                obs.flash_exit(!cfg.debug)
+            };
+        }
         let count = if divine { 6 } else { 3 };
-        let right_skip = LogicalPoint::new(1160, 669);
-        let verified_skip = if obs.skip_ready == Some(true) {
-            Some(SKIP)
-        } else {
-            (obs.flash_right_skip_ready == Some(true)).then_some(right_skip)
-        };
+        let verified_skip = obs.flash_skip_point();
         if self.borrowed && obs.other_transaction {
             return idle();
         }
@@ -1779,7 +1923,7 @@ impl CardsState {
             } else if obs.meditation && obs.flash_right_skip_ready == Some(true) {
                 tap(
                     ActionTag::FlashEffectSkip,
-                    right_skip,
+                    FLASH_RIGHT_SKIP,
                     Completion::OneOf(&[PageId::Confirmation, PageId::Safety, PageId::Route]),
                 )
             } else if obs.other_transaction {
@@ -1896,7 +2040,7 @@ impl CardsState {
                 }
                 return tap(
                     ActionTag::FlashEffectSkip,
-                    right_skip,
+                    FLASH_RIGHT_SKIP,
                     Completion::OneOf(&[PageId::Confirmation, PageId::Safety, PageId::Route]),
                 );
             }
@@ -2035,7 +2179,7 @@ mod opening_card_tests {
         assert!(
             matches!(frame(&mut state, &evidence, 6200, 13), RuleDecision::Offer(spec) if spec.tag()==ActionTag::SkipReward)
         );
-        assert!(state.restart_opening_card());
+        assert_eq!(state.opening_restart_reason(), Some("开局未刷到指定中立卡"));
 
         let mut state = CardsState::default();
         state.arm_opening_card(&goals, &catalog, Some(3));

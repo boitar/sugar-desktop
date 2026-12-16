@@ -361,7 +361,6 @@ async fn main() -> Result<()> {
         locale: Some("zh-CN".into()),
         season: compiled.event_season.map(i64::from),
         farming_mode: true,
-        ..Default::default()
     });
     let round = Round::new(
         compiled.engine,

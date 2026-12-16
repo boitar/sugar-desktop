@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use sugar_assets::{Asset, Assets};
 use sugar_core::{
     BoardFingerprint, GearSlot, GoalActor, GoalName, LogicalPoint, PageId,
-    desire_shop::{DesireShopEvidence, DesireShopStage},
+    desire_shop::DesireShopEvidence,
     modal::ModalMeaning,
     notice::{NoticeKind, NoticePrompt},
     power_handlers::MarkFamily,
@@ -282,11 +282,6 @@ impl Recognizer<'_> {
         context: RoundVisionContext<'_>,
     ) -> RoundObservation {
         let engraving = context.goals.item(sugar_core::GoalKind::Engraving);
-        let event_ocr = context.ocr.filter(|provider| {
-            context.config.routes.event.enabled
-                && config.locale.as_deref() != Some("zh-TW")
-                && provider.supports(crate::OcrSite::EventChoiceText)
-        });
         let items = self.item_reader(context.ocr, config);
         let mut out = self.reward_evidence(
             image,
@@ -298,7 +293,7 @@ impl Recognizer<'_> {
                 engraving.map_or(&[], |item| item.accepted()),
                 context.goals.mask().is_some() && !context.config.power.collect_masks,
             ),
-            (event_ocr.map(|ocr| (ocr, context.config)), items),
+            (Some(&context), items),
         );
         let page = PageId::from_raw(result.frame.page_id);
         let modal_page = match page {
@@ -308,6 +303,7 @@ impl Recognizer<'_> {
         };
         let pixels = self.rule_pixels(image, result);
         if matches!(page, Some(PageId::Notice | PageId::ItemReceipt))
+            && !out.season.s4.foreground_verified
             && result.frame.known
             && !result.frame.incomplete
             && out.recipient.readback.notice_name.is_none()
@@ -331,7 +327,6 @@ impl Recognizer<'_> {
             && context.config.combat.needs_probes()
             && result.frame.known
             && !result.frame.incomplete
-            && config.locale.as_deref() != Some("zh-TW")
             && out.common.battle.enemy_info == Some(false)
         {
             out.common.battle.combat =
@@ -359,7 +354,7 @@ impl Recognizer<'_> {
                 }
             }
         }
-        if context.config.combat.is_sortie() && config.locale.as_deref() != Some("zh-TW") {
+        if context.config.combat.is_sortie() {
             out.sortie = crate::sortie_evidence::read(
                 pixels,
                 page.unwrap_or(PageId::Unknown),
@@ -425,6 +420,17 @@ impl Recognizer<'_> {
             text.meaning
         };
         out.common.modal.ocr_body_fingerprint = text.body_fingerprint;
+        if modal_page {
+            // Only the text strip shared by both layouts, above the checkbox.
+            // The surrounding scene keeps animating even on a static prompt.
+            let body = Rect {
+                y: 250,
+                h: 120,
+                ..crate::crystal_evidence::DIALOG
+            };
+            out.common.modal.body_glyph =
+                crate::glyph::fingerprint(pixels, body, |[r, g, b]| r.max(g).max(b) >= 175);
+        }
         if result.frame.page_id == PageId::Shop.raw()
             && out.route.shop.refresh_price == Some(RefreshPrice::Free)
             && let Some(provider) =
@@ -459,31 +465,15 @@ impl Recognizer<'_> {
             if page == PageId::Safety && out.route.safety.meditation_allowed {
                 out.route.safety.meditation_allowed = !service_price_red(pixels, 1040, 436, 64);
             }
-            if config.locale.as_deref() != Some("zh-TW") {
-                if page == PageId::SeasonList
-                    && let Some(provider) =
-                        crate::entry_ocr::for_site(context.ocr, crate::OcrSite::Difficulty)
-                    && let rows = crate::entry_evidence::ocr_difficulty_rows(pixels, provider)
-                    && rows.iter().flatten().any(|row| !row.is_empty())
-                {
-                    out.entry.season_rows = rows;
-                }
-                if page == PageId::OpeningDestiny
-                    && let Some(provider) =
-                        crate::entry_ocr::for_site(context.ocr, crate::OcrSite::DestinyTitle)
-                {
-                    self.read_opening_destiny_ocr(pixels, config, provider, &mut out.cards.destiny);
-                }
+            if page == PageId::SeasonList
+                && let Some(provider) =
+                    crate::entry_ocr::for_site(context.ocr, crate::OcrSite::Difficulty)
+                && let rows = crate::entry_evidence::ocr_difficulty_rows(pixels, provider)
+                && rows.iter().flatten().any(|row| !row.is_empty())
+            {
+                out.entry.season_rows = rows;
             }
-            crate::ocr_bridge::supplement(
-                self.rule_assets(),
-                pixels,
-                config,
-                &context,
-                page,
-                result.frame.subtype,
-                &mut out,
-            );
+            crate::ocr_bridge::supplement(pixels, &context, page, result.frame.subtype, &mut out);
             let credits = match page {
                 PageId::Shop => Some(&mut out.route.shop.credits),
                 PageId::Safety
@@ -504,41 +494,7 @@ impl Recognizer<'_> {
                 *credits = Some(balance);
             }
         }
-        out.season = self.season_evidence_with_items(image, result, config, &out.route, items);
-        let taboo_enabled = items.is_some() && result.frame.page_id == PageId::TabooOffer.raw()
-            || context.config.cards.taboo.is_some()
-            || context.config.recipient.taboo.is_some();
-        if taboo_enabled
-            && result.frame.known
-            && !result.frame.incomplete
-            && let Some(ocr) = context.ocr
-        {
-            match PageId::from_raw(result.frame.page_id) {
-                Some(PageId::TabooOffer | PageId::CopyList | PageId::Notice) => {
-                    let taboo_config = Config {
-                        season: Some(1),
-                        ..config.clone()
-                    };
-                    out.cards = self.card_reward_evidence(image, &taboo_config, result, Some(ocr));
-                }
-                Some(PageId::CardRecipient) => {
-                    out.recipient.taboo_title = crate::reward_card_evidence::taboo_title(
-                        self.rule_pixels(image, result),
-                        ocr,
-                        Rect {
-                            x: 205,
-                            y: 178,
-                            w: 213,
-                            h: 33,
-                        },
-                        config.locale.as_deref(),
-                        false,
-                    );
-                }
-                _ => {}
-            }
-        }
-        if result.frame.known && !result.frame.incomplete {
+        if result.frame.known && !result.frame.incomplete && !out.season.s4.foreground_verified {
             let catalog = &context.config.neutral;
             let pixels = self.rule_pixels(image, result);
             let ocr = context.ocr.filter(|provider| provider.available());
@@ -611,10 +567,88 @@ impl Recognizer<'_> {
         result: &Recognition,
         generation: u64,
         (actor, engraving_targets, mask_claimed): (GoalActor, &[GoalName], bool),
-        (event_ocr, items): (
-            Option<(&dyn OcrProvider, &RoundConfig)>,
-            Option<ItemReader<'_>>,
-        ),
+        (context, items): (Option<&RoundVisionContext<'_>>, Option<ItemReader<'_>>),
+    ) -> RoundObservation {
+        let mut out =
+            self.base_evidence(image, config, result, generation, actor, (context, items));
+        let observation = &result.frame;
+        let page = PageId::from_raw(observation.page_id);
+        if context.is_some() || page == Some(PageId::DesireReward) {
+            out.season = self.season_evidence_with_items(image, result, config, &out.route, items);
+        }
+        // An S4 panel can first look like a notice or a card recipient. Once
+        // identified, its title and buttons belong to the same panel in both flows.
+        if out.season.s4.foreground_verified || page == Some(PageId::DesireReward) {
+            if let Some(shop) = DesireShopEvidence::from_season(&out.season.s4) {
+                out.desire_shop = shop;
+                out.recipient.readback.desire_stage_verified = true;
+            }
+            return out;
+        }
+        if !observation.known || observation.incomplete {
+            return out;
+        }
+        let pixels = self.rule_pixels(image, result);
+        let card_ocr = context.and_then(|view| {
+            view.ocr.filter(|_| {
+                observation.page_id == PageId::OpeningDestiny.raw()
+                    || (items.is_some() && observation.page_id == PageId::TabooOffer.raw())
+                    || view.config.cards.taboo.is_some()
+                    || view.config.recipient.taboo.is_some()
+            })
+        });
+        out.cards = self.card_reward_with_items(image, config, result, card_ocr, items);
+        (out.equipment, out.recipient) = self.equipment_reward_with_items(
+            image,
+            config,
+            result,
+            actor,
+            engraving_targets,
+            items,
+        );
+        if observation.page_id == PageId::CardRecipient.raw()
+            && let Some(ocr) = card_ocr
+        {
+            out.recipient.taboo_title = crate::reward_card_evidence::taboo_title(
+                pixels,
+                ocr,
+                Rect {
+                    x: 205,
+                    y: 178,
+                    w: 213,
+                    h: 33,
+                },
+                false,
+            );
+        }
+        // Unrelated receipts do not need the S3 mask title or effect.
+        let skip_power = match page {
+            Some(PageId::MaskOffer) => mask_claimed,
+            Some(PageId::Notice) => config.season != Some(3),
+            _ => false,
+        };
+        if !skip_power && let Some(detector) = self.power_detector() {
+            out.power = detector.read_with_items(self, image, result, config, Some(actor), items);
+            if config.season == Some(5)
+                && items.is_none()
+                && observation.page_id == PageId::CardRecipient.raw()
+                && out.recipient.memory_title.is_none()
+            {
+                out.recipient.memory_title =
+                    detector.read_memory_title(pixels, config.locale.as_deref().unwrap_or("zh-CN"));
+            }
+        }
+        out
+    }
+
+    fn base_evidence(
+        &self,
+        image: &RgbaFrame,
+        config: &Config,
+        result: &Recognition,
+        generation: u64,
+        actor: GoalActor,
+        (context, items): (Option<&RoundVisionContext<'_>>, Option<ItemReader<'_>>),
     ) -> RoundObservation {
         let mut out = RoundObservation::default();
         let observation = &result.frame;
@@ -678,31 +712,6 @@ impl Recognizer<'_> {
             return out;
         }
         out.entry = self.entry_evidence(image, config, result);
-        out.cards = self.card_reward_with_items(image, config, result, None, items);
-        (out.equipment, out.recipient) = self.equipment_reward_with_items(
-            image,
-            config,
-            result,
-            actor,
-            engraving_targets,
-            items,
-        );
-        // After a verified claim the other two faces no longer matter. Still read engravings.
-        if !(mask_claimed && observation.page_id == PageId::MaskOffer.raw())
-            && let Some(detector) = self.power_detector()
-        {
-            out.power = detector.read_with_items(self, image, result, config, Some(actor), items);
-            if items.is_none()
-                && observation.page_id == PageId::CardRecipient.raw()
-                && out.recipient.memory_title.is_none()
-            {
-                out.recipient.memory_title =
-                    detector.read_memory_title(pixels, config.locale.as_deref().unwrap_or("zh-CN"));
-            }
-        }
-        if observation.page_id == PageId::DesireReward.raw() {
-            out.desire_shop = desire_shop_evidence(self.rule_assets(), pixels, items);
-        }
         let read = |rect, ratio| {
             fixed_number(
                 pixels,
@@ -900,12 +909,14 @@ impl Recognizer<'_> {
                     .into_iter()
                     .enumerate()
                 {
-                    shelf.items[index].category =
-                        eval.probe("判据_德朗商品类目", &[x, y]).map(|v| match v {
-                            0 => ShelfCategory::Card,
-                            1 => ShelfCategory::Gear,
-                            _ => ShelfCategory::Other,
-                        });
+                    let category = "判据_德朗商品类目";
+                    shelf.items[index].category = eval.probe(category, &[x, y]).map(|v| match v {
+                        // 竖屏坐标 x 减一只下移商品下沿的五个判定点。
+                        0 if eval.probe(category, &[x - 1, y]) == Some(1) => ShelfCategory::Gear,
+                        0 => ShelfCategory::Card,
+                        1 => ShelfCategory::Gear,
+                        _ => ShelfCategory::Other,
+                    });
                     shelf.items[index].margin =
                         eval.probe("判据_德朗商品余裕", &[x, y]).map(|v| match v {
                             1 => ShelfMargin::Available,
@@ -985,12 +996,22 @@ impl Recognizer<'_> {
             }
             Some(PageId::Safety) => {
                 let private = self.rule_assets().private();
-                out.route.safety.exit_ready = flag("safetyExitReady");
-                out.route.safety.meditation_disabled = flag("safetyMeditationDisabled");
+                // 白色跳过的安全区可由普通规则认页，不一定带有专用禁用标记。
+                out.route.safety.meditation_disabled = flag("safetyMeditationDisabled")
+                    || crate::recognizer::meditation_disabled(pixels, 15);
                 out.route.safety.hp_at_or_below_half =
                     eval.numeric_probe("判据_HP", &[]).map(|p| p <= 0.5);
                 out.route.safety.rest_unavailable =
                     rest_unavailable(pixels, &private.safety_rest_unavailable);
+                // The shop sign can stay lit after meditation. Both proofs require
+                // the orange exit, unlike an unused safety area with a white skip.
+                let after_meditation = flag("safetyMeditationDisabled")
+                    || (result.proof.as_deref() == Some("safety-shop-title")
+                        && out.route.safety.meditation_disabled);
+                let needs_unlock =
+                    after_meditation || out.route.safety.rest_unavailable == Some(true);
+                out.route.safety.exit_ready = (flag("safetyExitReady") || after_meditation)
+                    && (!needs_unlock || safety_controls_ready(pixels));
                 out.route.safety.shop_present = self.rule_safety_shop(pixels);
                 out.route.safety.meditation_credits = read(shop_credit_rect(pixels), false);
                 out.route.safety.gold = gold_state(pixels, &json!(private.safety_gold_flash), None);
@@ -1019,9 +1040,15 @@ impl Recognizer<'_> {
                         .collect();
                 }
                 if let Some(layout @ 1..=3) = observation.subtype {
-                    let ocr = event_ocr.filter(|_| !out.route.treasury_foreground);
+                    let ocr = context.and_then(|view| {
+                        let provider = view.ocr?;
+                        (!out.route.treasury_foreground
+                            && view.config.routes.event.enabled
+                            && provider.supports(crate::OcrSite::EventChoiceText))
+                        .then_some((provider, view.config))
+                    });
                     self.fill_event_panels(pixels, config, layout, event, ocr);
-                    if layout == 3 && event.messenger && config.locale.as_deref() != Some("zh-TW") {
+                    if layout == 3 && event.messenger {
                         let patterns = &self.rule_assets().private().removal_patterns["opening"];
                         let masks = patterns
                             .as_array()
@@ -1051,6 +1078,7 @@ impl Recognizer<'_> {
                 if let Some(Asset::Events(catalog)) =
                     self.rule_assets().entries.get("event_catalog.json")
                     && event.identity != EventIdentity::Verified
+                    && event.title == EventTitle::Unread
                     && collapsed(pixels, &catalog.title_calibration)
                 {
                     event.title = EventTitle::Collapsed;
@@ -1089,21 +1117,24 @@ fn storage_collapse_visible(pixels: Pixels<'_>, LogicalPoint([x, y]): LogicalPoi
             .absolute(i32::from(x) - 322 + dx, i32::from(y) - 110 + dy)
             .is_some_and(|[r, g, b]| r > 160 && r.saturating_sub(g) > 90 && b > g)
     };
-    (-2..=2).any(|shift| {
-        [
-            (0, -11),
-            (0, 11),
-            (-11, 0),
-            (11, 0),
-            (-5, 5),
-            (0, 0),
-            (5, -5),
-        ]
+    [0, -1, 1]
         .into_iter()
-        .all(|(dx, dy)| red(dx + shift, dy))
-            && !red(shift - 5, -5)
-            && !red(shift + 5, 5)
-    })
+        .flat_map(|dy| (-2..=2).map(move |dx| (dx, dy)))
+        .any(|(sx, sy)| {
+            [
+                (0, -11),
+                (0, 11),
+                (-11, 0),
+                (11, 0),
+                (-5, 5),
+                (0, 0),
+                (5, -5),
+            ]
+            .into_iter()
+            .all(|(dx, dy)| red(dx + sx, dy + sy))
+                && !red(sx - 5, sy - 5)
+                && !red(sx + 5, sy + 5)
+        })
 }
 
 // The legacy probe samples the padlock above the actual button. Check the
@@ -1292,6 +1323,36 @@ mod shop_storage_tests {
     use super::*;
 
     #[test]
+    fn storage_preference_needs_a_box_and_distinguishes_the_checked_fill() {
+        for (fill, expected) in [
+            ([195, 195, 195], Some(false)),
+            ([239, 121, 41], Some(true)),
+            ([239, 239, 239], None),
+        ] {
+            let mut bytes = vec![239; crate::FRAME_BYTES];
+            for y in 389..421_usize {
+                for x in 524..556_usize {
+                    let i = (y * 1280 + x) * 4;
+                    let inside = x.abs_diff(540) < 12 && y.abs_diff(405) < 12;
+                    bytes[i..i + 3].copy_from_slice(if inside { &fill } else { &[99; 3] });
+                }
+            }
+            let image = RgbaFrame::new(bytes).unwrap();
+            let pixels = image.view(crate::Rotation::Normal, None);
+            assert_eq!(modal_checkbox(pixels, 580, 405), None);
+            for dx in -2..=2 {
+                for dy in -2..=2 {
+                    assert_eq!(
+                        modal_checkbox(pixels, 540 + dx, 405 + dy),
+                        expected,
+                        "{dx},{dy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stock_identity_requires_every_ordered_slot_and_ignores_affordability() {
         let mut items = [ShopItem {
             category: Some(ShelfCategory::Gear),
@@ -1346,7 +1407,6 @@ mod shop_storage_tests {
             locale: Some("zh-CN".into()),
             season: Some(3),
             farming_mode: true,
-            ..Config::default()
         };
         let seen = reader.read(
             &frame,
@@ -1472,69 +1532,6 @@ fn escape_menu_visible(pixels: Pixels<'_>) -> bool {
     })
 }
 
-fn desire_shop_evidence(
-    assets: &Assets,
-    pixels: Pixels<'_>,
-    items: Option<ItemReader<'_>>,
-) -> DesireShopEvidence {
-    let Some(Asset::Desire(data)) = assets.entries.get("desire_data.json") else {
-        return DesireShopEvidence::default();
-    };
-    let rect = |x, y, w, h| Rect { x, y, w, h };
-    let white =
-        |[r, g, b]: [u8; 3]| r.min(g).min(b) >= 210 && r.max(g).max(b) - r.min(g).min(b) < 35;
-    let caption = |area, expected: &str| {
-        Glyph::sample(pixels, area, white).is_some_and(|sample| {
-            sample.ink_count() >= 20
-                && data
-                    .pages
-                    .iter()
-                    .filter(|row| row["name"] == expected)
-                    .filter_map(|row| Glyph::from_json(&row["glyph"]))
-                    .any(|model| crate::similarity(&sample, &model, 0.88, 0.06) >= 0.92)
-        })
-    };
-    let receipt = caption(rect(573, 62, 135, 39), "receipt");
-    let inherit = !receipt && caption(rect(511, 91, 260, 28), "inherit");
-    if !receipt && !inherit {
-        return DesireShopEvidence::default();
-    }
-    let name = |area| match items {
-        Some(items) => items.desire(pixels, area),
-        None => desire_card_name(pixels, area, &data.card_names),
-    };
-    let mut out = DesireShopEvidence {
-        stage: Some(if receipt {
-            DesireShopStage::Receipt
-        } else {
-            DesireShopStage::Inherit
-        }),
-        ..Default::default()
-    };
-    if receipt {
-        out.receipt_name = name(rect(566, 170, 198, 35));
-        out.close_ready = Glyph::sample(pixels, rect(560, 659, 160, 32), |[r, g, b]| {
-            r.max(g).max(b) >= 175
-        })
-        .is_some_and(|glyph| {
-            glyph.ink_count() >= 20
-                && data
-                    .receipt_close
-                    .iter()
-                    .filter_map(|row| Glyph::from_json(&row["glyph"]))
-                    .any(|model| crate::similarity(&glyph, &model, 0.88, 0.06) >= 0.92)
-        });
-    } else {
-        out.candidates = [329, 811].map(|x| name(rect(x, 182, 197, 30)));
-        out.highlighted = [398, 883].map(|center| match_highlight(pixels, center));
-        out.confirm_ready =
-            color_button(pixels, [(1050, 650), (1248, 650), (1050, 690), (1248, 690)]);
-        out.skip_ready =
-            color_button(pixels, [(825, 650), (990, 650), (825, 690), (990, 690)]).unwrap_or(false);
-    }
-    out
-}
-
 // The long credit label and coin cover the standard orange probes. Sample
 // the margins instead. This only requests a text read, never a confirmation.
 fn credit_refine_footer(pixels: Pixels<'_>) -> bool {
@@ -1579,13 +1576,27 @@ fn modal_checkbox(pixels: Pixels<'_>, x: i32, y: i32) -> Option<bool> {
             })
             .count()
     };
-    if matches(14, 63, 149) < 3 || matches(19, 0, 65) < 3 {
+    // The storage prompt has a light background. Check all four border strokes
+    // within the two-pixel alignment tolerance, keeping the fill samples inside.
+    let inset = if matches(19, 0, 65) >= 3 && matches(14, 63, 149) >= 3 {
+        10
+    } else if matches(19, 220, 255) >= 3
+        && sides(1).into_iter().all(|(dx, dy)| {
+            [14, 12, 16].into_iter().any(|d| {
+                pixels
+                    .absolute(x + dx * d, y + dy * d)
+                    .is_some_and(|rgb| neutral(rgb, 63, 149))
+            })
+        })
+    {
+        9
+    } else {
         return None;
-    }
-    if matches(10, 155, 230) == 4 {
+    };
+    if matches(inset, 155, 230) == 4 {
         return Some(false);
     }
-    let orange = sides(10)
+    let orange = sides(inset)
         .into_iter()
         .filter(|&(dx, dy)| {
             pixels
@@ -1594,15 +1605,6 @@ fn modal_checkbox(pixels: Pixels<'_>, x: i32, y: i32) -> Option<bool> {
         })
         .count();
     (orange >= 3).then_some(true)
-}
-
-fn color_button(pixels: Pixels<'_>, positions: [(i32, i32); 4]) -> Option<bool> {
-    let mut hits = 0;
-    for (x, y) in positions {
-        let [r, g, b] = pixels.absolute(x, y)?;
-        hits += u8::from(r > 190 && (75..=190).contains(&g) && b < 100);
-    }
-    Some(hits >= 3)
 }
 
 pub(crate) fn match_highlight(pixels: Pixels<'_>, center: i32) -> Option<bool> {
@@ -1827,20 +1829,33 @@ fn event_mark_active(pixels: Pixels<'_>, mask: &[crate::MaskPoint], x: i32) -> b
     if mask.is_empty() {
         return false;
     }
-    (-2..=2).any(|dx| {
+    (-3..=3).any(|dx| {
         (-2..=2).any(|dy| {
-            pixels.mask(mask, 220, x + dx, dy, true)
-                || mask.iter().all(|p| {
-                    pixels
-                        .absolute(x + dx + p.x, dy + p.y)
-                        .is_some_and(|[r, g, b]| {
-                            if p.on {
-                                r.min(g).min(b) >= 230
-                            } else {
-                                r.min(g).min(b) < 210
-                            }
-                        })
-                })
+            if pixels.mask(mask, 220, x + dx, dy, true) {
+                return true;
+            }
+            // On a bright panel the background can bleed into one shadow.
+            // Keep the full white stroke and sample all points at one offset.
+            let mut bright = true;
+            let mut shadows = 0;
+            for p in mask {
+                let Some([r, g, b]) = pixels.absolute(x + dx + p.x, dy + p.y) else {
+                    return false;
+                };
+                let level = r.min(g).min(b);
+                if p.on {
+                    if level < p.cut.unwrap_or(220) {
+                        return false;
+                    }
+                    bright &= level >= 230;
+                } else {
+                    if level >= 210 {
+                        return false;
+                    }
+                    shadows += usize::from(level < p.cut.unwrap_or(220));
+                }
+            }
+            bright || shadows >= 3
         })
     })
 }
@@ -2429,6 +2444,18 @@ fn collapsed(pixels: Pixels<'_>, value: &sugar_assets::DataMap) -> bool {
             .any(|v| matched(&v["points"], &v["tolerance"]))
 }
 
+fn safety_controls_ready(pixels: Pixels<'_>) -> bool {
+    [(1061, 37), (1063, 38), (1064, 39), (1061, 39), (1064, 37)]
+        .into_iter()
+        .filter(|&(x, y)| {
+            pixels
+                .absolute(x, y)
+                .is_some_and(|[r, g, b]| r >= 197 && g >= 161 && r.saturating_sub(b) > 27)
+        })
+        .count()
+        >= 3
+}
+
 pub(crate) fn rest_unavailable(pixels: Pixels<'_>, spec: &sugar_assets::DataMap) -> Option<bool> {
     let [x, y, w, h]: [i32; 4] = serde_json::from_value(spec.get("rect")?.clone()).ok()?;
     let [width, height]: [i32; 2] = serde_json::from_value(spec.get("searchSize")?.clone()).ok()?;
@@ -2520,6 +2547,35 @@ fn fixed_number(pixels: Pixels<'_>, rect: Rect, models: &[Value], ratio: bool) -
 mod event_tests {
     use super::*;
     use crate::{FRAME_BYTES, MaskPoint, Rotation};
+
+    #[test]
+    fn lifted_checkmark_requires_all_strokes_and_limits_background_bleed() {
+        let mask: Vec<_> = (0..16)
+            .map(|i| MaskPoint {
+                x: i * 8,
+                y: 675,
+                on: i < 12,
+                cut: Some(180),
+            })
+            .collect();
+        let seen = |dx: i32, white: u8, dark: [u8; 4]| {
+            let mut bytes = vec![0; FRAME_BYTES];
+            for (point, level) in mask.iter().zip([white; 12].into_iter().chain(dark)) {
+                let i = (675 * 1280 + (975 + dx + point.x) as usize) * 4;
+                bytes[i..i + 3].fill(level);
+            }
+            let frame = RgbaFrame::new(bytes).unwrap();
+            event_mark_active(frame.view(Rotation::Normal, None), &mask, 975)
+        };
+        assert!(seen(0, 180, [179; 4]));
+        assert!(seen(0, 230, [209; 4]));
+        assert!(seen(0, 180, [179, 179, 188, 179]));
+        assert!(seen(-3, 240, [176, 181, 207, 179]));
+        assert!(!seen(0, 179, [100; 4]));
+        assert!(!seen(0, 220, [179, 180, 188, 179]));
+        assert!(!seen(0, 230, [179, 179, 210, 179]));
+        assert!(!seen(0, 255, [255; 4]));
+    }
 
     #[test]
     fn event_selection_prefers_centers_and_requires_a_unique_alternate() {

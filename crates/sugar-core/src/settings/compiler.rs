@@ -6,7 +6,7 @@ use crate::{
     GearSlot, GoalActor, GoalConfig, GoalKind, GoalName, GoalSection, GoalTarget, MarkKind,
     MemoryIdentity, Performance, RunMode, Watchdog,
     codex_affixes::{AffixExclusions, AffixFamily as RuntimeAffix},
-    codex_entry::{CodexConfig, CodexCurrency, CodexLocale, CodexMap, CodexSlot, CodexTarget},
+    codex_entry::{CodexConfig, CodexCurrency, CodexMap, CodexSlot, CodexTarget},
     entry::{Chapter, EntryConfig, ReconnectPolicy, SeasonDifficulty, TeamMode},
     power_handlers::PowerConfig,
     reward_cards::CardsConfig,
@@ -412,7 +412,6 @@ impl SugarSettings {
             && active_power(|targets| targets.mask)
             && !season.s3.mask.is_empty();
         let memory = !collecting && element == Some(5) && active_power(|targets| targets.memory);
-        let power_required = controls.index(19) == 1;
         let strict_marks = engraving
             && add_marks(
                 &mut targets,
@@ -429,7 +428,7 @@ impl SugarSettings {
                 name,
                 vec![name.into()],
                 1,
-                power_required,
+                season.mask_strict,
             ));
             add_marks(
                 &mut targets,
@@ -464,7 +463,7 @@ impl SugarSettings {
                 ]),
                 _ => MemoryIdentity::Unrestricted,
             };
-            targets.push(GoalTarget::memory(name, power_required, identity));
+            targets.push(GoalTarget::memory(name, season.memory_strict, identity));
         }
         let desire = if collecting || element != Some(4) {
             None
@@ -497,7 +496,9 @@ impl SugarSettings {
         let linked_s3 = season3 && !collecting && (engraving || mask || any_octopus);
         let configured_section = section(controls.index(25));
         let full_s3 = linked_s3
-            && (strict_marks || mask && (power_required || strict_mask_marks) || strict_octopus);
+            && (strict_marks
+                || mask && (season.mask_strict || strict_mask_marks)
+                || strict_octopus);
         let end = if collecting || full_s3 {
             GoalSection::FullFlow
         } else {
@@ -631,20 +632,14 @@ impl SugarSettings {
             enabled: true,
             zero_chapter,
             debug: run.debug,
-            locale: if run.recognition_locale == Locale::Traditional {
-                CodexLocale::Traditional
-            } else {
-                CodexLocale::Default
-            },
             currency: if values.index(43) == 0 {
                 CodexCurrency::Gold
             } else {
                 CodexCurrency::Orb
             },
-            slot: if zero_chapter && values.index(23) > 0 {
-                CodexSlot::Fixed(values.index(23) - 1)
-            } else {
-                CodexSlot::Current
+            slot: match (zero_chapter, values.index(23)) {
+                (true, slot @ 0..=2) => CodexSlot::Fixed(slot),
+                _ => CodexSlot::Current,
             },
             target,
             regular_element: values.index(42),

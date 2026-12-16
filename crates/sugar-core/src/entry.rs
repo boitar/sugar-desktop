@@ -4,6 +4,8 @@ use crate::{
     RuleContext, RuleDecision, rules_common::StorageResult,
 };
 
+const FORMATION_EVIDENCE_TIMEOUT_MS: u64 = 6_000;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Chapter {
     #[default]
@@ -225,6 +227,10 @@ impl EntryState {
 
     pub(crate) fn requires_home(&self) -> bool {
         self.home_required
+    }
+
+    pub(crate) fn navigation_verified(&self) -> bool {
+        self.navigation_verified
     }
 
     pub(crate) fn require_entry_recheck(&mut self) {
@@ -567,31 +573,38 @@ impl EntryState {
                 if !self.navigation_verified || self.home_required {
                     return Some(back());
                 }
+                let mode_locked = cfg.chapter == Chapter::Season && view.mode_unavailable;
+                if let Some(actual) = view.mode
+                    && actual != cfg.mode
+                {
+                    if mode_locked {
+                        return Some(hold());
+                    }
+                    let Some(point) = view.mode_phase.and_then(|phase| {
+                        [[1235, 34], [1055, 34]].get(usize::from(phase)).copied()
+                    }) else {
+                        return Some(RuleDecision::Idle);
+                    };
+                    return Some(tap(TeamModeSwitch, point, Completion::Advanced));
+                }
+                let elapsed = ctx.now_ms.saturating_sub(self.entered_ms);
                 if cfg.requires_storage {
                     match view.team_storage {
-                        None => return Some(RuleDecision::Idle),
-                        Some(false) => return Some(hold()),
+                        None if elapsed < FORMATION_EVIDENCE_TIMEOUT_MS => {
+                            return Some(RuleDecision::Idle);
+                        }
+                        None | Some(false) => return Some(hold()),
                         Some(true) => {}
                     }
                 }
-                let current = cfg.chapter == Chapter::Season && view.mode_unavailable;
-                if current && !view.team_ready {
-                    return Some(RuleDecision::Idle);
+                if mode_locked
+                    && view.team_ready
+                    && view.mode.is_none()
+                    && elapsed >= FORMATION_EVIDENCE_TIMEOUT_MS
+                {
+                    return Some(hold());
                 }
-                if !current {
-                    let Some(actual) = view.mode else {
-                        return Some(RuleDecision::Idle);
-                    };
-                    if actual != cfg.mode {
-                        let Some(point) = view.mode_phase.and_then(|phase| {
-                            [[1235, 34], [1055, 34]].get(usize::from(phase)).copied()
-                        }) else {
-                            return Some(RuleDecision::Idle);
-                        };
-                        return Some(tap(TeamModeSwitch, point, Completion::Advanced));
-                    }
-                }
-                if ctx.now_ms.saturating_sub(self.entered_ms) < 650 {
+                if view.mode.is_none() || mode_locked && !view.team_ready || elapsed < 650 {
                     RuleDecision::Idle
                 } else {
                     tap(TeamEnter, [1160, 659], Completion::DepartedOr(&[Story]))

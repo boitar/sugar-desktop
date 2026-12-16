@@ -354,17 +354,40 @@ fn repeated_free_refresh_dialog_then_unchanged_shelf_leaves() {
 #[test]
 #[ignore = "requires the private real equipment shelf/detail and validated local PP-OCR models"]
 fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
+    replay_wrong_engraving(false);
+}
+
+#[test]
+#[ignore = "requires the private real equipment shelf/detail and validated local PP-OCR models"]
+fn wrong_engraving_keeps_a_useful_equipment_body_available() {
+    replay_wrong_engraving(true);
+}
+
+fn replay_wrong_engraving(want_body: bool) {
+    use sugar_core::GearSlot;
+
     let (mut observer, mut round) = setup(|active| {
         let values = &mut active["values"];
-        values["c13"] = true.into();
-        values["c15"] = 47.into(); // 破坏之月
+        values["c2"] = 0.into();
+        values["c13"] = want_body.into();
         values["c17"] = true.into();
         values["c18"] = 3.into(); // different from the +30% extra-attack inscription
-        active["equipmentChoices"]["accessory"] = serde_json::json!(["破坏之月"]);
+        if want_body {
+            values["c15"] = 47.into(); // 破坏之月
+            active["equipmentChoices"]["accessory"] = serde_json::json!(["破坏之月"]);
+        }
         active["seasonOptions"]["targetEnabled"] =
             serde_json::json!({"engraving": true, "mask": false, "memory": false});
         active["seasonOptions"]["s3"]["gear"] = serde_json::json!(["迅捷增伤", "", ""]);
     });
+    let body = GoalKind::Gear(GearSlot::Accessory);
+    assert_eq!(round.goals.wants(body, Some(&"破坏之月".into())), want_body);
+    assert!(
+        round
+            .goals
+            .wants(GoalKind::Engraving, Some(&"迅捷增伤".into()))
+    );
+    let initial = round.goals.progress_rows();
     let shelf = frame(fixture("SUGAR_SHOP_MARK_SHELF"));
     let detail = frame(fixture("SUGAR_SHOP_MARK_DETAIL"));
     // A small change in the artwork after returning must not restart the scan.
@@ -373,7 +396,6 @@ fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
     let animated = RgbaFrame::new(animated).unwrap();
     let mut on_detail = false;
     let mut rejected = false;
-    let mut left = false;
     let mut opened = 0;
     for seq in 1..100 {
         let (image, page) = if on_detail {
@@ -386,29 +408,35 @@ fn wrong_engraving_is_not_reopened_on_the_same_shelf() {
         let Some(action) = advance(&mut observer, &mut round, image, page, seq) else {
             continue;
         };
-        match action.input {
-            InputCommand::Tap(LogicalPoint([1080, 579])) => {
+        assert!(
+            action.transaction.is_none(),
+            "unexpected payment {action:?}"
+        );
+        assert_eq!(round.goals.progress_rows(), initial);
+        match (action.action, &action.input) {
+            (ActionTag::ShopOpen, InputCommand::Tap(LogicalPoint([1080, 579]))) if !on_detail => {
                 opened += 1;
+                assert!(opened <= if want_body { 2 } else { 1 });
                 on_detail = true;
             }
-            InputCommand::Tap(LogicalPoint([1150, 674])) => {
-                left = true;
-                break;
+            (ActionTag::LeaveShop | ActionTag::ShopRefresh, _) if !want_body && !on_detail => {
+                assert!(rejected);
+                assert_eq!(opened, 1);
+                return;
             }
-            InputCommand::Tap(LogicalPoint([150, 674])) => {
-                assert!(rejected, "refreshed before reading the marked article");
-                break;
-            }
-            _ if action.action == ActionTag::SkipReward && on_detail => {
+            (ActionTag::SkipReward, _) if on_detail && !rejected => {
                 rejected = true;
                 on_detail = false;
+            }
+            (ActionTag::SelectCard, InputCommand::Tap(LogicalPoint([807, 215])))
+                if want_body && on_detail =>
+            {
+                return;
             }
             _ => panic!("unexpected action {action:?}"),
         }
     }
-    assert!(rejected);
-    assert_eq!(opened, 1, "the shelf did not change");
-    assert!(left || !on_detail);
+    panic!("shop did not finish the preview, want_body={want_body}");
 }
 
 #[test]

@@ -29,7 +29,6 @@ fn setup_for_season(
             season,
             locale: Some("zh-CN".into()),
             farming_mode: true,
-            ..Config::default()
         },
         Some(&models),
     )
@@ -325,6 +324,46 @@ fn training_skips_dim_slots_without_mistaking_a_fade_for_a_disabled_row() {
                 card == &CardIdentity::Unavailable,
                 Some(i) == disabled,
                 "{disabled:?} {i} {card:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires photographed CN offer cards and portable OCR"]
+fn card_offer_keeps_disabled_slots_during_a_row_fade() {
+    let (mut observer, round, goals) = setup_with(ocr_fixture::models());
+    let fixtures = required_path("SUGAR_AUDIT_OCR_SAMPLES");
+    for (file, grey) in [
+        ("opening-card-layout-dim.png", true),
+        ("opening-card-layout-02.png", false),
+    ] {
+        let original = image::open(fixtures.join(file)).unwrap().into_rgba8();
+        for (i, percent) in [100, 45, 60, 62, 63, 100].into_iter().enumerate() {
+            let mut pixels = original.clone();
+            for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+                if (219..1139).contains(&x) && (182..622).contains(&y) {
+                    for channel in &mut pixel.0[..3] {
+                        *channel = (u16::from(*channel) * percent / 100) as u8;
+                    }
+                }
+            }
+            let seen = observer
+                .observe(
+                    &RgbaFrame::new(pixels.into_raw()).unwrap(),
+                    i as u64 + 1,
+                    &round,
+                    &goals,
+                )
+                .unwrap();
+            assert_eq!(seen.diagnosis.frame.page, PageId::CardOffer);
+            assert_eq!(
+                seen.rules
+                    .cards
+                    .offered
+                    .map(|c| c == CardIdentity::Unavailable),
+                [false, grey, grey],
+                "{file} at {percent}%"
             );
         }
     }

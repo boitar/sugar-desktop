@@ -135,6 +135,7 @@ impl RgbaFrame {
     pub fn view(&self, rotation: Rotation, exclusion: Option<Rect>) -> Pixels<'_> {
         Pixels {
             rgba: self.bytes(),
+            offset: [0, 0],
             rotation,
             exclusion,
             portrait: self.portrait,
@@ -146,6 +147,7 @@ impl RgbaFrame {
 #[derive(Clone, Copy)]
 pub struct Pixels<'a> {
     rgba: &'a [u8],
+    offset: [i32; 2],
     portrait: bool,
     reversed: bool,
     pub rotation: Rotation,
@@ -161,12 +163,36 @@ pub struct MaskPoint {
 }
 
 impl<'a> Pixels<'a> {
+    /// Read a displaced panel in its original logical coordinates.
+    pub(crate) fn aligned(mut self, [dx, dy]: [i32; 2]) -> Self {
+        self.offset = match self.rotation {
+            Rotation::Normal => [dx, dy],
+            Rotation::Reversed => [-dx, -dy],
+        };
+        if let Some(rect) = &mut self.exclusion {
+            rect.x -= self.offset[0];
+            rect.y -= self.offset[1];
+        }
+        self
+    }
+
+    fn source_rect(self, rect: Rect) -> Rect {
+        let mut source = self.rotation.rect(rect);
+        source.x += self.offset[0];
+        source.y += self.offset[1];
+        source
+    }
+
     pub fn excluded(self, x: i32, y: i32) -> bool {
         self.exclusion.is_some_and(|rect| rect.contains(x, y))
     }
 
     pub fn pixel(self, x: i32, y: i32) -> Option<[u8; 3]> {
-        if !(0..WIDTH).contains(&x) || !(0..HEIGHT).contains(&y) || self.excluded(x, y) {
+        if self.excluded(x, y) {
+            return None;
+        }
+        let (x, y) = (x + self.offset[0], y + self.offset[1]);
+        if !(0..WIDTH).contains(&x) || !(0..HEIGHT).contains(&y) {
             return None;
         }
         let (x, y) = if self.reversed {
@@ -190,6 +216,7 @@ impl<'a> Pixels<'a> {
 
     pub fn crop(self, rect: Rect) -> Option<Crop<'a>> {
         if !rect.in_frame()
+            || !self.source_rect(rect).in_frame()
             || self
                 .exclusion
                 .is_some_and(|excluded| excluded.overlaps(self.rotation.rect(rect)))
@@ -260,7 +287,7 @@ impl Crop<'_> {
     /// Hash only the source pixels inside this crop, in contiguous physical rows.
     pub fn content_hash(self) -> [u8; 32] {
         let pixels = self.pixels;
-        let mut rect = pixels.rotation.rect(self.rect);
+        let mut rect = pixels.source_rect(self.rect);
         if pixels.reversed {
             rect = Rotation::Reversed.rect(rect);
         }
@@ -538,6 +565,17 @@ mod tests {
                     let sample = changed.view(rotation, None).crop(area).unwrap();
                     assert_eq!(sample.rgb(1, 2), [99, 0, 0]);
                     assert_ne!(sample.content_hash(), expected);
+                    let aligned = changed.view(rotation, None).aligned([1, -2]);
+                    let shifted = aligned
+                        .crop(Rect {
+                            x: 7,
+                            y: 15,
+                            ..area
+                        })
+                        .unwrap();
+                    assert_eq!(shifted.rgb(1, 2), sample.rgb(1, 2));
+                    assert_eq!(shifted.content_hash(), sample.content_hash());
+                    assert!(aligned.crop(Rect { y: 1, ..area }).is_none());
                 }
             }
         }

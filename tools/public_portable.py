@@ -18,12 +18,13 @@ NOTES = "版本更新说明.txt"
 NOTICE = "licenses/来源与说明.txt"
 RUNTIME = "resources/runtime-data.zip"
 KIT_HASH = "85dfca4c0e276a29521dd19f0184db0bbb319f636afd96f17a2c4d443a40af9b"
-RUNTIME_HASH = "83c0495b97843a26748f634c6f7d47e86d6ebe6f26362a06fb443118cb78ad98"
+RUNTIME_HASH = "13310406973ae7ab4043c7c9df0a95d9980bae00027ad815b5cb02032145e54d"
+KIT_RUNTIME_HASH = "83c0495b97843a26748f634c6f7d47e86d6ebe6f26362a06fb443118cb78ad98"
 RUNTIME_FILES = set("""
 mask_effects.json controls.json entry_data.json model_data.json object_data.json
 pause.png play.png reference.json route_private.json scene_data.json scene_private.json
 settings-import.json settings-moon.webp settings-companions.webp settings-orbit.webp
-destiny_opening.json settings.html target_names_tw.json controls.html controls-app-icon.png
+destiny_opening.json controls.html controls-app-icon.png
 stop.png settings.png equipment_icons.json desire_data.json event_catalog.json
 """.split())
 
@@ -37,15 +38,16 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def check_runtime(data):
+def check_runtime(data, *, legacy=False):
+    approved = RUNTIME_FILES | {"settings.html", "target_names_tw.json"} if legacy else RUNTIME_FILES
     # The Oracle's source ZIP also contains test fixtures. It is not a shipping asset.
     with ZipFile(io.BytesIO(data)) as archive:
         names = archive.namelist()
-        extra = set(names) - RUNTIME_FILES
+        extra = set(names) - approved
         require(not extra, f"未批准的运行资源 {sorted(extra)}")
-        require(len(names) == len(set(names)) == len(RUNTIME_FILES), "运行资源重复或缺失")
+        require(len(names) == len(set(names)) == len(approved), "运行资源重复或缺失")
         require(archive.testzip() is None, "运行资源损坏")
-    require(digest(data) == RUNTIME_HASH, "运行资源内容未经复核")
+    require(digest(data) == (KIT_RUNTIME_HASH if legacy else RUNTIME_HASH), "运行资源内容未经复核")
 
 
 def checked_zip(path, expected):
@@ -54,14 +56,14 @@ def checked_zip(path, expected):
     return ZipFile(io.BytesIO(data))
 
 
-def verify(package, kit):
+def verify(package, kit, *, legacy=False):
     prefix = NAME + "/"
     with ZipFile(io.BytesIO(package)) as archive:
         paths = archive.namelist()
         require(len(paths) == len(kit) and set(paths) == {prefix + n for n in kit},
                 "便携包包含未批准、重复或缺失的文件")
         runtime = archive.read(prefix + RUNTIME)
-        check_runtime(runtime)
+        check_runtime(runtime, legacy=legacy)
         for name, expected in kit.items():
             require(archive.read(prefix + name) == expected, f"成包后文件不一致 {name}")
 
@@ -73,7 +75,7 @@ def git(*args):
 def build(args):
     with checked_zip(args.kit, KIT_HASH) as archive:
         kit = {n.removeprefix(NAME + "/"): archive.read(n) for n in archive.namelist()}
-    check_runtime(kit[RUNTIME])
+    check_runtime(kit[RUNTIME], legacy=True)
     meta = json.loads(kit["release.json"])
     meta.pop("public_source_commit", None)
     if args.repair_019:
@@ -85,6 +87,8 @@ def build(args):
         version = "0.2.19"
         meta["public_source_commit"] = "882f5091959e27b248874f1ac437c8dc7c23ea48"
     else:
+        kit[RUNTIME] = args.runtime.read_bytes()
+        check_runtime(kit[RUNTIME])
         require(not git("status", "--porcelain"), "请先检查工作区改动")
         commit = git("rev-parse", "HEAD")
         version = tomllib.loads((ROOT / "apps/sugar-desktop/Cargo.toml").read_text("utf-8"))["package"]["version"]
@@ -112,7 +116,7 @@ def build(args):
         for n, data in kit.items():
             archive.writestr(NAME + "/" + n, data)
     package = out.getvalue()
-    verify(package, kit)
+    verify(package, kit, legacy=bool(args.repair_019))
     filename = f"Sugar-v{version}-win-x64.zip"
     checks = "".join(f"{digest(data)}  {n}\n" for n, data in
                      [(filename, package), (EXE, exe), (RUNTIME, kit[RUNTIME])])
@@ -127,5 +131,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kit", type=Path, help="Sugar-v0.2.18-win-x64.zip")
     parser.add_argument("output", type=Path, help="new directory")
-    parser.add_argument("--repair-019", type=Path, help="original v0.2.19 release ZIP")
+    resources = parser.add_mutually_exclusive_group(required=True)
+    resources.add_argument("--runtime", type=Path, help="audited CN runtime-data.zip")
+    resources.add_argument("--repair-019", type=Path, help="original v0.2.19 release ZIP")
     build(parser.parse_args())

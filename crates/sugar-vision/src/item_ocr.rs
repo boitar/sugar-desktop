@@ -251,7 +251,7 @@ impl<'a> ItemReader<'a> {
         provider: Option<&'a dyn OcrProvider>,
         locale: Option<&str>,
     ) -> Option<Self> {
-        (locale != Some("zh-TW")).then_some(())?;
+        (matches!(locale, Some("zh-CN") | None)).then_some(())?;
         let provider = entry_ocr::for_site(provider, OcrSite::ItemTitle)?;
         Some(Self { catalog, provider })
     }
@@ -277,6 +277,11 @@ impl<'a> ItemReader<'a> {
         };
         entry_ocr::lines(pixels, self.provider, OcrSite::EquipmentRefineButton, area)
             .is_some_and(|lines| matches!(lines.as_slice(), [line] if line.text.trim() == "提炼"))
+    }
+
+    pub(crate) fn card_or_desire(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
+        let read = title(pixels, self.provider, area)?;
+        self.lookup_card(&read)
     }
 
     pub(crate) fn desire(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
@@ -324,7 +329,7 @@ impl<'a> ItemReader<'a> {
 
     pub(crate) fn shop_card(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
         if let Some(name) = title_at(pixels, self.provider, area, true, false)
-            .and_then(|read| self.lookup_shop_card(&read))
+            .and_then(|read| self.lookup_card(&read))
         {
             return Some(name);
         }
@@ -332,10 +337,10 @@ impl<'a> ItemReader<'a> {
         let [(_, name)] = lines.as_slice() else {
             return None;
         };
-        self.lookup_shop_card(name)
+        self.lookup_card(name)
     }
 
-    fn lookup_shop_card(self, read: &str) -> Option<GoalName> {
+    fn lookup_card(self, read: &str) -> Option<GoalName> {
         let ordinary = one(&self.catalog.card, read);
         let desire = one(&self.catalog.desire, read);
         match (ordinary, desire) {
@@ -491,14 +496,15 @@ impl<'a> ItemReader<'a> {
     }
 
     fn read_mask_body(self, pixels: Pixels<'_>, area: Rect, site: OcrSite) -> Option<GoalName> {
-        let (bottom, text) = effect(pixels, self.provider, area, site)?;
+        let lines = entry_ocr::lines(pixels, self.provider, site, area)?;
+        let (bottom, text) = effect_text(&lines)?;
         let text = prose(&text);
         if let Some(name) = self.lookup_mask_body(&text) {
             return Some(name);
         }
         // A wrap can leave just the final glyph and closing bracket on their own line.
         if !text.ends_with("发动后恢") {
-            return self.reread_mask_condition(pixels, area, site, &text);
+            return self.reread_mask_condition(pixels, area, &lines, &text);
         }
         let top = bottom.ceil() as i32 + 2;
         let tail = entry_ocr::line(
@@ -519,7 +525,7 @@ impl<'a> ItemReader<'a> {
         self,
         pixels: Pixels<'_>,
         area: Rect,
-        site: OcrSite,
+        lines: &[OcrLine],
         text: &str,
     ) -> Option<GoalName> {
         if !text.contains("赋予的痛苦每有") {
@@ -527,13 +533,11 @@ impl<'a> ItemReader<'a> {
         }
         // The first OCR pass already boxed this line. Keep the row isolated and
         // give it the card's horizontal padding before running recognition again.
-        let mut lines = entry_ocr::lines(pixels, self.provider, site, area)?
-            .into_iter()
-            .filter_map(|line| {
-                let bounds = line.rect?;
-                let word = prose(&line.text);
-                (word.contains("持有的") && word.ends_with("赋予的")).then_some((word, bounds))
-            });
+        let mut lines = lines.iter().filter_map(|line| {
+            let bounds = line.rect?;
+            let word = prose(&line.text);
+            (word.contains("持有的") && word.ends_with("赋予的")).then_some((word, bounds))
+        });
         let (word, [left, top, right, bottom]) = lines.next()?;
         let y = top.floor() as i32;
         let height = bottom.ceil() as i32 - y + 1;
@@ -853,10 +857,14 @@ fn effect(
     area: Rect,
     site: OcrSite,
 ) -> Option<(f64, String)> {
-    let mut lines: Vec<([f64; 4], String)> = entry_ocr::lines(pixels, provider, site, area)?
-        .into_iter()
-        .filter_map(|OcrLine { text, rect }| Some((rect?, text)))
-        .collect();
+    effect_text(&entry_ocr::lines(pixels, provider, site, area)?)
+}
+
+fn effect_text(lines: &[OcrLine]) -> Option<(f64, String)> {
+    let mut lines = lines
+        .iter()
+        .filter_map(|line| Some((line.rect?, line.text.as_str())))
+        .collect::<Vec<_>>();
     lines.sort_by(|a, b| a.0[1].total_cmp(&b.0[1]));
     let mut output = String::new();
     let mut bottom = 0.0_f64;
@@ -1157,6 +1165,16 @@ mod tests {
             )],
             ..Default::default()
         };
+        struct RecordingReader {
+            reads: std::cell::RefCell<Vec<Rect>>,
+            provider: ReadsByCrop,
+        }
+        impl OcrProvider for RecordingReader {
+            fn recognize(&self, site: OcrSite, crop: Crop<'_>) -> Option<OcrResult> {
+                self.reads.borrow_mut().push(crop.rect());
+                self.provider.recognize(site, crop)
+            }
+        }
         for (last, expected) in [
             ("即可使伤害量+30%", Some("痛苦增伤")),
             ("即可使伤害量+3%", None),
@@ -1179,6 +1197,10 @@ mod tests {
                     }],
                 ),
             ]);
+            let provider = RecordingReader {
+                reads: Default::default(),
+                provider,
+            };
             let reader = ItemReader {
                 catalog: &catalog,
                 provider: &provider,
@@ -1190,6 +1212,7 @@ mod tests {
                     .map(GoalName::as_str),
                 expected
             );
+            assert_eq!(*provider.reads.borrow(), [area, row]);
         }
     }
 

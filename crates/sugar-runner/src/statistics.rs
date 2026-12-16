@@ -185,6 +185,7 @@ impl History {
 pub struct StatisticsSnapshot {
     pub(crate) elapsed_ms: Option<u64>,
     round_limit: u16,
+    awaiting_first_record: bool,
     active_round: Option<u64>,
     history: Arc<History>,
     draft: Option<Arc<RoundRecord>>,
@@ -275,7 +276,12 @@ impl StatisticsSnapshot {
         latest_only: bool,
         compare_offset: usize,
     ) -> StatisticsPage {
-        let latest = self.history.last_run.as_ref();
+        // Start changes the live scope immediately. Only a finished round
+        // writes the boundary to history, so the archive itself stays intact.
+        let pending = self
+            .awaiting_first_record
+            .then(|| (self.history.rounds.len(), Rollup::default()));
+        let latest = pending.as_ref().or(self.history.last_run.as_ref());
         let scope = latest.filter(|_| latest_only);
         let (rounds, history) = match scope {
             Some((start, summary)) => (&self.history.rounds[*start..], summary),
@@ -286,7 +292,12 @@ impl StatisticsSnapshot {
         let offset = offset.min(last_page);
         let completed = history.totals.result(RoundResult::Completed);
         StatisticsPage {
-            latest_run_start: latest.map(|(index, _)| self.history.rounds[*index].number),
+            latest_run_start: latest.map(|(index, _)| {
+                self.history
+                    .rounds
+                    .get(*index)
+                    .map_or(*index as u64 + 1, |row| row.number)
+            }),
             latest_only: scope.is_some(),
             elapsed_ms: self.elapsed_ms,
             round_limit: self.round_limit,
@@ -611,6 +622,7 @@ impl RunStatistics {
         StatisticsSnapshot {
             elapsed_ms: self.started.then(|| self.elapsed(now)),
             round_limit,
+            awaiting_first_record: self.started && self.first_index == self.history.rounds.len(),
             active_round: self.current.as_ref().map(|round| round.number),
             history: Arc::clone(&self.history),
             draft: self.draft.clone(),
@@ -1493,7 +1505,7 @@ mod tests {
     #[test]
     fn missing_opening_pool_records_only_after_a_verified_withdrawal() {
         let (run, _) = missing_opening_pool();
-        run.returned("开局未取得指定中立卡");
+        run.returned("开局未刷到指定中立卡");
     }
 
     #[test]
@@ -1513,7 +1525,7 @@ mod tests {
             } else {
                 run.send(page, &view, ActionTag::EscapeMenu);
             }
-            run.returned("开局未取得指定中立卡");
+            run.returned("开局未刷到指定中立卡");
         }
     }
 

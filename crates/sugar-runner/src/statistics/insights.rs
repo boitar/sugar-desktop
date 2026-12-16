@@ -71,6 +71,7 @@ pub(super) struct Totals {
     elapsed_ms: u64,
     results: BTreeMap<RoundResult, ResultTotal>,
     assessed_rounds: u64,
+    requirements_met: u64,
     near_miss_rounds: u64,
     last_near_miss: Option<usize>,
     gaps: BTreeMap<String, GapCount>,
@@ -85,6 +86,7 @@ pub(super) struct Insights {
     results: [ResultTotal; 7],
     recent: Vec<RecentRound>,
     assessed_rounds: u64,
+    requirements_met: u64,
     near_miss_rounds: u64,
     latest_near_miss: Option<NearMiss>,
     bottlenecks: Vec<Bottleneck>,
@@ -170,6 +172,7 @@ impl Totals {
         }
         round.missing_groups = Some(missing);
         self.assessed_rounds += 1;
+        self.requirements_met += u64::from(missing == 0);
         self.near_miss_rounds += u64::from(missing == 1);
         for (label, &remaining) in groups {
             let count = self.gaps.entry(label.clone()).or_default();
@@ -256,6 +259,7 @@ impl Totals {
             .map(|result| self.result(result)),
             recent,
             assessed_rounds: self.assessed_rounds,
+            requirements_met: self.requirements_met,
             near_miss_rounds: self.near_miss_rounds,
             latest_near_miss: self.last_near_miss.and_then(|index| {
                 Some(NearMiss {
@@ -412,6 +416,47 @@ mod tests {
         assert!(full["insights"]["latestNearMiss"].is_null());
         assert!(page(vec![old_record(1, "completed", Some("qualified"), 0)])
             ["insights"]["qualifiedPerHour"].is_null());
+    }
+
+    #[test]
+    fn required_save_rate_separates_preferences_and_unverified_results_from_storage() {
+        let mut empty = old_record(1, "completed", Some("discarded"), 500);
+        empty["groups"] = json!([]);
+        let mut preferred = old_record(2, "completed", Some("qualified"), 500);
+        preferred["groups"] = json!([
+            {"label":"卡牌","total":4,"remaining":4,"required":false,"requiredRemaining":0}
+        ]);
+        let mut mixed = preferred.clone();
+        mixed["number"] = json!(3);
+        mixed["requirements"] = json!({"面具 · 旅人":0});
+        mixed["groups"].as_array_mut().unwrap().push(json!({
+            "label":"旅人","total":1,"remaining":0,"required":true,"requiredRemaining":0
+        }));
+        let mut missing = mixed.clone();
+        missing["number"] = json!(4);
+        missing["storage"] = json!("kept");
+        missing["requirements"] = json!({"面具 · 旅人":1});
+        missing["groups"][1]["remaining"] = json!(1);
+        missing["groups"][1]["requiredRemaining"] = json!(1);
+        let mut unknown = old_record(5, "completed", None, 500);
+        unknown["keptUnverified"] = json!(true);
+        let manual = old_record(6, "unverified", None, 500);
+        let legacy = old_record(7, "completed", Some("qualified"), 500);
+        let rows = vec![empty, preferred, mixed, missing, unknown, manual, legacy];
+        let expected = [(0, 0), (0, 0), (1, 1), (1, 2), (1, 2), (1, 2), (1, 2)];
+        for (i, (met, assessed)) in expected.into_iter().enumerate() {
+            let p = page(rows[..=i].to_vec());
+            assert_eq!(p["insights"]["requirementsMet"], met);
+            assert_eq!(p["insights"]["assessedRounds"], assessed);
+        }
+        let p = page(rows);
+        assert_eq!(p["completedRounds"], 6);
+        assert_eq!(
+            p["storageRate"],
+            json!({"qualifiedRounds":3,"verifiedRounds":5})
+        );
+        assert!(p["insights"]["recent"][1]["missingGroups"].is_null());
+        assert_eq!(p["insights"]["recent"][2]["missingGroups"], 0);
     }
 
     #[test]

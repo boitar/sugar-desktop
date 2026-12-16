@@ -27,7 +27,7 @@ use tokio::{
 use crate::{
     Diagnosis, DiagnosticIncident, FrameDecision, FrameTiming, IncidentFrame, InputTiming,
     ObservedFrame, Observer, RouteSurveyFrame, SceneContinuity, StatisticsSnapshot, TimingEvent,
-    player_diagnostics::{IncidentObservation, IncidentTrace},
+    player_diagnostics::{IncidentObservation, IncidentTrace, recovery_input},
     route_diagnostics::RouteSurveyTrace,
     statistics::{RoundResult, RunStatistics},
     timing::TimingClock,
@@ -102,7 +102,11 @@ pub enum RunEvent {
         Option<Arc<sugar_core::route_survey_runtime::RouteDecision>>,
         Option<Arc<Diagnosis>>,
     ),
-    RouteSurveyFailed(Arc<[RouteSurveyFrame]>),
+    RouteSurveyFailed {
+        frames: Arc<[RouteSurveyFrame]>,
+        run_start_us: Option<u64>,
+        map: Option<String>,
+    },
     DiagnosticIncident(Arc<DiagnosticIncident>),
     PageObserved {
         diagnosis: Arc<Diagnosis>,
@@ -248,6 +252,7 @@ impl<D: DeviceDriver, O: Observer> Runner<D, O> {
             sequence: 0,
             reader,
             timing: None,
+            run_start_us: None,
             route_trace: None,
             player_trace: None,
         };
@@ -443,11 +448,18 @@ struct Actor<D> {
     sequence: u64,
     reader: mpsc::Sender<ObserveRequest>,
     timing: Option<TimingClock>,
+    // A new Start gets its own diagnostic export scope on this connection.
+    run_start_us: Option<u64>,
     route_trace: Option<RouteSurveyTrace>,
     player_trace: Option<IncidentTrace>,
 }
 
 impl<D: DeviceDriver> Actor<D> {
+    fn start_statistics(&mut self) {
+        self.run_start_us = self.timing.map(|clock| clock.at(Instant::now()));
+        self.statistics.start(&self.round, self.now());
+    }
+
     fn now(&self) -> u64 {
         self.now_base
             .saturating_add(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
@@ -522,9 +534,10 @@ impl<D: DeviceDriver> Actor<D> {
                     self.started = Instant::now();
                 }
                 self.state = RunState::Running;
-                self.statistics.start(&self.round, self.now());
+                self.start_statistics();
             }
             Control::Pause if self.state == RunState::Running => {
+                self.finish_incident("unknown", "userPaused");
                 self.statistics.pause(self.now());
                 self.state = RunState::Paused;
                 if let Some(trace) = &mut self.player_trace {
@@ -545,6 +558,14 @@ impl<D: DeviceDriver> Actor<D> {
                 self.emit(RunEvent::Decision(step, None, None, None));
             }
             Control::StopRun | Control::Stop => {
+                self.finish_incident(
+                    "unknown",
+                    if matches!(control, Control::StopRun) {
+                        "userStopped"
+                    } else {
+                        "disconnected"
+                    },
+                );
                 let now = self.now();
                 self.statistics.finish(
                     &self.round,
@@ -642,7 +663,7 @@ impl<D: DeviceDriver> Actor<D> {
         self.scene_continuity = SceneContinuity::default();
         self.restart_on_start = false;
         self.state = RunState::Running;
-        self.statistics.start(&self.round, self.now());
+        self.start_statistics();
         self.publish();
         let _ = reply.send(Ok(self.status.borrow().clone()));
     }
@@ -684,12 +705,20 @@ impl<D: DeviceDriver> Actor<D> {
                 }
                 Err(error) => {
                     self.emit_frame_timing(timing, "captureFailed");
+                    let reason = match error {
+                        DriverError::Transport(_) | DriverError::BackendUnavailable(_) => {
+                            "captureTransportUnavailable"
+                        }
+                        DriverError::DeadlineExceeded => "captureTimedOut",
+                        DriverError::InvalidFrame(_) => "invalidCapture",
+                        _ => "captureFailed",
+                    };
                     self.emit(RunEvent::CaptureFailed(error));
                     if !refresh_only && self.round.engine.mode() == RunMode::Formal {
                         let Some(sequence) = self.next_sequence().await else {
                             break;
                         };
-                        self.missing_frame(sequence).await;
+                        self.missing_frame(sequence, reason, None).await;
                     }
                     due = Instant::now() + Duration::from_millis(250);
                     continue;
@@ -745,7 +774,8 @@ impl<D: DeviceDriver> Actor<D> {
                         continue;
                     }
                     if self.round.engine.mode() == RunMode::Formal {
-                        self.missing_frame(sequence).await;
+                        self.missing_frame(sequence, "observationFailed", Some(image))
+                            .await;
                         due = Instant::now() + Duration::from_millis(250);
                     } else {
                         self.command(Control::Pause).await;
@@ -774,7 +804,7 @@ impl<D: DeviceDriver> Actor<D> {
                         .try_into()
                         .unwrap_or(u64::MAX),
                 });
-                self.missing_frame(sequence).await;
+                self.missing_frame(sequence, "staleFrame", None).await;
                 due = Instant::now() + MIN_FRAME_INTERVAL;
                 continue;
             }
@@ -923,7 +953,11 @@ impl<D: DeviceDriver> Actor<D> {
                     verified: self.round.route_chart().map(|chart| chart.board),
                 },
             ) {
-                self.emit(RunEvent::RouteSurveyFailed(frames));
+                self.emit(RunEvent::RouteSurveyFailed {
+                    frames,
+                    run_start_us: self.run_start_us,
+                    map: self.round.config.run_map().map(str::to_owned),
+                });
             }
             let fallback_ordinal = event_decision
                 .as_ref()
@@ -967,38 +1001,125 @@ impl<D: DeviceDriver> Actor<D> {
             return;
         };
         let season = self.round.config.run_season();
-        let incident = if let Some(evidence) = page_loop {
-            Some(trace.repeated_page_loop(
-                season,
-                evidence,
-                IncidentFrame {
-                    image: image.clone(),
-                    diagnosis: Arc::clone(diagnosis),
-                },
-            ))
-        } else {
-            trace.observe(IncidentObservation {
-                now_ms,
-                season,
-                visit: self.round.engine.visit(),
-                confirmed: self.round.engine.current_page() == Some(diagnosis.frame.page),
-                postcondition: matches!(step, EngineStep::Act(intent)
-                    if self.round.engine.pending_attempt() == Some(intent.attempt)),
+        let escaping = self.round.restarting_round_on_stall();
+        let round = self.round.goals.round();
+        let frame = diagnosis.frame;
+        let picture = || IncidentFrame {
+            image: image.clone(),
+            diagnosis: Arc::clone(diagnosis),
+        };
+        let view = IncidentObservation {
+            now_ms,
+            season,
+            visit: self.round.engine.visit(),
+            confirmed: self.round.engine.frame_confirmed(frame),
+            postcondition: matches!(step, EngineStep::Act(intent)
+                if self.round.engine.pending_attempt() == Some(intent.attempt)),
+            step,
+            image,
+            diagnosis,
+            rules,
+            fallback_ordinal,
+        };
+        let progressed = trace.progress(&view, round, escaping, self.round.common.flow.escape_seen);
+        if trace.intervening() {
+            trace.intervention_step(now_ms, step, escaping);
+            if let EngineStep::HoldForUser(reason) = step {
+                self.finish_incident(pause_outcome(*reason), &format!("{reason:?}"));
+            }
+            return;
+        }
+        if let Some(incident) = progressed {
+            self.emit_incident(incident);
+        }
+        let Some(trace) = &mut self.player_trace else {
+            return;
+        };
+        let local_recovery = escaping
+            && matches!(
                 step,
-                image,
-                diagnosis,
-                rules,
-                fallback_ordinal,
+                EngineStep::Recover(RecoveryIntent {
+                    reason: Recovery::ClearRecognition,
+                    ..
+                })
+            )
+            || matches!(step, EngineStep::Act(intent)
+            if recovery_input(intent, escaping)
+                && (escaping || trace.known_round() && (frame.page == PageId::Unknown
+                    || intent.action == ActionTag::RecoveryBack && !view.postcondition)));
+        let incident = if let Some(evidence) = page_loop {
+            Some(trace.repeated_page_loop(season, evidence, picture()))
+        } else if local_recovery {
+            Some(DiagnosticIncident {
+                key: String::new(),
+                title: "画面未推进，已尝试脱困".into(),
+                details: serde_json::json!({"kind":"localRecovery","outcome":"blocked"}),
+                frames: Vec::new(),
             })
+        } else {
+            trace.observe(view)
         };
         if let Some(mut incident) = incident {
             if let EngineStep::Recover(intent) = step
                 && let Some(ticket) = intent.ticket
             {
                 incident.details["ticket"] = serde_json::json!(ticket.0);
+            } else if let EngineStep::HoldForUser(reason @ PauseReason::QualifiedStall) = step {
+                // Keep the loop's multi-frame evidence, but report the actual decision.
+                incident.title = "本局已达标，遇到卡点已暂停保护".into();
+                incident.details["reason"] = serde_json::json!(format!("{reason:?}"));
             }
-            self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
+            if incident.details["outcome"] == "blocked" {
+                let start =
+                    trace.intervention(now_ms, round, frame, Some(picture()), None, incident);
+                trace.intervention_step(now_ms, step, escaping);
+                if let EngineStep::HoldForUser(reason) = step {
+                    self.finish_incident(pause_outcome(*reason), &format!("{reason:?}"));
+                } else if let Some(record) = start {
+                    self.emit_incident(record);
+                }
+            } else {
+                self.emit_incident(incident);
+            }
+        } else if !local_recovery {
+            // Keep the last verified business frame available when a later capture fails.
+            trace.remember(&view);
         }
+    }
+
+    fn finish_incident(&mut self, outcome: &str, reason: &str) {
+        let now = self.now();
+        if let Some(record) = self
+            .player_trace
+            .as_mut()
+            .and_then(|trace| trace.finish_episode(now, outcome, Some(reason), None))
+        {
+            self.emit_incident(record);
+        }
+    }
+
+    fn emit_incident(&self, mut incident: DiagnosticIncident) {
+        use serde_json::json;
+        let config = &self.round.config;
+        if let Some(run_start_us) = self.run_start_us {
+            incident.details["runStartUs"] = json!(run_start_us);
+        }
+        incident.details["task"] = json!({
+            "mode": format!("{:?}", config.combat.mode),
+            "season": format!("{:?}", config.run_season()),
+            "element": config.run_element(),
+            "map": config.run_map(),
+            "configuredDifficulty": format!("{:?}", config.entry.difficulty),
+            "actor": format!("{:?}", config.recipient.actor),
+        });
+        if incident.details["recoveryEpisode"] == true {
+            incident.details["goals"] = json!(self.round.goals.progress_rows().iter().map(|row| json!({
+                "category": row.category(), "name": row.label, "required": row.required,
+                "total": row.total, "remaining": row.remaining, "verified": row.remaining.is_some(),
+                "acquired": row.remaining.map(|remaining| row.total.saturating_sub(remaining)), "owned": row.owned,
+            })).collect::<Vec<_>>());
+        }
+        self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
     }
 
     fn incident_delivery(
@@ -1007,6 +1128,7 @@ impl<D: DeviceDriver> Actor<D> {
         report: DeliveryReport,
         rejection: Option<&InputRejection>,
     ) {
+        let now = self.now();
         let Some(trace) = &mut self.player_trace else {
             return;
         };
@@ -1016,23 +1138,101 @@ impl<D: DeviceDriver> Actor<D> {
                 |sequence| self.round.engine.retains_page_loop_frame(sequence),
             );
         }
-        if let Some(incident) = trace.delivery(attempt, report, rejection) {
-            self.emit(RunEvent::DiagnosticIncident(Arc::new(incident)));
+        if let Some(incident) = trace.delivery(attempt, report, rejection)
+            && let Some(picture) = incident.frames.last().cloned()
+            && let Some(record) = trace.intervention(
+                now,
+                self.round.goals.round(),
+                picture.diagnosis.frame,
+                Some(picture),
+                None,
+                incident,
+            )
+        {
+            self.emit_incident(record);
         }
     }
 
-    async fn missing_frame(&mut self, sequence: u64) {
-        let step = self.round.on_frame(
-            self.now(),
-            FrameSnapshot::unknown(sequence, None),
-            &RoundObservation::default(),
-        );
+    async fn missing_frame(
+        &mut self,
+        sequence: u64,
+        reason: &'static str,
+        captured: Option<RgbaFrame>,
+    ) {
+        let now = self.now();
+        let frame = FrameSnapshot::unknown(sequence, None);
+        let step = self
+            .round
+            .on_frame(now, frame, &RoundObservation::default());
         self.emit(RunEvent::Decision(
             step.engine.clone(),
             step.event_decision.map(Arc::new),
             step.route_decision.map(Arc::new),
             None,
         ));
+        if let Some(trace) = &mut self.player_trace {
+            let picture = || {
+                captured.map(|image| IncidentFrame {
+                    diagnosis: Arc::new(Diagnosis {
+                        frame,
+                        source_size: image.source_size(),
+                        missing: vec![reason.into()],
+                        proof: None,
+                        transition: None,
+                        input_rotation: None,
+                        ocr_available: false,
+                        evidence: None,
+                        timing: None,
+                        last_decision: None,
+                    }),
+                    image,
+                })
+            };
+            let record = match &step.engine {
+                EngineStep::Recover(RecoveryIntent {
+                    ticket: Some(ticket),
+                    reason: cause,
+                }) => trace.intervention(
+                    now,
+                    self.round.goals.round(),
+                    frame,
+                    picture(),
+                    Some(reason),
+                    DiagnosticIncident {
+                        key: String::new(),
+                        title: "无法取得有效画面，已请求自动恢复".into(),
+                        frames: Vec::new(),
+                        details: serde_json::json!({"kind":"recoveryRequested","outcome":"blocked",
+                                "ticket":ticket.0,"reason":format!("{cause:?}")}),
+                    },
+                ),
+                EngineStep::HoldForUser(cause) if pause_outcome(*cause) == "manualTakeover" => {
+                    trace
+                        .intervention(
+                            now,
+                            self.round.goals.round(),
+                            frame,
+                            picture(),
+                            Some(reason),
+                            DiagnosticIncident {
+                                key: String::new(),
+                                title: "无法取得有效画面，等待接管".into(),
+                                frames: Vec::new(),
+                                details: serde_json::json!({"kind":"pause","outcome":"blocked",
+                                "reason":format!("{cause:?}")}),
+                            },
+                        )
+                        .and_then(|_| {
+                            trace.finish_episode(now, "manualTakeover", Some(reason), None)
+                        })
+                }
+                _ => None,
+            };
+            trace.intervention_step(now, &step.engine, self.round.restarting_round_on_stall());
+            if let Some(record) = record {
+                self.emit_incident(record);
+            }
+        }
         self.publish();
         self.apply_step(step.engine, false).await;
     }
@@ -1054,8 +1254,14 @@ impl<D: DeviceDriver> Actor<D> {
         }
         match step {
             EngineStep::Act(intent) if has_live_frame => self.dispatch(intent).await,
-            EngineStep::Act(intent) => self.delivery(intent.attempt, DeliveryReport::NotSent),
-            EngineStep::HoldForUser(reason) => self.pause_for(reason).await,
+            EngineStep::Act(intent) => {
+                self.delivery(intent.attempt, DeliveryReport::NotSent);
+                self.incident_delivery(intent.attempt, DeliveryReport::NotSent, None);
+            }
+            EngineStep::HoldForUser(reason) => {
+                self.finish_incident(pause_outcome(reason), &format!("{reason:?}"));
+                self.pause_for(reason).await;
+            }
             EngineStep::Recover(recovery) => {
                 if let Some(ticket) = recovery.ticket {
                     self.recover(recovery, ticket).await;
@@ -1135,34 +1341,23 @@ impl<D: DeviceDriver> Actor<D> {
             retry_scheduled,
             handler_available: has_handler,
         });
-        if let Some(trace) = &mut self.player_trace {
-            trace.clear();
-            if interrupted.is_none() && has_handler && !success {
-                let frame = self
-                    .image
-                    .as_ref()
-                    .zip(self.diagnosis.as_ref())
-                    .filter(|(_, diagnosis)| diagnosis.frame.is_complete())
-                    .map(|(image, diagnosis)| IncidentFrame {
-                        image: image.clone(),
-                        diagnosis: Arc::clone(diagnosis),
-                    });
-                let event = IncidentTrace::recovery_failed(
-                    self.round.config.run_season(),
-                    intent.reason,
-                    retry_scheduled,
-                    frame,
-                );
-                self.emit(RunEvent::DiagnosticIncident(Arc::new(event)));
-            }
+        let now = self.now();
+        if let Some(trace) = &mut self.player_trace
+            && let Some(record) =
+                trace.host_result(now, ticket, success, closed, retry_scheduled, has_handler)
+            && (retry_scheduled || success)
+        {
+            self.emit_incident(record);
         }
         if let Some(command) = interrupted {
             self.command(command).await;
         } else if let EngineStep::HoldForUser(reason) = step {
+            self.finish_incident("manualTakeover", &format!("{reason:?}"));
             self.pause_for(reason).await;
         } else if success || retry_scheduled {
             self.publish();
         } else {
+            self.finish_incident("manualTakeover", "automaticRecoveryEnded");
             self.round.control(self.now(), EngineEvent::Pause);
             self.pause_for(PauseReason::ActionNeedsUser).await;
         }
@@ -1318,11 +1513,7 @@ impl<D: DeviceDriver> Actor<D> {
             });
         }
         self.delivery(intent.attempt, report);
-        if interruption.is_none() {
-            self.incident_delivery(intent.attempt, report, rejection.as_ref());
-        } else if let Some(trace) = &mut self.player_trace {
-            trace.clear();
-        }
+        self.incident_delivery(intent.attempt, report, rejection.as_ref());
         if let Some(command) = interruption {
             self.command(command).await;
         } else if matches!(input, PhysicalInput::Swipe { .. })
@@ -1441,6 +1632,21 @@ fn status_from(
         } else {
             None
         },
+    }
+}
+
+fn pause_outcome(reason: PauseReason) -> &'static str {
+    match reason {
+        PauseReason::User
+        | PauseReason::RunComplete
+        | PauseReason::QualifiedPlanUnavailable
+        | PauseReason::SortieComplete
+        | PauseReason::BattleComplete
+        | PauseReason::OctopusTargetFound
+        | PauseReason::QualifiedCollapse
+        | PauseReason::S3Qualified
+        | PauseReason::S5QualifiedFinalShop => "unknown",
+        _ => "manualTakeover",
     }
 }
 
@@ -1660,11 +1866,14 @@ mod tests {
             record.details["combatReason"],
             "本场游戏自律已锁定，可切换友纪出牌"
         );
+        let index = record.details["evidenceFrames"]["failure"]["index"]
+            .as_u64()
+            .unwrap() as usize;
         assert_eq!(
-            record.frames[0].image.bytes()[0],
+            record.frames[index].image.bytes()[0],
             frame.frame.sequence as u8
         );
-        assert!(Arc::ptr_eq(&record.frames[0].diagnosis, &frame));
+        assert!(Arc::ptr_eq(&record.frames[index].diagnosis, &frame));
         assert_eq!(
             frame.evidence.as_deref().unwrap()["combatReason"],
             record.details["combatReason"]
@@ -1672,7 +1881,129 @@ mod tests {
     }
 
     #[test]
+    fn actual_unknown_recovery_inputs_share_evidence_until_confirmed_play_returns() {
+        use sugar_core::{ActionSpec, Completion, LogicalPoint, MotionFingerprint};
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(ReplayDriver::new(Vec::new(), None), Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.with_player_diagnostics().actor;
+        let mut steps = Vec::new();
+        for (index, (now, page)) in [
+            (100, PageId::Event),
+            (300, PageId::Event),
+            (500, PageId::Unknown),
+            (800, PageId::Route),
+            (1000, PageId::Route),
+            (2000, PageId::Unknown),
+            (4500, PageId::Unknown),
+            (7000, PageId::Unknown),
+            (9500, PageId::Unknown),
+            (12000, PageId::Unknown),
+            (14500, PageId::Unknown),
+            (17000, PageId::Unknown),
+            (19500, PageId::Unknown),
+            (22000, PageId::Unknown),
+            (24500, PageId::Unknown),
+            (27000, PageId::Unknown),
+            (27250, PageId::Safety),
+            (27500, PageId::Safety),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sequence = index as u64 + 1;
+            let frame = if page == PageId::Unknown {
+                FrameSnapshot::unknown(sequence, Some(MotionFingerprint(9)))
+            } else {
+                FrameSnapshot::known(sequence, page)
+            };
+            let step = actor.round.engine.on_frame(now, frame, |_| {
+                if page == PageId::Event {
+                    RuleDecision::Offer(
+                        ActionSpec::input(
+                            ActionTag::EventChoice,
+                            LogicalPoint([600, 400]),
+                            Completion::Departed,
+                        )
+                        .unwrap(),
+                    )
+                } else {
+                    RuleDecision::Idle
+                }
+            });
+            actor.image =
+                Some(RgbaFrame::new(vec![sequence as u8; sugar_vision::FRAME_BYTES]).unwrap());
+            actor.diagnosis = Some(Arc::new(Diagnosis {
+                frame,
+                source_size: [1280, 720],
+                transition: None,
+                proof: None,
+                missing: Vec::new(),
+                input_rotation: Some(Rotation::Normal),
+                ocr_available: false,
+                evidence: None,
+                timing: None,
+                last_decision: None,
+            }));
+            actor.observe_incident(&step, &RoundObservation::default(), None);
+            if let EngineStep::Act(intent) = &step {
+                let report = if now == 17000 {
+                    DeliveryReport::NotSent
+                } else {
+                    DeliveryReport::Sent
+                };
+                actor
+                    .round
+                    .engine
+                    .step(now + 1, EngineEvent::Delivery(intent.attempt, report));
+                actor.incident_delivery(intent.attempt, report, None);
+                steps.push(intent.action);
+            }
+        }
+        assert_eq!(
+            steps,
+            [
+                ActionTag::EventChoice,
+                ActionTag::UnknownSafeTap,
+                ActionTag::UnknownSafeTap
+            ]
+        );
+        let reports: Vec<_> = std::iter::from_fn(|| channels.events.try_recv().ok())
+            .filter_map(|event| {
+                if let RunEvent::DiagnosticIncident(record) = event {
+                    Some(record)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let [start, finish] = reports.as_slice() else {
+            panic!("expected one incident and one update: {reports:?}")
+        };
+        assert_eq!(start.key, finish.key);
+        assert_eq!(start.details["recoveryOutcome"], "unknown");
+        assert_eq!(finish.details["recoveryOutcome"], "resumedOriginalRound");
+        assert_eq!(finish.details["recoveryAttempts"][0]["delivery"], "NotSent");
+        assert_eq!(finish.details["recoveryAttempts"][1]["delivery"], "Sent");
+        assert_eq!(
+            finish
+                .frames
+                .iter()
+                .map(|shot| shot.diagnosis.frame.sequence)
+                .collect::<Vec<_>>(),
+            [5, 12, 18]
+        );
+    }
+
+    #[test]
     fn page_loop_breaker_archives_the_frames_that_would_have_caused_a_third_return() {
+        check_loop_archive(false);
+        check_loop_archive(true);
+    }
+
+    fn check_loop_archive(protected: bool) {
         use sugar_core::{ActionSpec, Completion, LogicalPoint};
         use sugar_vision::FRAME_BYTES;
 
@@ -1736,7 +2067,14 @@ mod tests {
                     transition: None,
                     timing: None,
                 }));
-                actor.observe_incident(&step, &RoundObservation::default(), None);
+                // Round may replace the engine's recovery ticket with a protective pause.
+                let hold = EngineStep::HoldForUser(PauseReason::QualifiedStall);
+                let decision = if protected && matches!(step, EngineStep::Recover(_)) {
+                    &hold
+                } else {
+                    &step
+                };
+                actor.observe_incident(decision, &RoundObservation::default(), None);
                 match step {
                     EngineStep::Act(action) if cycle_step < 5 => {
                         delivered.push(sequence);
@@ -1764,8 +2102,14 @@ mod tests {
             panic!("breaker must publish an automatic incident");
         };
         assert_eq!(record.details["kind"], "repeatedPageLoop");
-        assert_eq!(record.details["ticket"].as_u64(), breaker_ticket);
         assert!(breaker_ticket.is_some());
+        if protected {
+            assert!(record.details["ticket"].is_null());
+            assert_eq!(record.details["reason"], "QualifiedStall");
+            assert!(record.title.contains("已达标"));
+        } else {
+            assert_eq!(record.details["ticket"].as_u64(), breaker_ticket);
+        }
         let expected = [delivered[3], delivered[4], breaker_frame.unwrap()];
         assert_eq!(
             record
@@ -1981,6 +2325,93 @@ mod tests {
             assert_eq!(channels.status.borrow().route_navigation, enabled);
             assert_eq!(channels.status.borrow().state, RunState::Running);
         }
+    }
+
+    #[tokio::test]
+    async fn z02_configured_assist_preserves_only_a_visited_farm_formation() {
+        use sugar_core::{
+            combat::{CombatConfig, Strategy, TaskMode},
+            entry::{Chapter, TeamMode},
+        };
+        let driver = ReplayDriver::new(Vec::new(), None).with_simulated_delivery([]);
+        let (runner, channels) = Runner::new(
+            TimedDriver::new(driver, Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner.actor;
+        let worker = tokio::task::spawn_blocking(move || {
+            serve_observations(runner.observer, runner.requests)
+        });
+        let start = async |actor: &mut Actor<ReplayDriver>, mode, chapter| {
+            let fresh = round();
+            let mut cfg = RunConfiguration {
+                engine: EngineConfig::default(),
+                rules: fresh.config,
+                goals: fresh.goals,
+                vision: Config::default(),
+            };
+            cfg.rules.entry.enabled = true;
+            cfg.rules.entry.chapter = chapter;
+            cfg.rules.codex.zero_chapter = chapter == Chapter::Zero;
+            cfg.set_combat(CombatConfig {
+                mode,
+                strategy: Strategy::Yuki,
+                ..Default::default()
+            })
+            .unwrap();
+            let (started, ()) = tokio::join!(
+                start_configured(&channels.control, Arc::new(cfg), Duration::from_secs(2)),
+                async {
+                    let cmd = actor.control.recv().await.unwrap();
+                    actor.command(cmd).await;
+                }
+            );
+            assert_eq!(started.unwrap().state, RunState::Running);
+        };
+        let mut view = RoundObservation::default();
+        view.entry.mode = Some(TeamMode::Normal);
+        view.entry.team_storage = Some(true);
+        let formation = |actor: &mut Actor<ReplayDriver>, seq| {
+            actor.now_base += 250;
+            actor
+                .round_frame(
+                    actor.now(),
+                    FrameSnapshot::known(seq, PageId::Formation),
+                    &view,
+                )
+                .engine
+        };
+        // 初始配置是赛季，首次启动辅助没有走过刷档入口。
+        start(&mut actor, TaskMode::Assist, Chapter::Season).await;
+        actor.command(Control::StopRun).await;
+        assert_eq!(actor.state, RunState::Idle);
+        start(&mut actor, TaskMode::Farm, Chapter::Zero).await;
+        for seq in 1..=3 {
+            assert!(matches!(formation(&mut actor, seq), EngineStep::Wait(_)));
+        }
+        actor.command(Control::Pause).await;
+        assert_eq!(actor.state, RunState::Paused);
+        actor.command(Control::Resume).await;
+        assert_eq!(actor.state, RunState::Running);
+        // 第一次返回未送达，再切一次任务也不能进入旧编队。
+        for first in [4, 11] {
+            actor.command(Control::StopRun).await;
+            assert_eq!(actor.state, RunState::Idle);
+            start(&mut actor, TaskMode::Assist, Chapter::Season).await;
+            actor.command(Control::StopRun).await;
+            start(&mut actor, TaskMode::Farm, Chapter::Season).await;
+            let back = (first..first + 7)
+                .find_map(|seq| match formation(&mut actor, seq) {
+                    EngineStep::Act(intent) => Some(intent),
+                    _ => None,
+                })
+                .expect("changed farm entry must leave the previous formation");
+            assert_eq!(back.action, ActionTag::WaypointReturn);
+            actor.delivery(back.attempt, DeliveryReport::NotSent);
+        }
+        drop(actor);
+        worker.await.unwrap();
     }
 
     #[tokio::test]
@@ -2283,6 +2714,48 @@ mod tests {
         ] {
             assert_eq!(normal[key], delayed[key]);
         }
+    }
+
+    #[tokio::test]
+    async fn missing_capture_and_failed_restart_keep_one_incident_when_the_user_disconnects() {
+        let (runner, mut channels) = Runner::new(
+            TimedDriver::new(ReplayDriver::new(Vec::new(), None), Duration::from_secs(1)),
+            NoFrames,
+            round(),
+        );
+        let mut actor = runner
+            .with_player_diagnostics()
+            .with_recovery(|_| Box::pin(async { false }))
+            .actor;
+        actor.command(Control::Start).await;
+        actor.started -= Duration::from_secs(181);
+        actor
+            .missing_frame(1, "captureTransportUnavailable", None)
+            .await;
+        assert_eq!(actor.state, RunState::Running);
+        actor.command(Control::Stop).await;
+        let reports: Vec<_> = std::iter::from_fn(|| channels.events.try_recv().ok())
+            .filter_map(|event| {
+                if let RunEvent::DiagnosticIncident(record) = event {
+                    Some(record)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let [initial, retry, stopped] = reports.as_slice() else {
+            panic!("{reports:?}")
+        };
+        assert_eq!(initial.key, retry.key);
+        assert_eq!(initial.key, stopped.key);
+        assert!(initial.frames.is_empty());
+        assert_eq!(
+            initial.details["evidenceFrames"]["failure"]["missing"],
+            "captureTransportUnavailable"
+        );
+        assert_eq!(retry.details["recoveryAttempts"][1]["retryScheduled"], true);
+        assert_eq!(stopped.details["recoveryOutcome"], "unknown");
+        assert_eq!(stopped.details["endReason"], "disconnected");
     }
 
     #[tokio::test]

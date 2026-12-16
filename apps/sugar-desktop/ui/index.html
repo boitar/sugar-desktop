@@ -257,6 +257,24 @@
             <div class="recent-foot"><p id="recent-detail"></p><span>点击查看该轮</span></div>
           </div>
         </section>
+        <section class="surface statistics-report" aria-labelledby="stability-title" id="statistics-stability" hidden>
+          <h3 id="stability-title">运行稳定性</h3>
+          <p class="plain" id="stability-scope"></p>
+          <div id="stability-results" hidden>
+            <dl class="statistics-metrics">
+              <div><dt>自动尝试处理</dt><dd id="stability-automatic"></dd></div>
+              <div><dt>恢复原局</dt><dd id="stability-resumed"></dd></div>
+              <div><dt>重新开局</dt><dd id="stability-round"></dd></div>
+              <div><dt>重启游戏后恢复</dt><dd id="stability-game"></dd></div>
+              <div><dt>需要接管</dt><dd id="stability-manual"></dd></div>
+              <div><dt>结果未核实</dt><dd id="stability-unknown"></dd></div>
+              <div><dt>异常处理耗时</dt><dd id="stability-elapsed"></dd></div>
+              <div><dt>自动恢复率</dt><dd id="stability-rate"></dd></div>
+            </dl>
+            <p class="plain" id="stability-basis"></p>
+            <p id="stability-hotspot" hidden></p>
+          </div>
+        </section>
         <section class="surface insight-grid" aria-label="时间分布与未达标原因" id="statistics-insights" hidden>
           <div>
             <h3>时间花在哪</h3>
@@ -334,6 +352,13 @@
                 <label><input type="radio" name="watchdog" value="adb_restart"><span>重启游戏</span></label>
                 <label><input type="radio" name="watchdog" value="pause"><span>暂停提醒</span></label>
               </div>
+            </div>
+            <div class="resource-row" id="protect-qualified-row">
+              <div class="resource-copy">
+                <h3><label for="protect-qualified">本局已达标时暂停保护</label></h3>
+                <p class="field-hint" id="protect-qualified-hint">拿齐必达目标后，卡住时暂停。只设优先时需全部拿齐，没设目标时照常重开。</p>
+              </div>
+              <label class="run-checkbox"><input id="protect-qualified" type="checkbox" checked aria-describedby="protect-qualified-hint">启用</label>
             </div>
             <div class="resource-row">
               <div class="resource-copy"><h3><label for="complete-rounds">何时停止</label></h3><p class="field-hint" id="rounds-hint">下次开始时生效。填 0 使用运行参数原有规则。</p></div>
@@ -440,9 +465,17 @@
       <div class="diagnostic-evidence">
         <div class="section-heading">
           <h3 id="diagnostic-case-title"></h3>
-          <button class="action primary" type="button" id="diagnostic-export">导出这次诊断</button>
+          <div class="profile-actions">
+            <button class="action" type="button" id="diagnostic-run-export" hidden>导出本次运行</button>
+            <button class="action primary" type="button" id="diagnostic-export">导出这次诊断</button>
+          </div>
         </div>
         <p id="diagnostic-case-meta" class="plain"></p>
+        <div id="diagnostic-overview" hidden>
+          <p id="diagnostic-context" class="plain"></p>
+          <p id="diagnostic-outcome" role="status"></p>
+          <ol id="diagnostic-attempts" class="plain" aria-label="尝试过的处理"></ol>
+        </div>
         <div class="diagnostic-frame">
           <p id="diagnostic-image-status" role="status"></p>
           <img id="diagnostic-image" alt="故障诊断原图" hidden>
@@ -452,6 +485,10 @@
           <span class="quiet-metadata" id="diagnostic-image-number"></span>
           <button class="action quiet" type="button" id="diagnostic-next">下一张</button>
         </div>
+        <details id="diagnostic-technical" hidden>
+          <summary>技术详情</summary>
+          <pre id="diagnostic-technical-text"></pre>
+        </details>
       </div>
     </div>
     <p id="diagnostic-export-status" class="plain" role="status" hidden>

@@ -41,6 +41,7 @@ const actionNames = {
   DismissModal: "处理确认弹窗", PopupPreference: "设置不再显示",
   SelectCard: "选择卡牌", PresetListSelect: "选择预设卡牌",
   SkipReward: "跳过奖励", RefineFreeEquipment: "提炼装备", FreeRewardConfirm: "领取免费奖励",
+  FreeEquipmentRefresh: "刷新免费装备", SimpleRewardConfirm: "确认奖励",
   FlashEffectChoose: "选择闪光效果", CopyPresetConfirm: "确认复制",
   ExtraRewardCancel: "取消额外奖励", ClinicCancel: "取消金币治疗",
   CrystalCancel: "取消水晶消费", DiceCancel: "取消重掷", DiceContinue: "继续骰子结果",
@@ -499,6 +500,14 @@ function renderDecision() {
   }
 }
 
+function sceneTitle(view) {
+  if (view?.previewSequence == null) return "当前场景";
+  if (!view.capturedAtUnixUs) return "上次画面 · 采集时间未知";
+  const captured = Math.floor(view.capturedAtUnixUs / 1000);
+  const label = Date.now() - captured >= 2000 ? "暂无新画面" : "当前场景";
+  return `${label} · ${new Date(captured).toTimeString().slice(0, 8)} 采集`;
+}
+
 function renderStatus(value) {
   snapshot = value || null;
   const state = snapshot?.state || "idle";
@@ -509,7 +518,7 @@ function renderStatus(value) {
   pill(byId("run-state"), stateName, style);
   const task = ["running", "paused"].includes(state) && snapshot?.battle ? snapshot.battle.config : battle.config();
   const draft = !previewing && !collecting && ["idle", "disconnected", "stopped"].includes(state) ? dashboard.preview() : null;
-  byId("status-title").textContent = draft ? "下次运行" : "当前场景";
+  byId("status-title").textContent = draft ? "下次运行" : sceneTitle(snapshot);
   byId("page-name").textContent = draft ? planTitle(draft.plan) : snapshot?.pageName || "等待识别";
   if (!connection) latestAction = null;
   renderDecision();
@@ -771,6 +780,7 @@ function renderPreferences(state) {
   const watchdog = ["pause", "adb_restart"].includes(preferences.watchdog)
     ? preferences.watchdog : "restart_round";
   document.querySelector(`input[name="watchdog"][value="${watchdog}"]`).checked = true;
+  byId("protect-qualified").checked = preferences.protect_qualified_on_stall !== false;
   const activeAssets = state.effective_assets && !state.asset_error;
   pill(byId("asset-status"), activeAssets ? "可用" : state.asset_error ? "校验未通过" : "尚未定位", activeAssets ? "good" : "warn");
   byId("asset-resolved").textContent = state.asset_error || "";
@@ -875,6 +885,7 @@ async function savePreferences() {
     ocr_directory: directory || null,
     ocr_hashes: hashes,
     watchdog,
+    protect_qualified_on_stall: byId("protect-qualified").checked,
     stop_basis: read("stop-basis"),
     complete_rounds: Number(rounds.value || 0),
   };
@@ -975,6 +986,15 @@ function flushParameters(report = false) {
   return byId("settings-frame").contentWindow?.flushSugarSettings?.(report) ?? true;
 }
 
+async function flushOnClose() {
+  try {
+    const editor = byId("settings-frame").contentWindow;
+    if (editor?.hasPendingSugarSettings?.()) await flushParameters();
+  } finally {
+    await invoke("settings_close_ready");
+  }
+}
+
 const refreshProfiles = bindProfiles({
   invoke, errorText, flushParameters,
   profileLoaded() {
@@ -1014,6 +1034,8 @@ window.bindBattleEntry = battle.attachEntry;
 bindPreview(invoke);
 renderStatus(null);
 if (tauri) {
+  void tauri.event?.listen("sugar://closing", flushOnClose)
+    ?.catch((error) => announce(errorText(error), true));
   changePage("console");
   void refreshPlan();
   void showLastReview(invoke);

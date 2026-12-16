@@ -109,6 +109,11 @@ impl Recognizer<'_> {
                 equipment.refresh = equipment_refresh(pixels, None);
             }
             Some(PageId::EquipmentRecipient) => {
+                // Keep the page stable. The free assignment stays pending until
+                // the buttons slide into place, even if its title is readable.
+                if result.frame.subtype == Some(0) && refine_bar_entering(pixels) {
+                    return (equipment, recipient);
+                }
                 let paid = result.frame.subtype == Some(1);
                 equipment.recipient = gear(&mut models, assets, WEAR, paid, engraving_targets);
                 recipient.selected = [0, 1, 2].map(|actor| equipment_selected(pixels, actor));
@@ -143,7 +148,7 @@ impl Recognizer<'_> {
                     self.rule_mask(pixels, "cardRecipientFreeLive", 190, true);
                 recipient.mandatory = mandatory(pixels, assets, recipient.free_ready);
                 if let Some(items) = items {
-                    if paid {
+                    if paid && config.season == Some(4) {
                         recipient.desire_title = items.desire(pixels, rect(202, 181, 198, 30));
                     }
                     recipient.card_title = items.card(pixels, rect(204, 181, 164, 30));
@@ -155,9 +160,9 @@ impl Recognizer<'_> {
                         .read("判据_卡牌", [408, 461, 207, 367])
                         .filter(|name| *name != "■")
                         .map(GoalName::from);
-                    if paid {
+                    if paid && config.season == Some(4) {
                         recipient.desire_title = desire_name(pixels, assets, models.locale);
-                    } else if config.season == Some(5) {
+                    } else if !paid && config.season == Some(5) {
                         recipient.memory_title = memory_title(pixels, assets, models.locale);
                     }
                 }
@@ -187,9 +192,11 @@ impl Recognizer<'_> {
                         // This glyph says 获得卡牌. Gear has a separate heading.
                         if let Some(items) = items {
                             let area = rect(566, 170, 198, 35);
-                            recipient.readback.notice_name = items
-                                .desire(pixels, area)
-                                .or_else(|| items.card(pixels, area));
+                            recipient.readback.notice_name = if config.season == Some(4) {
+                                items.card_or_desire(pixels, area)
+                            } else {
+                                items.card(pixels, area)
+                            };
                         } else {
                             recipient.readback.notice_name = models
                                 .read("判据_卡牌", [411, 467, 567, 737])
@@ -466,7 +473,7 @@ fn part(name: &str) -> Option<GearSlot> {
     match name {
         "武器" => Some(GearSlot::Weapon),
         "防具" => Some(GearSlot::Armor),
-        "饰品" | "飾品" => Some(GearSlot::Accessory),
+        "饰品" => Some(GearSlot::Accessory),
         _ => None,
     }
 }
@@ -475,8 +482,8 @@ fn quality(name: &str) -> Option<GearQuality> {
     match name {
         "普通" => Some(GearQuality::Common),
         "稀有" => Some(GearQuality::Rare),
-        "传说" | "傳說" => Some(GearQuality::Legendary),
-        "神话" | "神話" => Some(GearQuality::Mythic),
+        "传说" => Some(GearQuality::Legendary),
+        "神话" => Some(GearQuality::Mythic),
         _ => None,
     }
 }
@@ -734,13 +741,15 @@ fn empty_detail_rune(pixels: Pixels<'_>, area: Area) -> bool {
 }
 
 fn card_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
-    let colors = [(544, 180), (544, 250), (1151, 182), (1151, 251)]
-        .into_iter()
-        .map(|(x, y)| pixels.absolute(x, y + 160 * actor))
-        .collect::<Option<Vec<_>>>()?;
-    Some(colors.into_iter().all(|[r, g, b]| {
-        r >= 220 && g >= 180 && (100..=215).contains(&b) && r.saturating_sub(b) >= 30
-    }))
+    let matches = |dx| {
+        let mut gold = true;
+        for (x, y) in [(544, 180), (544, 250), (1151, 182), (1151, 251)] {
+            let [r, g, b] = pixels.absolute(x + dx, y + 160 * actor)?;
+            gold &= r >= 220 && g >= 180 && (100..=215).contains(&b) && r.saturating_sub(b) >= 30;
+        }
+        Some(gold)
+    };
+    Some(matches(0)? || [-1, 1].into_iter().any(|dx| matches(dx) == Some(true)))
 }
 
 // The slot icon is downscaled. A single full-size pixel can hit an outline
@@ -829,22 +838,42 @@ fn read_shop_wear(
 }
 
 fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
-    for (x, y) in [
-        (782, 147),
-        (777, 180),
-        (777, 250),
-        (778, 277),
-        (1205, 180),
-        (1205, 250),
-        (1205, 277),
-        (1202, 283),
-    ] {
-        let [r, g, b] = pixels.absolute(x, y + 160 * actor)?;
-        if r < 220 || g < 180 || b < 100 || r.saturating_sub(b) < 30 {
-            return Some(false);
+    let matches = |dx, dy| {
+        for (x, y) in [
+            (782, 147),
+            (777, 180),
+            (777, 250),
+            (778, 277),
+            (1205, 180),
+            (1205, 250),
+            (1205, 277),
+            (1202, 283),
+        ] {
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            if r < 220 || g < 180 || b < 100 || r.saturating_sub(b) < 30 {
+                return Some(false);
+            }
         }
+        Some(true)
+    };
+    if matches(0, 0)? {
+        return Some(true);
     }
-    Some(true)
+    // 所有边框点必须位于同一个偏移量上。
+    Some(
+        [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, -1),
+            (-1, 1),
+            (1, 1),
+        ]
+        .into_iter()
+        .any(|(dx, dy)| matches(dx, dy) == Some(true)),
+    )
 }
 
 fn paid_confirm(pixels: Pixels<'_>) -> Option<bool> {
@@ -856,14 +885,24 @@ fn paid_confirm(pixels: Pixels<'_>) -> Option<bool> {
     Some(hits >= 3)
 }
 
+fn refine_color(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
+    pixels
+        .absolute(x, y)
+        .is_some_and(|[r, g, b]| r > 140 && r.saturating_sub(g) > 40 && r.saturating_sub(b) > 30)
+}
+
+// The item title appears before recipients accept input. Only hold a frame
+// if the pink bar is still below its target, not if its label is unreadable.
+fn refine_bar_entering(pixels: Pixels<'_>) -> bool {
+    !refine_color(pixels, 850, 670)
+        && refine_color(pixels, 850, 710)
+        && refine_color(pixels, 865, 710)
+}
+
 fn refine_colors(pixels: Pixels<'_>) -> bool {
     [(850, 650), (850, 690), (985, 670)]
         .into_iter()
-        .all(|(x, y)| {
-            pixels.absolute(x, y).is_some_and(|[r, g, b]| {
-                r > 140 && r.saturating_sub(g) > 40 && r.saturating_sub(b) > 30
-            })
-        })
+        .all(|(x, y)| refine_color(pixels, x, y))
 }
 
 fn mandatory(pixels: Pixels<'_>, assets: &Assets, ready: Option<bool>) -> bool {
@@ -1354,5 +1393,56 @@ pub fn equipment_refresh(
             ((l + r) / 2.0 + 96.0).round() as u16,
             ((t + b) / 2.0 + 610.0).round() as u16,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FRAME_BYTES, Rotation};
+
+    #[test]
+    fn only_a_displaced_refine_button_holds_the_assignment() {
+        let mut rgba = vec![0; FRAME_BYTES];
+        let pink = [192, 73, 96];
+        for (x, y, expected) in [(850, 710, false), (865, 710, true), (850, 670, false)] {
+            let i = (y * 1280 + x) * 4;
+            rgba[i..i + 3].copy_from_slice(&pink);
+            let frame = RgbaFrame::new(rgba.clone()).unwrap();
+            assert_eq!(
+                refine_bar_entering(frame.view(Rotation::Normal, None)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn r04_selected_borders_move_as_a_group() {
+        for split in [false, true] {
+            let mut rgba = vec![0; FRAME_BYTES];
+            for (x, y) in [
+                (782, 147),
+                (777, 180),
+                (777, 250),
+                (778, 277),
+                (1205, 180),
+                (1205, 250),
+                (1205, 277),
+                (1202, 283),
+                (544, 340),
+                (544, 410),
+                (1151, 342),
+                (1151, 411),
+            ] {
+                let dx = usize::from(!split || x < 1000);
+                let dy = usize::from(y < 300);
+                let i = ((y + dy) * 1280 + x + dx) * 4;
+                rgba[i..i + 3].copy_from_slice(&[235, 200, 125]);
+            }
+            let image = RgbaFrame::new(rgba).unwrap();
+            let pixels = image.view(Rotation::Normal, None);
+            assert_eq!(equipment_selected(pixels, 0), Some(!split));
+            assert_eq!(card_selected(pixels, 1), Some(!split));
+        }
     }
 }

@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -25,6 +24,7 @@ use super::model::{RuntimeEvent, RuntimeSnapshot, epoch_us};
 use crate::platform::PlatformStore;
 
 static SNAPSHOT_INDEX: AtomicU64 = AtomicU64::new(0);
+const INCIDENT_CAPACITY: usize = 8;
 const PERF_LOG_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const RUNTIME_LOG_MAX_BYTES: u64 = 32 * 1024 * 1024;
 const LOG_NAMES: [&str; 4] = [
@@ -47,27 +47,12 @@ struct LogSnapshot {
     bytes: u64,
 }
 
-enum IncidentJob {
-    Capture {
-        evidence: Evidence,
-        saved: Option<oneshot::Sender<()>>,
-        time: u64,
-        timeline: serde_json::Value,
-        session_id: Option<String>,
-    },
-    RecoveryResult {
-        ticket: u64,
-        event: RuntimeEvent,
-    },
-}
-
-struct RecoveryCapture {
-    session_id: String,
-    ticket: u64,
-    store: Store,
-    id: String,
+struct IncidentJob {
+    evidence: Evidence,
+    saved: Option<oneshot::Sender<()>>,
     time: u64,
-    occurrence: u64,
+    timeline: serde_json::Value,
+    session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -151,7 +136,7 @@ impl EventSink {
     }
 
     pub fn with_incidents(mut self, platform: Arc<PlatformStore>) -> Self {
-        let (sender, mut receiver) = mpsc::channel::<IncidentJob>(8);
+        let (sender, mut receiver) = mpsc::channel::<IncidentJob>(INCIDENT_CAPACITY);
         let events = self.clone();
         match thread::Builder::new()
             .name("sugar-desktop-diagnostics".into())
@@ -188,7 +173,7 @@ impl EventSink {
         if let Some(session) = &self.session_id {
             timeline["sessionId"] = json!(session);
         }
-        self.queue_incident(IncidentJob::Capture {
+        self.queue_incident(IncidentJob {
             evidence,
             saved,
             time: epoch_us() / 1_000,
@@ -197,23 +182,30 @@ impl EventSink {
         });
     }
 
-    pub(super) fn archive_recovery_result(&self, ticket: u64, event: RuntimeEvent) {
-        self.queue_incident(IncidentJob::RecoveryResult {
-            ticket,
-            event: self.stamp(event),
-        });
-    }
-
     fn queue_incident(&self, job: IncidentJob) {
-        if let Some(queue) = &self.incidents
-            && queue.try_send(job).is_err()
-        {
-            self.emit(RuntimeEvent::new(
-                "error",
-                "自动诊断写入队列不可用",
-                json!({"stage": "incidentArchive"}),
-            ));
-        }
+        let Some(queue) = &self.incidents else { return };
+        let sample = job.saved.is_some();
+        // Reserve atomically. Dropping the unused permit leaves one slot for
+        // incidents, while a rejected sample follows the normal retry path.
+        let (reason, detail) = match queue.try_reserve_many(if sample { 2 } else { 1 }) {
+            Ok(mut permits) => {
+                let permit = permits.next().expect("at least one permit requested");
+                drop(permits);
+                permit.send(job);
+                return;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => ("closed", "自动诊断写入队列已关闭"),
+            Err(_) if sample && queue.capacity() > 0 => (
+                "reservedForIncident",
+                "采集样本暂未保存，队列为故障留证保留一个位置",
+            ),
+            Err(_) => ("full", "自动诊断写入队列已满，本次未保存"),
+        };
+        self.emit(RuntimeEvent::new(
+            "error",
+            detail,
+            json!({"stage": "incidentArchive", "reason":reason, "collection":sample}),
+        ));
     }
 
     pub fn emit(&self, event: RuntimeEvent) {
@@ -276,96 +268,57 @@ fn archive_incidents(
     events: &EventSink,
     receiver: &mut mpsc::Receiver<IncidentJob>,
 ) {
-    let mut pending = VecDeque::<RecoveryCapture>::new();
-    while let Some(job) = receiver.blocking_recv() {
-        let (mut notification, session_id) = match job {
-            IncidentJob::Capture {
-                evidence,
-                saved,
-                time,
-                timeline,
-                session_id,
-            } => {
-                let ticket = evidence.recovery_ticket();
-                let result = platform.preferences().and_then(|prefs| {
-                    let store = Store::new(prefs.diagnostic_path());
-                    let record = evidence
-                        .archive(&store, time, timeline)
-                        .map_err(|error| format!("{error:#}"))?;
-                    Ok((store, record))
-                });
-                let notification = match result {
-                    Ok((store, record)) => {
-                        if let Some(saved) = saved {
-                            let _ = saved.send(());
-                        }
-                        if let (Some(session), Some(ticket)) = (&session_id, ticket) {
-                            // The runner reports a result before requesting another recovery.
-                            // Reconnecting or restarting cannot leave an unbounded waiter list.
-                            pending.retain(|capture| {
-                                capture.session_id != *session || capture.ticket != ticket
-                            });
-                            if pending.len() == 8 {
-                                pending.pop_front();
-                            }
-                            pending.push_back(RecoveryCapture {
-                                session_id: session.clone(),
-                                ticket,
-                                store,
-                                id: record.id.clone(),
-                                time,
-                                occurrence: record.count,
-                            });
-                        }
-                        RuntimeEvent::new(
-                            "diagnostic",
-                            if record.is_collection() && record.count == 1 {
-                                format!("已保存采集样本 · {}", record.title)
-                            } else if record.count == 1 {
-                                format!("已自动留证 · {}", record.title)
-                            } else {
-                                format!("{} · 已出现 {} 次", record.title, record.count)
-                            },
-                            json!({"incidentId": record.id, "count": record.count}),
-                        )
-                    }
-                    Err(error) => RuntimeEvent::new(
-                        "error",
-                        format!("自动诊断保存失败 {error}"),
-                        json!({"stage": "incidentArchive"}),
-                    ),
-                };
-                (notification, session_id)
+    while let Some(IncidentJob {
+        evidence,
+        saved,
+        time,
+        timeline,
+        session_id,
+    }) = receiver.blocking_recv()
+    {
+        let resolution = match &evidence {
+            Evidence::Scene(scene) if scene.details["finishedMs"].is_u64() => {
+                super::incidents::recovery_label(&scene.details)
             }
-            IncidentJob::RecoveryResult { ticket, event } => {
-                let Some(index) = pending.iter().position(|capture| {
-                    capture.ticket == ticket
-                        && Some(capture.session_id.as_str()) == event.session_id.as_deref()
-                }) else {
+            _ => None,
+        };
+        let intermediate = matches!(&evidence, Evidence::Scene(scene)
+                    if scene.details["recoveryEpisode"] == true
+                        && scene.details["hostResultUpdate"] == true);
+        let result = platform.preferences().and_then(|prefs| {
+            let store = Store::new(prefs.diagnostic_path());
+            let record = evidence
+                .archive(&store, time, timeline)
+                .map_err(|error| format!("{error:#}"))?;
+            Ok(record)
+        });
+        let mut notification = match result {
+            Ok(record) => {
+                if let Some(saved) = saved {
+                    let _ = saved.send(());
+                }
+                if intermediate && resolution.is_none() {
                     continue;
-                };
-                let capture = pending.remove(index).expect("located recovery capture");
-                let notification = match capture.store.record_recovery_result(
-                    &capture.id,
-                    capture.time,
-                    capture.occurrence,
-                    ticket,
-                    &event,
-                ) {
-                    Ok(true) => RuntimeEvent::new(
-                        "diagnostic",
-                        format!("已补记恢复结果 · {}", event.detail),
-                        json!({"incidentId": capture.id, "recoveryOutcome": event.detail}),
-                    ),
-                    Ok(false) => continue,
-                    Err(error) => RuntimeEvent::new(
-                        "error",
-                        format!("保存诊断恢复结果失败 {error:#}"),
-                        json!({"stage": "incidentArchive"}),
-                    ),
-                };
-                (notification, event.session_id)
+                }
+                RuntimeEvent::new(
+                    "diagnostic",
+                    if let Some(label) = resolution {
+                        format!("已更新自动诊断 · {label}")
+                    } else if record.is_collection() && record.count == 1 {
+                        format!("已保存采集样本 · {}", record.title)
+                    } else if record.count == 1 {
+                        format!("已自动留证 · {}", record.title)
+                    } else {
+                        format!("{} · 已出现 {} 次", record.title, record.count)
+                    },
+                    json!({"incidentId": record.id, "count": record.count}),
+                )
             }
+            Err(error) => RuntimeEvent::new(
+                "error",
+                format!("自动诊断保存失败 {error}"),
+                json!({"stage": "incidentArchive"}),
+            ),
         };
         notification.session_id = session_id;
         events.emit(notification);
@@ -587,21 +540,12 @@ pub(super) fn save_capture(
     let saved_at = saved_at_us / 1_000;
     let png = encode_png(frame.bytes(), frame.source_size()).map_err(|error| error.to_string())?;
     let mut metadata = serde_json::to_value(&snapshot).map_err(|error| error.to_string())?;
-    let captured_at_us = snapshot
-        .frame_diagnostic
-        .as_ref()
-        .and_then(|diagnosis| diagnosis.timing.as_ref())
-        .and_then(|timing| {
-            timing
-                .session_start_unix_us
-                .checked_add(timing.capture_end_us)
-        });
+    let captured_at_us = snapshot.captured_at_unix_us;
     let stale = captured_at_us.is_none_or(|capture| capture < requested_at_us);
     let frame_age_ms = captured_at_us.map(|capture| saved_at_us.saturating_sub(capture) / 1_000);
     metadata["schemaVersion"] = 4.into();
     metadata["savedAtUnixMs"] = saved_at.into();
     metadata["requestedAtUnixUs"] = requested_at_us.into();
-    metadata["capturedAtUnixUs"] = json!(captured_at_us);
     metadata["frameAgeMs"] = json!(frame_age_ms);
     metadata["stale"] = stale.into();
     metadata["imageSha256"] = format!("{:x}", Sha256::digest(&png)).into();
@@ -652,6 +596,87 @@ mod timing_tests {
     use super::*;
     use sugar_runner::FrameTiming;
 
+    #[test]
+    fn slow_collection_writer_keeps_a_slot_for_incident_evidence() {
+        use crate::runtime::collection::Sample;
+        use sugar_runner::DiagnosticIncident;
+
+        let temp = tempfile::tempdir().unwrap();
+        let platform = PlatformStore::open(temp.path().to_owned(), vec![], None, true).unwrap();
+        let mut prefs = platform.preferences().unwrap();
+        let diagnostics = temp.path().join("samples");
+        prefs.diagnostics_directory = Some(diagnostics.clone());
+        platform.save(prefs).unwrap();
+        let mut sink = EventSink::new(temp.path().join("logs"));
+        let mut notices = sink.subscribe();
+        let incident = |key: &str, kind| {
+            Evidence::Scene(Arc::new(DiagnosticIncident {
+                key: key.to_owned(),
+                title: key.to_owned(),
+                details: json!({"kind":kind}),
+                frames: vec![],
+            }))
+        };
+        // Hold the receiver until all captures have been offered. No disk write
+        // can acknowledge a job or release capacity during this burst.
+        let (sender, mut receiver) = mpsc::channel(INCIDENT_CAPACITY);
+        sink.incidents = Some(sender);
+        let mut receipts = Vec::new();
+        let mut longest = std::time::Duration::ZERO;
+        for index in 0..INCIDENT_CAPACITY {
+            let (saved, receipt) = oneshot::channel();
+            receipts.push(receipt);
+            let sample = Sample {
+                evidence: incident(&format!("sample-{index}"), "collectionSample"),
+                saved,
+            };
+            let start = std::time::Instant::now();
+            sink.archive_sample(sample, json!({}));
+            longest = longest.max(start.elapsed());
+        }
+        let Evidence::Scene(mut fault) = incident("stall", "pause") else {
+            unreachable!()
+        };
+        Arc::make_mut(&mut fault)
+            .frames
+            .push(sugar_runner::IncidentFrame {
+                image: RgbaFrame::new(vec![140; sugar_vision::FRAME_BYTES]).unwrap(),
+                diagnosis: Arc::new(sugar_runner::Diagnosis {
+                    frame: sugar_core::FrameSnapshot::known(9, sugar_core::PageId::Event),
+                    source_size: [1280, 720],
+                    proof: None,
+                    missing: vec![],
+                    input_rotation: None,
+                    ocr_available: false,
+                    evidence: None,
+                    last_decision: None,
+                    transition: None,
+                    timing: None,
+                }),
+            });
+        sink.archive_incident(Evidence::Scene(fault), json!({"sequence": 9}));
+        sink.incidents = None;
+        archive_incidents(&platform, &sink, &mut receiver);
+        let store = Store::new(diagnostics);
+        let records = store.list().unwrap();
+        let rows = records.as_array().unwrap();
+        let saved = receipts
+            .iter_mut()
+            .filter_map(|r| r.try_recv().ok())
+            .count();
+        let faults = rows.iter().filter(|row| row["title"] == "stall").count();
+        eprintln!("stalled writer: saved={saved} faults={faults} max sample enqueue={longest:?}");
+        assert_eq!(rows.len(), INCIDENT_CAPACITY);
+        assert_eq!(faults, 1);
+        let fault = rows.iter().find(|row| row["title"] == "stall").unwrap();
+        assert!(store.preview(fault["id"].as_str().unwrap(), 0).is_ok());
+        assert_eq!(saved, INCIDENT_CAPACITY - 1);
+        assert_eq!(
+            notices.try_recv().unwrap().data["reason"],
+            "reservedForIncident"
+        );
+    }
+
     #[tokio::test]
     async fn collection_retries_the_same_scene_after_full_queue() {
         retry_collection(true).await;
@@ -681,9 +706,12 @@ mod timing_tests {
         let (queue, _reader) = mpsc::channel(1);
         if full_queue {
             queue
-                .try_send(IncidentJob::RecoveryResult {
-                    ticket: 1,
-                    event: RuntimeEvent::new("watchdog", "占满队列", json!({})),
+                .try_send(IncidentJob {
+                    evidence: Evidence::Survey(Arc::from([])),
+                    saved: None,
+                    time: 0,
+                    timeline: json!({}),
+                    session_id: None,
                 })
                 .unwrap();
             events.incidents = Some(queue);
@@ -770,9 +798,9 @@ mod timing_tests {
     }
 
     #[tokio::test]
-    async fn recovery_results_follow_the_captured_occurrence_across_sessions() {
-        use sugar_runner::DiagnosticIncident;
-
+    async fn recovery_updates_append_the_after_frame_without_recounting_the_fault() {
+        use sugar_core::{FrameSnapshot, PageId};
+        use sugar_runner::{Diagnosis, DiagnosticIncident, IncidentFrame};
         let root = tempfile::tempdir().unwrap();
         let diagnostics = root.path().join("diagnostics");
         let platform = PlatformStore::open(root.path().to_owned(), vec![], None, true).unwrap();
@@ -780,60 +808,86 @@ mod timing_tests {
         prefs.diagnostics_directory = Some(diagnostics.clone());
         platform.save(prefs).unwrap();
         let events = EventSink::new(root.path().join("logs")).with_incidents(Arc::new(platform));
-        let mut notifications = events.subscribe();
-        let first = events.clone().for_session("first".into());
-        let latest = events.clone().for_session("latest".into());
-        let unrelated = events.for_session("unrelated".into());
-        let request = || {
+        let mut notices = events.subscribe();
+        let session = events.clone().for_session("first".into());
+        let evidence = |after: bool, intermediate: bool| {
             Evidence::Scene(Arc::new(DiagnosticIncident {
-                key: "startup stall".into(),
-                title: "卡点已请求自动恢复".into(),
-                details: json!({"kind": "recoveryRequested", "ticket": 2}),
-                frames: Vec::new(),
+                key: "intervention:2".into(),
+                title: "游戏画面未推进".into(),
+                details: json!({
+                    "kind": "localRecovery", "outcome": "blocked", "recoveryEpisode": true,
+                    "hostResultUpdate": intermediate, "finishedMs": after.then_some(700),
+                    "recoveryOutcome": if after { "resumedOriginalRound" } else { "unknown" }
+                }),
+                frames: [
+                    PageId::Shop,
+                    PageId::Confirmation,
+                    PageId::Shop,
+                    PageId::Route,
+                ]
+                .into_iter()
+                .take(if after { 4 } else { 3 })
+                .enumerate()
+                .map(|(i, page)| IncidentFrame {
+                    image: RgbaFrame::new(vec![i as u8; sugar_vision::FRAME_BYTES]).unwrap(),
+                    diagnosis: Arc::new(Diagnosis {
+                        frame: FrameSnapshot::known(i as u64 + 1, page),
+                        source_size: [1280, 720],
+                        missing: Vec::new(),
+                        proof: None,
+                        transition: None,
+                        input_rotation: None,
+                        ocr_available: false,
+                        evidence: None,
+                        last_decision: None,
+                        timing: None,
+                    }),
+                })
+                .collect(),
             }))
         };
-        let finished = |detail, succeeded| {
-            RuntimeEvent::new(
-                "watchdog",
-                detail,
-                json!({"ticket": "2", "succeeded": succeeded}),
-            )
-        };
-        first.archive_incident(request(), json!({"capture": "first"}));
-        latest.archive_incident(request(), json!({"capture": "latest"}));
-        unrelated.archive_recovery_result(2, finished("wrong session", false));
-        latest.archive_recovery_result(2, finished("恢复已提交", true));
-        first.archive_recovery_result(2, finished("没有可用的自动恢复动作，已暂停", false));
-
-        let id = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            let captured = notifications.recv().await.unwrap();
-            assert_eq!(captured.session_id.as_deref(), Some("first"));
-            assert_eq!(captured.data["count"], 1);
-            let repeated = notifications.recv().await.unwrap();
-            assert_eq!(repeated.session_id.as_deref(), Some("latest"));
-            assert_eq!(repeated.data["count"], 2);
-            let newest_result = notifications.recv().await.unwrap();
-            assert_eq!(newest_result.session_id.as_deref(), Some("latest"));
-            let oldest_result = notifications.recv().await.unwrap();
-            assert_eq!(oldest_result.session_id.as_deref(), Some("first"));
-            captured.data["incidentId"].as_str().unwrap().to_owned()
-        })
-        .await
-        .unwrap();
-
-        let store = Store::new(diagnostics);
-        assert_eq!(store.list().unwrap()[0]["recoveryOutcome"], "恢复已提交");
-        let file = File::open(store.export(&id).unwrap()).unwrap();
+        session.archive_incident(evidence(false, false), json!({"capture": "before"}));
+        let initial = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let id = initial.data["incidentId"].as_str().unwrap();
+        let store = Store::new(diagnostics.clone());
+        assert_eq!(store.list().unwrap()[0]["recoveryOutcome"], "恢复结果未知");
+        assert_eq!(store.list().unwrap()[0]["imageCount"], 3);
+        session.archive_incident(evidence(false, true), json!({"capture": "retry"}));
+        session.archive_incident(evidence(true, false), json!({"capture": "after"}));
+        let final_notice = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(final_notice.data["incidentId"], id);
+        assert_eq!(final_notice.data["count"], 1);
+        assert!(notices.try_recv().is_err());
+        let rows = store.list().unwrap();
+        assert_eq!(rows[0]["recoveryOutcome"], "已恢复原局");
+        assert_eq!(rows[0]["imageCount"], 4);
+        let file = File::open(store.export(id).unwrap()).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
-        let manifest: serde_json::Value =
-            serde_json::from_reader(archive.by_name("manifest.json").unwrap()).unwrap();
-        assert_eq!(manifest["firstRecoveryResult"]["sessionId"], "first");
-        assert_eq!(manifest["firstRecoveryResult"]["data"]["succeeded"], false);
-        assert_eq!(manifest["lastRecoveryResult"]["sessionId"], "latest");
-        assert_eq!(manifest["lastRecoveryResult"]["data"]["succeeded"], true);
         let timeline: serde_json::Value =
             serde_json::from_reader(archive.by_name("timeline.json").unwrap()).unwrap();
-        assert_eq!(timeline["capture"], "first");
+        assert_eq!(timeline["capture"], "before");
+        assert_eq!(timeline["recovery"]["capture"], "after");
+        let modal: serde_json::Value =
+            serde_json::from_reader(archive.by_name("frame-02.json").unwrap()).unwrap();
+        assert_eq!(modal["pageId"], PageId::Confirmation.raw());
+        assert!(archive.by_name("frame-04.png").is_ok());
+        let other = events.for_session("second".into());
+        other.archive_incident(
+            evidence(true, false),
+            json!({"capture": "recovered without initial write"}),
+        );
+        let second = tokio::time::timeout(std::time::Duration::from_secs(5), notices.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(second.data["incidentId"], id);
+        assert_eq!(store.list().unwrap().as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]

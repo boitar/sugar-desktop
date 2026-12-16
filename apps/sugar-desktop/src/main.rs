@@ -5,7 +5,11 @@ mod platform;
 mod runtime;
 mod settings;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use platform::{DesktopPreferences, DesktopWatchdog, PlatformStore, PreferencesView};
 use runtime::{ConnectRequest, ControlRequest, IncidentStore, RuntimeManager, WatchdogPolicy};
@@ -18,6 +22,14 @@ struct DesktopState {
     settings: Arc<LocalSettings>,
     runtime: Arc<RuntimeManager>,
     offline_review: bool,
+    closing: OnceLock<tokio::sync::Notify>,
+}
+
+#[tauri::command]
+fn settings_close_ready(state: State<'_, DesktopState>) {
+    if let Some(done) = state.closing.get() {
+        done.notify_one();
+    }
 }
 
 async fn read_local<T: Send + 'static>(
@@ -175,7 +187,9 @@ async fn runtime_connect(
     request.adb_path.get_or_insert(preferences.adb_path.clone());
     let watchdog = match preferences.watchdog {
         DesktopWatchdog::Pause => WatchdogPolicy::Pause,
-        DesktopWatchdog::RestartRound => WatchdogPolicy::RestartRound,
+        DesktopWatchdog::RestartRound => WatchdogPolicy::RestartRound {
+            protect_qualified: preferences.protect_qualified_on_stall,
+        },
         DesktopWatchdog::AdbRestart => WatchdogPolicy::AdbRestart,
     };
     serialize(
@@ -205,14 +219,26 @@ async fn runtime_round_statistics(
     latest_only: Option<bool>,
     compare_offset: Option<usize>,
 ) -> Result<Value, String> {
-    Ok(state
+    let mut page = state
         .runtime
         .statistics_page(
             offset,
             latest_only.unwrap_or(false),
             compare_offset.unwrap_or_default(),
         )
-        .await)
+        .await;
+    let stability = match state.platform.preferences() {
+        Ok(preferences) => {
+            let store = IncidentStore::new(preferences.diagnostic_path());
+            read_local(move || store.stability().map_err(|error| error.to_string())).await
+        }
+        Err(error) => Err(error),
+    };
+    match stability {
+        Ok(stability) => page["stability"] = stability,
+        Err(_) => page["stabilityError"] = Value::from("暂时无法读取异常诊断。"),
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -306,6 +332,21 @@ async fn runtime_log_export(state: State<'_, DesktopState>) -> Result<Value, Str
 }
 
 #[tauri::command]
+async fn runtime_diagnostic_run_export(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<Value, String> {
+    let store = IncidentStore::new(state.platform.preferences()?.diagnostic_path());
+    read_local(move || {
+        let path = store
+            .export_run(&id)
+            .map_err(|error| format!("导出本次运行失败。{error}"))?;
+        Ok(serde_json::json!({"path": path}))
+    })
+    .await
+}
+
+#[tauri::command]
 async fn runtime_log_clear(state: State<'_, DesktopState>) -> Result<Value, String> {
     let removed = state.runtime.clear_logs().await?;
     Ok(serde_json::json!({"removedFiles": removed}))
@@ -393,6 +434,13 @@ fn main() {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
+                    if event.kind == "pause"
+                        && event.data["reason"] == "QualifiedCollapse"
+                        && let Some(window) = app_handle.get_webview_window("main")
+                    {
+                        let _ =
+                            window.request_user_attention(Some(tauri::UserAttentionType::Critical));
+                    }
                     let _ = app_handle.emit("sugar://runtime-event", event);
                 }
             });
@@ -401,6 +449,7 @@ fn main() {
                 settings: Arc::new(LocalSettings::new(data_root)),
                 runtime,
                 offline_review,
+                closing: OnceLock::new(),
             });
             Ok(())
         })
@@ -408,11 +457,27 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 let window = window.clone();
-                let state = window.state::<DesktopState>();
-                let runtime = Arc::clone(&state.runtime);
+                if window
+                    .state::<DesktopState>()
+                    .closing
+                    .set(tokio::sync::Notify::new())
+                    .is_err()
+                {
+                    return;
+                }
                 tauri::async_runtime::spawn(async move {
-                    if let Err(error) = runtime.disconnect().await {
-                        runtime.report_error(error);
+                    let state = window.state::<DesktopState>();
+                    let flush = async {
+                        if window.emit("sugar://closing", ()).is_ok() {
+                            // A failed or unresponsive editor must not trap the window.
+                            let done = state.closing.get().expect("close requested");
+                            let _ =
+                                tokio::time::timeout(Duration::from_secs(2), done.notified()).await;
+                        }
+                    };
+                    let (_, disconnected) = tokio::join!(flush, state.runtime.disconnect());
+                    if let Err(error) = disconnected {
+                        state.runtime.report_error(error);
                     }
                     let _ = window.destroy();
                 });
@@ -424,6 +489,7 @@ fn main() {
             save_desktop_preferences,
             settings_boot,
             settings_action,
+            settings_close_ready,
             battle_preview,
             battle_replay,
             runtime_list_instances,
@@ -438,6 +504,7 @@ fn main() {
             runtime_diagnostic_list,
             runtime_diagnostic_preview,
             runtime_diagnostic_export,
+            runtime_diagnostic_run_export,
             runtime_log_export,
             runtime_log_clear,
             runtime_collection_set,

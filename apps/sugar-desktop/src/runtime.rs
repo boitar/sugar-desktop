@@ -83,12 +83,30 @@ struct StartSettings {
     assets: Arc<Assets>,
     active: SugarSettings,
     limit: RunLimit,
+    formal_watchdog: Watchdog,
 }
 
 struct Display {
     snapshot: RuntimeSnapshot,
     image: Option<RgbaFrame>,
     history: diagnostics::History,
+}
+
+impl Display {
+    fn incident_timeline(&self, timing: Option<&FrameTiming>, run_start_us: Option<u64>) -> Value {
+        let run_start = self.snapshot.session_start_unix_us.zip(run_start_us);
+        let mut timeline = self.history.for_incident(timing, run_start);
+        timeline["environment"] = json!({
+            "ocrBackend": self.snapshot.ocr_backend.unwrap_or("disabled"),
+            "engineMode": self.snapshot.engine_mode,
+            "captureCadence": self.snapshot.capture_cadence,
+            "delayMultiplier": self.snapshot.delay_multiplier,
+            "resourceSha256": self.snapshot.resource_sha256,
+            "gameVersion": null,
+            "gameVersionUnavailable": "运行时未读取游戏版本",
+        });
+        timeline
+    }
 }
 
 enum Worker {
@@ -116,7 +134,10 @@ struct Prepared {
 
 enum SessionRecovery {
     Pause,
-    RestartRound(Option<RestartGame>),
+    RestartRound {
+        protect_qualified: bool,
+        fallback: Option<RestartGame>,
+    },
     RestartGame(RestartGame),
 }
 
@@ -276,16 +297,25 @@ impl RuntimeManager {
     async fn attach<D: DeviceDriver + 'static>(
         &self,
         driver: D,
-        prepared: Prepared,
+        mut prepared: Prepared,
         mode: ConnectionMode,
         source: Option<DeviceSource>,
         recovery: SessionRecovery,
     ) -> Result<Session, String> {
+        let formal_watchdog = if matches!(recovery, SessionRecovery::Pause) {
+            Watchdog::Pause
+        } else {
+            Watchdog::Recover
+        };
+        if prepared.engine.mode == RunMode::Formal {
+            prepared.engine.watchdog = formal_watchdog;
+        }
         let mut driver = TimedDriver::new(driver, DRIVER_TIMEOUT);
         let start_settings = (mode == ConnectionMode::InputEnabled).then(|| StartSettings {
             assets: prepared.observer.shared_assets(),
             active: prepared.settings.clone(),
             limit: prepared.requested_limit,
+            formal_watchdog,
         });
         let clock = TimingClock::new();
         let session_id = format!(
@@ -329,9 +359,10 @@ impl RuntimeManager {
                 "mode": mode,
                 "recoveryPolicy": match &recovery {
                     SessionRecovery::Pause => "pause",
-                    SessionRecovery::RestartRound(_) => "restartRound",
+                    SessionRecovery::RestartRound { .. } => "restartRound",
                     SessionRecovery::RestartGame(_) => "restartGame",
                 },
+                "protectQualifiedOnStall": matches!(recovery, SessionRecovery::RestartRound { protect_qualified: true, .. }),
                 "routeNavigation": !prepared.rules.disable_route_survey,
                 "appVersion": env!("CARGO_PKG_VERSION"),
                 "appCommit": option_env!("SUGAR_APP_COMMIT"),
@@ -372,8 +403,12 @@ impl RuntimeManager {
                     ..
                 } = prepared;
                 let mut round = Round::new(engine, rules, goals, 0);
-                if matches!(recovery, SessionRecovery::RestartRound(_)) {
+                if let SessionRecovery::RestartRound {
+                    protect_qualified, ..
+                } = recovery
+                {
                     round.enable_round_restart_on_stall();
+                    round.protect_qualified_on_stall = protect_qualified;
                 }
                 let (runner, channels) = Runner::new(driver, observer, round);
                 let mut runner = runner
@@ -384,7 +419,10 @@ impl RuntimeManager {
                     runner = runner.with_statistics_history(&store.snapshot());
                 }
                 if let SessionRecovery::RestartGame(restart)
-                | SessionRecovery::RestartRound(Some(restart)) = recovery
+                | SessionRecovery::RestartRound {
+                    fallback: Some(restart),
+                    ..
+                } = recovery
                 {
                     let events = events.clone();
                     runner = runner.with_formal_recovery(move |intent, closed| {
@@ -594,6 +632,7 @@ impl RuntimeManager {
             let assets = Arc::clone(&saved.assets);
             let old = saved.active.clone();
             let previous_limit = saved.limit;
+            let formal_watchdog = saved.formal_watchdog;
             // An idle connection has not validated any task, even when its
             // settings match Start. Never infer the task from the last report.
             let settings = tokio::task::spawn_blocking(move || {
@@ -601,7 +640,10 @@ impl RuntimeManager {
                     Some((local, limit)) => (local.active(&assets)?, limit),
                     None => (old, previous_limit),
                 };
-                let profile = compile_profile(&assets, &latest)?;
+                let mut profile = compile_profile(&assets, &latest)?;
+                if profile.engine.mode == RunMode::Formal {
+                    profile.engine.watchdog = formal_watchdog;
+                }
                 let config = configure_task(profile, battle, limit)?;
                 Ok::<_, String>((latest, limit, Arc::new(config)))
             })
@@ -805,9 +847,10 @@ fn restart_for(
     }
     match policy {
         WatchdogPolicy::Pause => Ok(SessionRecovery::Pause),
-        WatchdogPolicy::RestartRound => Ok(SessionRecovery::RestartRound(
-            serial.map(|serial| RestartGame::new(adb, serial)),
-        )),
+        WatchdogPolicy::RestartRound { protect_qualified } => Ok(SessionRecovery::RestartRound {
+            protect_qualified,
+            fallback: serial.map(|serial| RestartGame::new(adb, serial)),
+        }),
         WatchdogPolicy::AdbRestart => {
             let serial = serial.ok_or("所选实例没有 ADB 序列号，无法配置自动重启。")?;
             Ok(SessionRecovery::RestartGame(RestartGame::new(adb, serial)))
@@ -905,7 +948,6 @@ fn compile_profile(assets: &Assets, settings: &SugarSettings) -> Result<RunConfi
         locale: Some(compiled.locale.code().into()),
         season: compiled.effective_season.map(i64::from),
         farming_mode: true,
-        region: 0,
     };
     // The desktop recovery setting governs formal mode; the legacy toggle still applies to debug.
     if compiled.engine.mode == RunMode::Formal || compiled.engine.watchdog != Watchdog::Disabled {
@@ -1020,7 +1062,7 @@ async fn preview_only<D: DeviceDriver>(
                     .use_diagnosis(&diagnosis, Some(elapsed_ms(capture_started)));
                 display.image = Some(frame);
                 if let Some(sample) = sample {
-                    let timeline = display.history.for_incident(sample.evidence.timing());
+                    let timeline = display.history.for_incident(sample.evidence.timing(), None);
                     drop(display);
                     events.archive_sample(sample, timeline);
                 }
@@ -1125,7 +1167,7 @@ async fn monitor_runner(
                             (archive, sample)
                         };
                         if let Some(sample) = sample {
-                            let timeline = lock(&display).history.for_incident(sample.evidence.timing());
+                            let timeline = lock(&display).history.for_incident(sample.evidence.timing(), None);
                             events.archive_sample(sample, timeline);
                         }
                         if let (Some(snapshot), Some(store)) = (archive, &statistics_store) {
@@ -1145,14 +1187,23 @@ async fn monitor_runner(
                     lock(&display).history.timing(&timing);
                     events.archive_timing(timing);
                 }
-                Ok(sugar_runner::RunEvent::RouteSurveyFailed(frames)) => {
+                Ok(sugar_runner::RunEvent::RouteSurveyFailed { frames, run_start_us, map }) => {
                     let evidence = incidents::Evidence::Survey(frames);
-                    let timeline = lock(&display).history.for_incident(evidence.timing());
+                    let mut timeline = lock(&display).incident_timeline(evidence.timing(), run_start_us);
+                    timeline["runStartUs"] = json!(run_start_us);
+                    timeline["map"] = json!(map);
                     events.archive_incident(evidence, timeline);
                 }
                 Ok(sugar_runner::RunEvent::DiagnosticIncident(incident)) => {
+                    let use_recent_timing = incident.details["finishedMs"].is_u64()
+                        || incident.details["hostResultUpdate"] == true;
+                    let run_start_us = incident.details["runStartUs"].as_u64();
                     let evidence = incidents::Evidence::Scene(incident);
-                    let timeline = lock(&display).history.for_incident(evidence.timing());
+                    let timeline = lock(&display).incident_timeline(if use_recent_timing {
+                        None
+                    } else {
+                        evidence.timing()
+                    }, run_start_us);
                     events.archive_incident(evidence, timeline);
                 }
                 Ok(message) => {
@@ -1180,10 +1231,6 @@ async fn monitor_runner(
                         }
                         lock(&display).snapshot.decision = Some(decision);
                     }
-                    let recovery_ticket = match &message {
-                        sugar_runner::RunEvent::RecoveryFinished { ticket, .. } => Some(ticket.0),
-                        _ => None,
-                    };
                     if let Some(event) = RuntimeEvent::from_runner(message).map(|event| events.stamp(event)) {
                         {
                             let mut display = lock(&display);
@@ -1191,9 +1238,6 @@ async fn monitor_runner(
                                 display.snapshot.error = Some(event.detail.clone());
                             }
                             display.history.event(&event);
-                        }
-                        if let Some(ticket) = recovery_ticket {
-                            events.archive_recovery_result(ticket, event.clone());
                         }
                         events.emit(event);
                     }

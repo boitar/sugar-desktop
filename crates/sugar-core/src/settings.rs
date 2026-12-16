@@ -110,6 +110,10 @@ impl<'a> SettingsCatalog<'a> {
         })
     }
 
+    pub fn neutral_cards(&self) -> &crate::opening_neutral::NeutralCatalog {
+        &self.neutral
+    }
+
     fn primary_card(&self, values: &ControlValues) -> Result<&str> {
         self.controls[4]
             .options
@@ -551,8 +555,17 @@ impl SugarSettings {
                 run.remove(key);
             }
         }
+        let mut season = json!(self.season);
+        // Older readers reject unknown fields. Drop only the lossless pair.
+        if self.season.mask_strict == self.season.memory_strict
+            && self.season.mask_strict == (self.controls.index(19) == 1)
+            && let Some(options) = season.as_object_mut()
+        {
+            options.remove("maskStrict");
+            options.remove("memoryStrict");
+        }
         json!({"version":1,"values":self.controls.root(),"modeChoices":self.mode_choices.map(|v|v.to_string()),
-            "equipmentChoices":self.equipment,"seasonOptions":self.season,
+            "equipmentChoices":self.equipment,"seasonOptions":season,
             "eventPreferences":self.event_preferences,"eventPreferencesVersion":2,
             "eventCombat":self.event_combat,"runOptions":run,"eventRewardPriority":self.event_reward_priority})
     }

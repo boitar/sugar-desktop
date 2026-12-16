@@ -25,6 +25,7 @@ pub(crate) fn dialog_fingerprint(frame: FrameSnapshot) -> u64 {
 /// Frame sequences from the two sides of a repeated navigation loop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PageLoopEvidence {
+    pub pages: [PageId; 2],
     pub prior_sequences: [u64; 2],
     pub current_sequence: u64,
     pub fingerprints: [u64; 2],
@@ -36,6 +37,8 @@ struct Screen {
     subtype: Option<u16>,
     rotation: Option<Rotation>,
     fingerprint: u64,
+    shelf_art: Option<u64>,
+    named_shelf: bool,
 }
 
 impl Screen {
@@ -50,7 +53,7 @@ impl Screen {
             return None;
         }
         let fingerprint = frame.flags.loop_fingerprint.or_else(|| match page {
-            PageId::Shop => None,
+            PageId::Shop => frame.flags.shop_loop_art,
             PageId::Confirmation | PageId::NetworkDialog if frame.is_confirmation_dialog() => {
                 Some(dialog_fingerprint(frame))
             }
@@ -65,7 +68,19 @@ impl Screen {
             subtype: frame.subtype,
             rotation: frame.rotation,
             fingerprint,
+            shelf_art: frame.flags.shop_loop_art,
+            named_shelf: page == PageId::Shop && frame.flags.loop_fingerprint.is_some(),
         })
+    }
+
+    fn same_content(self, other: Self) -> Option<bool> {
+        if !same_page(self, other) || self.rotation != other.rotation {
+            return Some(false);
+        }
+        if self.page == PageId::Shop && self.named_shelf != other.named_shelf {
+            return self.shelf_art.zip(other.shelf_art).map(|(a, b)| a == b);
+        }
+        Some(self.fingerprint == other.fingerprint)
     }
 }
 
@@ -93,7 +108,7 @@ impl Sample {
     }
 
     fn matches(&self, other: &Self) -> bool {
-        self.screen == other.screen
+        self.screen.same_content(other.screen) == Some(true)
             && self.action == other.action
             && match (&self.input, &other.input) {
                 (InputCommand::Tap(a), InputCommand::Tap(b)) => {
@@ -118,18 +133,32 @@ impl PageLoop {
 
     pub(crate) fn observe(&mut self, frame: FrameSnapshot) {
         let Some(screen) = Screen::from_frame(frame) else {
+            // An unread shelf during a return is no evidence of a new shelf.
+            // The next dispatched action still needs a comparable fingerprint.
+            if frame.page == PageId::Shop
+                && frame.is_complete()
+                && !frame.flags.network_retry
+                && !frame.flags.blank_flash
+                && frame.flags.crystal_spend.is_none()
+                && self
+                    .sent
+                    .iter()
+                    .any(|sample| sample.screen.page == PageId::Shop)
+            {
+                return;
+            }
             *self = Self::default();
             return;
         };
         // A genuine third screen (or a different shelf/board) invalidates the pair.
         if let Some(last) = self.sent.back()
-            && screen != last.screen
+            && screen.same_content(last.screen) == Some(false)
             && let Some(other) = self
                 .sent
                 .iter()
                 .rev()
-                .find(|item| item.screen != last.screen)
-            && screen != other.screen
+                .find(|item| item.screen.same_content(last.screen) == Some(false))
+            && screen.same_content(other.screen) == Some(false)
         {
             *self = Self::default();
         }
@@ -189,9 +218,12 @@ impl PageLoop {
                 || self.sent[1].cancels_dialog())
             && self.sent[0].matches(&self.sent[2])
             && self.sent[0].matches(&self.sent[4])
+            && self.sent[2].matches(&self.sent[4])
             && self.sent[1].matches(&self.sent[3])
-            && self.sent[1].matches(&sample))
+            && self.sent[1].matches(&sample)
+            && self.sent[3].matches(&sample))
         .then(|| PageLoopEvidence {
+            pages: [self.sent[3].screen.page, self.sent[4].screen.page],
             prior_sequences: [self.sent[3].sequence, self.sent[4].sequence],
             current_sequence: sample.sequence,
             fingerprints: [
@@ -236,6 +268,54 @@ fn same_page(first: Screen, second: Screen) -> bool {
 mod tests {
     use super::*;
     use crate::{BoardFingerprint, LogicalPoint, MotionFingerprint, PageVisit, TransactionId};
+
+    #[test]
+    fn one_unread_shelf_frame_cannot_hide_a_repeated_shop_cancel() {
+        for changed_shelf in [false, true] {
+            let mut detector = PageLoop::default();
+            for visit in 0..6 {
+                let seq = visit * 2 + 1;
+                let shop = visit % 2 == 0;
+                let page = if shop {
+                    PageId::Shop
+                } else {
+                    PageId::Confirmation
+                };
+                let mut frame = FrameSnapshot::known(seq + 1, page);
+                frame.flags.loop_fingerprint = Some(if shop && changed_shelf {
+                    seq
+                } else if shop {
+                    1
+                } else {
+                    2
+                });
+                if shop {
+                    // The shelf's names and art have not loaded for this one observation.
+                    // It carries no input, and the following frame has a definite identity.
+                    detector.observe(FrameSnapshot::known(seq, page));
+                }
+                let intent = ActionIntent {
+                    attempt: AttemptId(seq),
+                    visit: PageVisit(visit),
+                    transaction: None,
+                    action: if shop {
+                        ActionTag::ShopRefresh
+                    } else {
+                        ActionTag::DismissModal
+                    },
+                    input: InputCommand::Tap(if shop {
+                        LogicalPoint([150, 674])
+                    } else {
+                        LogicalPoint([435, 514])
+                    }),
+                };
+                detector.observe(frame);
+                let result = detector.prepare(frame, 1500 * visit, &intent);
+                assert_eq!(result.is_some(), !changed_shelf && visit == 5);
+                detector.delivery(intent.attempt, DeliveryReport::Sent);
+            }
+        }
+    }
 
     #[test]
     fn a_transactional_entry_is_counted_with_a_cancel_but_not_with_a_confirm() {

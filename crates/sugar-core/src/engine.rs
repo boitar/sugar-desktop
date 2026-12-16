@@ -1,3 +1,11 @@
+//! Resolve page visits and choose at most one action per frame. Delivery,
+//! reward attribution and recovery each have one owner below.
+mod input;
+mod receipts;
+mod recovery;
+
+use receipts::ReceiptFrame;
+
 use crate::frame::FrameKey;
 use crate::page_loop::{PageLoop, PageLoopEvidence};
 use crate::reward_flow::{RewardFollowup, RewardReadback, VerifiedReward};
@@ -8,21 +16,11 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-const WATCHDOG_MS: u64 = 180_000;
 const STARTUP_WAKE_MS: u64 = 3_000;
 const STARTUP_WAKE_LIMIT: u8 = 3;
-const UNKNOWN_SAFE_POINT: LogicalPoint = LogicalPoint::new(640, 30);
-const STORY_UNKNOWN_SETTLE_MS: u64 = 3_000;
-const QUIET_GAP_MS: u64 = 3_000;
-const UNKNOWN_STAGES: [u64; 4] = [10_000, 15_000, 25_000, 35_000];
 pub(crate) const UNKNOWN_RESTART_MS: u64 = 50_000;
 /// Outer bound for releasing a touch and awaiting one host recovery report.
 pub const RECOVERY_TIMEOUT_MS: u64 = 31_000;
-const ROUND_RESTART_WINDOW_MS: u64 = 12_000;
-const RECOVERY_BACKOFF_MS: [u64; 3] = [15_000, 60_000, 180_000];
-const EXIT_WAIT_MS: u64 = 8_000;
-const RESULT_WINDOW_MS: u64 = 10_000;
-const RESULT_LIMIT: usize = 16;
 const CRYSTAL_CANCEL_WAIT_MS: u64 = 1_000;
 const CRYSTAL_PROOF_WAIT_MS: u64 = 5_000;
 
@@ -45,6 +43,8 @@ pub enum Performance {
 pub enum Watchdog {
     #[default]
     Recover,
+    /// Run ordinary business inputs and stop when a stall needs intervention.
+    Pause,
     ObserveOnly,
     Disabled,
 }
@@ -68,11 +68,15 @@ pub enum PauseReason {
     UnknownInDebug,
     StalledInDebug,
     ActionNeedsUser,
+    CodexSlotBlocked(&'static str),
     RecoveryExhausted,
+    QualifiedStall,
+    QualifiedCollapse,
     CounterExhausted,
     RunComplete,
     QualifiedPlanUnavailable,
     OctopusTargetFound,
+    S3Qualified,
     S5QualifiedFinalShop,
     BattleTakeover,
     BattleComplete,
@@ -220,109 +224,53 @@ struct Pending {
     settlement_interrupted: bool,
 }
 
-struct RewardFrame<'a> {
-    evidence: &'a RewardReadback,
-    verified: Option<(ReceiptEvidence, VerifiedReward)>,
-}
-
-impl Pending {
-    fn receipt(&self) -> Option<ReceiptEvidence> {
-        self.transaction.as_ref().map(|tx| tx.token)
-    }
-
-    fn result_can_follow(
-        &mut self,
-        frame: FrameSnapshot,
-        evidence: Option<&RewardReadback>,
-        now: u64,
-        visit: PageVisit,
-    ) -> bool {
-        use PageId::*;
-        // A banner may arrive after returning to the shelf. A new removal
-        // list, however, must not compete with the previous submission.
-        if matches!(
-            self.action,
-            ActionTag::RemovalConfirm | ActionTag::RemovalPartialConfirm
-        ) {
-            return frame.is_interrupt()
-                || matches!(frame.page, Shop | PowerNotice)
-                || frame.page == Removal && self.visit == visit;
-        }
-        if self.origin.same_screen(frame.key()) || frame.is_interrupt() {
-            return true;
-        }
-        match self.action {
-            ActionTag::PaidRewardConfirm
-                if matches!(frame.page, Safety | Route)
-                    && self
-                        .transaction
-                        .as_ref()
-                        .and_then(|tx| tx.reward.as_ref())
-                        .is_some_and(RewardFollowup::awaits_shop_mark) =>
-            {
-                // A late notice may arrive during the gate check. Never extend
-                // the deadline on repeated frames or retain the input itself.
-                self.result_until = self
-                    .result_until
-                    .min(now.saturating_add(crate::reward_flow::GATE_RECHECK_MS));
-                true
-            }
-            ActionTag::PaidRewardConfirm | ActionTag::DesireReceiptClose => {
-                matches!(frame.page, Shop | DesireReward)
-            }
-            ActionTag::ShopRefreshConfirm => frame.page == Shop,
-            ActionTag::MaskConfirm if frame.page == MaskEngraving => {
-                let wearer = evidence.and_then(|info| info.unread_equipped_mask_actor);
-                wearer.is_some()
-                    && self
-                        .transaction
-                        .as_ref()
-                        .and_then(|tx| tx.reward.as_ref())
-                        .is_some_and(|reward| reward.actor == wearer)
-            }
-            ActionTag::ClinicConfirm => matches!(frame.page, Waypoint50 | ClinicReport),
-            _ => frame.page == PowerNotice,
-        }
-    }
-
-    fn confirmed(&self, frame: FrameSnapshot) -> bool {
-        if let Some(receipt) = self.receipt() {
-            return frame.receipt == Some(receipt);
-        }
-        let key = frame.key();
-        let policy = self.action.policy();
-        if policy.interrupt == InterruptPolicy::Settlement
-            && self.settlement_interrupted
-            && frame.page == PageId::Settlement
-            && self.origin.page == PageId::Settlement
-        {
-            return true;
-        }
-        match self.completion {
-            Completion::Page(page) => frame.page == page && !self.origin.same_screen(key),
-            Completion::OneOf(pages) => {
-                pages.contains(&frame.page) && !self.origin.same_screen(key)
-            }
-            Completion::Departed => !self.origin.same_screen(key) && !frame.is_interrupt(),
-            Completion::DepartedOr(pages) => {
-                !self.origin.same_screen(key)
-                    && (!frame.is_interrupt()
-                        || pages.contains(&frame.page) && !frame.flags.network_retry)
-            }
-            Completion::BoardChanged => self.origin.board_changed(key),
-            Completion::Advanced => {
-                self.origin.board_changed(key)
-                    || !self.origin.same_screen(key) && !frame.is_interrupt()
-            }
-            Completion::Receipt | Completion::SamePage => false,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 struct RetryState {
     sends: u32,
     ready_at: u64,
+    // Switching actions needs a failed result, not just the last issued attempt.
+    fallback_ready: bool,
+}
+
+/// Read-only feedback for a single confirmed decision. The owning visit is
+/// known only after page confirmation and any previous input has been resolved.
+#[derive(Clone, Copy)]
+pub(crate) struct RuleFeedback<'a> {
+    engine: &'a Engine,
+    continued: bool,
+    pub(crate) restarting_round: bool,
+}
+
+impl RuleFeedback<'_> {
+    pub(crate) fn fast_retries_exhausted(self, tag: ActionTag) -> bool {
+        // On return from a preview the first frame may just be a brief echo.
+        // Don't press Back on that transition. The original send limit still applies.
+        self.continued
+            && self
+                .engine
+                .retries
+                .get(&(self.engine.visit, tag))
+                .is_some_and(|s| s.exhausted(tag.policy().retry))
+    }
+
+    pub(crate) fn fallback_ready(self, tag: ActionTag) -> bool {
+        self.engine
+            .retries
+            .get(&(self.engine.visit, tag))
+            .is_some_and(|s| s.fallback_ready)
+    }
+}
+
+impl RetryState {
+    fn exhausted(&self, retry: RetryPolicy) -> bool {
+        let retries = match retry {
+            RetryPolicy::Never => 0,
+            RetryPolicy::Limited(count) => count,
+            RetryPolicy::Navigation { fast_retries, .. } => fast_retries,
+        };
+        // One initial input plus the policy's retries.
+        self.sends > u32::from(retries)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -367,9 +315,19 @@ enum RecoveryAttempt {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stall {
+    Page(FrameKey),
+    Loop([PageId; 2]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RoundRestart {
     Available,
-    Escaping { until: u64 },
+    Escaping {
+        until: u64,
+        // Only a stalled page still awaiting its first escape input can be superseded.
+        stalled: Option<Stall>,
+    },
     Escalated,
 }
 
@@ -393,7 +351,6 @@ pub struct Engine {
     config: EngineConfig,
     now: u64,
     last_progress: u64,
-    last_exhausted: Option<(ActionTag, PageVisit)>,
     last_frame: Option<u64>,
     visit_counter: u64,
     attempt_counter: u64,
@@ -440,7 +397,6 @@ impl Engine {
             config,
             now: now_ms,
             last_progress: now_ms,
-            last_exhausted: None,
             last_frame: None,
             visit_counter: 0,
             attempt_counter: 0,
@@ -488,6 +444,21 @@ impl Engine {
     pub fn current_page(&self) -> Option<PageId> {
         self.current.map(|key| key.page)
     }
+    /// A new board can have the same page id before it is confirmed.
+    /// Diagnostics must not report progress from that candidate alone.
+    pub fn frame_confirmed(&self, frame: FrameSnapshot) -> bool {
+        self.last_frame == Some(frame.sequence)
+            && frame.is_complete()
+            && self.candidate.is_none()
+            && self.current.is_some_and(|key| key.same_screen(frame.key()))
+    }
+
+    pub(crate) fn confirmed_board(&self, frame: FrameSnapshot) -> Option<crate::BoardFingerprint> {
+        self.current
+            .filter(|k| k.same_screen(frame.key()))
+            .and_then(|k| k.board)
+    }
+
     pub(crate) fn in_run(&self) -> bool {
         self.in_run
     }
@@ -503,8 +474,36 @@ impl Engine {
     pub fn suspended_count(&self) -> usize {
         self.suspended.len()
     }
-    pub(crate) fn last_exhausted(&self) -> Option<(ActionTag, PageVisit)> {
-        self.last_exhausted
+
+    pub(crate) fn retire_retry(&mut self, visit: PageVisit, tag: ActionTag) {
+        self.retries.remove(&(visit, tag));
+    }
+
+    // A new dialog can reuse the previous footer and page visit. Only the
+    // generic button and its Back belong to the old prompt, never a receipt.
+    pub(crate) fn retire_modal(&mut self, visit: PageVisit, key: FrameKey) {
+        if self.visit != visit || self.current != Some(key) {
+            return;
+        }
+        self.retire_retry(visit, ActionTag::DismissModal);
+        if self.pending.as_ref().is_some_and(|p| {
+            p.visit == visit
+                && p.action == ActionTag::DismissModal
+                && p.delivery != DeliveryState::AwaitingReport
+        }) {
+            self.pending = None;
+        }
+        if self.exit_attempt.is_some_and(|(origin, _)| origin == key) {
+            self.exit_attempt = None;
+        }
+    }
+
+    pub(crate) fn feedback(&self, previous: PageVisit) -> RuleFeedback<'_> {
+        RuleFeedback {
+            engine: self,
+            continued: previous == self.visit,
+            restarting_round: self.restarting_round(),
+        }
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -532,31 +531,8 @@ impl Engine {
         engine
     }
 
-    pub(crate) fn take_released_inputs(&mut self) -> Vec<(ReceiptEvidence, PageVisit)> {
-        std::mem::take(&mut self.released_inputs)
-    }
-
-    pub(crate) fn clear_results(&mut self) {
-        for action in std::mem::take(&mut self.observing) {
-            self.expire_result(&action);
-        }
-    }
-
-    pub(crate) fn take_expired_receipts(&mut self) -> Vec<(ReceiptEvidence, PageVisit)> {
-        std::mem::take(&mut self.expired_receipts)
-    }
-
     pub fn pending_attempt(&self) -> Option<AttemptId> {
         self.pending.as_ref().map(|action| action.attempt)
-    }
-
-    pub fn expects_free_equipment(&self) -> bool {
-        self.pending.iter().chain(&self.observing).any(|p| {
-            p.action == ActionTag::FreeRewardConfirm
-                && p.origin.page == PageId::EquipmentRecipient
-                && p.delivery == DeliveryState::Sent
-                && self.now < p.result_until
-        })
     }
 
     pub(crate) fn memory_limit_confirmation_origin(&self) -> Option<PageId> {
@@ -593,35 +569,6 @@ impl Engine {
                 .chain(self.suspended.iter())
                 .chain(self.observing.iter())
                 .any(|pending| pending.attempt == id)
-    }
-
-    pub fn active_receipts(&self) -> impl Iterator<Item = ReceiptEvidence> + '_ {
-        self.suspended
-            .iter()
-            .chain(self.pending.iter())
-            .chain(self.observing.iter())
-            .filter_map(Pending::receipt)
-    }
-    pub(crate) fn receipt_owner(
-        &self,
-        transaction: TransactionId,
-    ) -> Option<(ReceiptEvidence, PageVisit)> {
-        self.pending
-            .iter()
-            .chain(self.suspended.iter())
-            .chain(self.observing.iter())
-            .find_map(|pending| {
-                let token = pending.receipt()?;
-                (token.transaction == transaction).then_some((token, pending.visit))
-            })
-    }
-
-    pub(crate) fn transaction_spent(&self, transaction: TransactionId) -> bool {
-        self.spent.contains(&transaction)
-    }
-
-    pub fn active_receipt_count(&self) -> usize {
-        self.active_receipts().count()
     }
 
     pub fn interval_ms(&self, step: &EngineStep) -> u64 {
@@ -680,33 +627,7 @@ impl Engine {
             return EngineStep::Wait(WaitReason::StaleInput);
         }
         self.now = now_ms;
-        self.frame(frame, None, rule)
-    }
-
-    /// Evaluate reward proofs only after the engine confirms the frame.
-    pub(crate) fn on_reward_frame(
-        &mut self,
-        now_ms: u64,
-        frame: FrameSnapshot,
-        evidence: &RewardReadback,
-        rule: impl FnOnce(RuleContext) -> RuleDecision,
-    ) -> (EngineStep, Option<VerifiedReward>) {
-        if now_ms < self.now {
-            return (EngineStep::Wait(WaitReason::StaleInput), None);
-        }
-        self.now = now_ms;
-        let mut readback = RewardFrame {
-            evidence,
-            verified: None,
-        };
-        let step = self.frame(frame, Some(&mut readback), rule);
-        let facts = match (&step, readback.verified) {
-            (EngineStep::Collected(token), Some((verified, facts))) if *token == verified => {
-                Some(facts)
-            }
-            _ => None,
-        };
-        (step, facts)
+        self.frame(frame, None, |context, _| rule(context))
     }
 
     pub fn step(&mut self, now_ms: u64, event: EngineEvent) -> EngineStep {
@@ -754,7 +675,7 @@ impl Engine {
         }
     }
 
-    fn hold(&mut self, reason: PauseReason) -> EngineStep {
+    pub(crate) fn hold(&mut self, reason: PauseReason) -> EngineStep {
         if self.restarting_round() {
             self.round_restart = RoundRestart::Escalated;
         }
@@ -808,112 +729,46 @@ impl Engine {
         EngineStep::Wait(WaitReason::Confirming)
     }
 
-    fn cancel(&mut self, id: TransactionId) -> EngineStep {
-        self.spent.insert(id);
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.receipt().is_some_and(|token| token.transaction == id))
-        {
-            self.pending = None;
-        }
-        self.observing
-            .retain(|p| p.receipt().is_none_or(|token| token.transaction != id));
-        self.paused
-            .map_or(EngineStep::Wait(WaitReason::Idle), EngineStep::HoldForUser)
-    }
-
-    fn delivery(&mut self, id: AttemptId, report: DeliveryReport) -> EngineStep {
-        self.page_loop.delivery(id, report);
-        if let Some(guard) = &mut self.crystal
-            && guard.cancel_attempt == Some(id)
-        {
-            guard.cancel_attempt = None;
-            if report == DeliveryReport::NotSent {
-                guard.cancels = guard.cancels.saturating_sub(1);
-            }
-            guard.blocked_before_send = report == DeliveryReport::NotSent;
-            return self.paused.map_or(
-                EngineStep::Wait(WaitReason::AwaitingEvidence),
-                EngineStep::HoldForUser,
-            );
-        }
-        if self
-            .same_page_dispatch
-            .is_some_and(|(attempt, _)| attempt == id)
-        {
-            self.same_page_dispatch = None;
-            if report != DeliveryReport::NotSent {
-                self.cool_after_input();
-            }
-            return self
-                .paused
-                .map_or(EngineStep::Wait(WaitReason::Idle), EngineStep::HoldForUser);
-        }
-        let awaiting = |p: &Pending| p.attempt == id && p.delivery == DeliveryState::AwaitingReport;
-        if report == DeliveryReport::NotSent {
-            let state = if self.pending.as_ref().is_some_and(awaiting) {
-                self.pending.take()
-            } else if let Some(i) = self.suspended.iter().position(awaiting) {
-                Some(self.suspended.remove(i))
-            } else {
-                self.observing
-                    .iter()
-                    .position(awaiting)
-                    .map(|i| self.observing.remove(i))
-            };
-            if let Some(state) = state {
-                if let Some(receipt) = state.receipt() {
-                    self.spent.remove(&receipt.transaction);
-                    self.quarantined.remove(&(state.visit, state.action));
-                }
-                if let Some(record) = self.retries.get_mut(&(state.visit, state.action)) {
-                    record.sends = record.sends.saturating_sub(1);
-                }
-            }
-        } else {
-            let pending = self
-                .pending
-                .iter_mut()
-                .chain(self.suspended.iter_mut())
-                .chain(self.observing.iter_mut())
-                .find(|p| awaiting(p));
-            if let Some(pending) = pending {
-                pending.delivery = if report == DeliveryReport::Sent {
-                    if pending.action == ActionTag::NightmareConfirm
-                        && self
-                            .retries
-                            .get(&(pending.visit, pending.action))
-                            .is_some_and(|r| r.sends == 1)
-                    {
-                        pending.nightmare_retry_at = Some(self.now.saturating_add(1200));
-                    }
-                    DeliveryState::Sent
-                } else {
-                    DeliveryState::Uncertain
-                };
-            }
-        }
-        self.paused.map_or(
-            EngineStep::Wait(WaitReason::AwaitingEvidence),
-            EngineStep::HoldForUser,
-        )
-    }
-
-    fn cool_after_input(&mut self) {
-        self.not_before_ms = self
-            .now
-            .saturating_add(500 + 100 * u64::from(self.config.delay_multiplier));
-    }
-
     fn frame(
         &mut self,
         mut frame: FrameSnapshot,
-        readback: Option<&mut RewardFrame<'_>>,
-        rule: impl FnOnce(RuleContext) -> RuleDecision,
+        readback: Option<&mut ReceiptFrame<'_>>,
+        rule: impl FnOnce(RuleContext, RuleFeedback<'_>) -> RuleDecision,
     ) -> EngineStep {
+        let previous_visit = self.visit;
+        if let Some(step) = self.prepare_frame(frame) {
+            return step;
+        }
+        if let Some(step) = self.confirm_page(&mut frame) {
+            return step;
+        }
+
+        // A delayed reward can be credited while another input is still pending.
+        // Resolve both before asking the current page what to do.
+        let evidence = readback.as_ref().map(|result| result.evidence);
+        if let Some(step) = self.settle_feedback(&mut frame, readback) {
+            return step;
+        }
+        if let Some(step) = self.advance(frame, evidence) {
+            return step;
+        }
+        if let Some(step) = self.wait_for_input(frame) {
+            return step;
+        }
+
+        let context = RuleContext {
+            frame,
+            visit: self.visit,
+            now_ms: self.now,
+            has_suspended: !self.suspended.is_empty(),
+        };
+        let decision = rule(context, self.feedback(previous_visit));
+        self.apply_decision(frame, decision)
+    }
+
+    fn prepare_frame(&mut self, frame: FrameSnapshot) -> Option<EngineStep> {
         if self.last_frame.is_some_and(|last| frame.sequence <= last) {
-            return EngineStep::Wait(WaitReason::StaleInput);
+            return Some(EngineStep::Wait(WaitReason::StaleInput));
         }
         self.last_frame = Some(frame.sequence);
         // Even a single interrupted frame cancels the early retry. Keep the NAV
@@ -930,20 +785,20 @@ impl Engine {
             p.nightmare_retry_at = None;
         }
         if let Some(reason) = self.paused {
-            return EngineStep::HoldForUser(reason);
+            return Some(EngineStep::HoldForUser(reason));
         }
         if frame.is_complete() && frame.page != PageId::Loading {
             self.startup_wake = None;
         }
         if self.task.battle_only() && frame.flags.crystal_spend.is_some() {
-            return self.hold(PauseReason::CrystalSpendGuard);
+            return Some(self.hold(PauseReason::CrystalSpendGuard));
         }
         if let Some(step) = self.guard_crystal(frame) {
             if self.recovery.is_some() {
                 self.candidate = None;
             }
             self.page_loop = PageLoop::default();
-            return step;
+            return Some(step);
         }
         if self.task == crate::combat::TaskMode::Assist {
             // The player owns navigation. Never wake, back out, or restart on
@@ -953,11 +808,11 @@ impl Engine {
             }
             if !frame.is_complete() || frame.flags.network_retry {
                 self.candidate = None;
-                return EngineStep::Wait(WaitReason::Idle);
+                return Some(EngineStep::Wait(WaitReason::Idle));
             }
         }
         if let Some(step) = self.recovering_frame(frame) {
-            return step;
+            return Some(step);
         }
         if self
             .same_page_dispatch
@@ -969,12 +824,14 @@ impl Engine {
         self.expire_results();
         if !frame.is_complete() || frame.page == PageId::Loading && self.has_actions() {
             if self.round_restart_expired() {
-                return self.recover(Recovery::Watchdog);
+                return Some(self.recover(Recovery::Watchdog));
             }
-            return self.unknown(frame);
+            return Some(self.unknown(frame));
         }
-        self.unknown_since = None;
-        self.quiet = None;
+        None
+    }
+
+    fn confirm_page(&mut self, frame: &mut FrameSnapshot) -> Option<EngineStep> {
         let key = frame.key();
         if self.current != Some(key) {
             let moving_text =
@@ -991,69 +848,64 @@ impl Engine {
             } else if self.candidate != Some(key) && !moving_text {
                 self.candidate = Some(key);
                 if self.round_restart_expired() && !frame.ends_run() {
-                    return self.recover(Recovery::Watchdog);
+                    return Some(self.recover(Recovery::Watchdog));
                 }
                 if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
                     if self.confirmed_grace {
-                        return self.watchdog(frame.flags.blank_flash);
+                        return Some(self.watchdog());
                     }
                     self.confirmed_grace = true;
                 }
-                return EngineStep::Wait(WaitReason::Confirming);
-            } else if !self.confirm(frame) {
-                return self.hold(PauseReason::CounterExhausted);
+                return Some(EngineStep::Wait(WaitReason::Confirming));
+            } else if !self.confirm(*frame) {
+                return Some(self.hold(PauseReason::CounterExhausted));
             }
         } else {
             // An intervening frame from the already-confirmed page breaks the candidate sequence.
             self.candidate = None;
         }
-        if self.round_restart_expired() {
-            return self.recover(Recovery::Watchdog);
-        }
-        let key = frame.key();
-        self.page_loop.observe(frame);
-        let evidence = readback.as_ref().map(|result| result.evidence);
-        self.verify_reward(&mut frame, readback);
-        self.discard_unrelated_results(frame, evidence);
-        if let Some(receipt) = frame.receipt
-            && let Some(index) = self
-                .observing
-                .iter()
-                .position(|p| p.receipt() == Some(receipt))
+        self.unknown_since = None;
+        self.quiet = None;
+        if self.play_resumed_before_escape(*frame) {
+            self.round_restart = RoundRestart::Available;
+        } else if frame.page == PageId::Escape
+            && let RoundRestart::Escaping { stalled, .. } = &mut self.round_restart
         {
-            self.observing.remove(index);
-            if !frame.is_confirmation_dialog() {
-                self.page_loop = PageLoop::default();
-            }
-            self.note_progress();
-            return EngineStep::Collected(receipt);
+            // A delivered menu tap can be ignored by the game. Commit to
+            // the restart only once the escape page is actually visible.
+            *stalled = None;
         }
-        if let Some(step) = self.advance(frame, evidence) {
-            return step;
+        if self.round_restart_expired() {
+            return Some(self.recover(Recovery::Watchdog));
         }
+        self.page_loop.observe(*frame);
+        None
+    }
+
+    fn wait_for_input(&mut self, frame: FrameSnapshot) -> Option<EngineStep> {
         if let Some((origin, until)) = self.exit_attempt {
-            if origin != key {
+            if origin != frame.key() {
                 self.exit_attempt = None;
             } else if self.now < until {
-                return EngineStep::Wait(WaitReason::BackoffUntil(until));
+                return Some(EngineStep::Wait(WaitReason::BackoffUntil(until)));
             } else if self.config.watchdog == Watchdog::Recover {
-                return self.recover(Recovery::Watchdog);
+                return Some(self.recover(Recovery::Watchdog));
             } else {
-                self.exit_attempt = None;
+                return Some(self.hold(PauseReason::ActionNeedsUser));
             }
         }
         if self.same_page_dispatch.is_some() {
-            return EngineStep::Wait(WaitReason::AwaitingDelivery);
+            return Some(EngineStep::Wait(WaitReason::AwaitingDelivery));
         }
         if self.now < self.not_before_ms {
-            return EngineStep::Wait(WaitReason::BackoffUntil(self.not_before_ms));
+            return Some(EngineStep::Wait(WaitReason::BackoffUntil(
+                self.not_before_ms,
+            )));
         }
-        let decision = rule(RuleContext {
-            frame,
-            visit: self.visit,
-            now_ms: self.now,
-            has_suspended: !self.suspended.is_empty(),
-        });
+        None
+    }
+
+    fn apply_decision(&mut self, frame: FrameSnapshot, decision: RuleDecision) -> EngineStep {
         // A scheduled reconnect is intentional only while the login page is still visible.
         if let RuleDecision::DeferLoginUntil(until) = decision
             && frame.page == PageId::Login
@@ -1063,39 +915,10 @@ impl Engine {
             return EngineStep::Wait(WaitReason::BackoffUntil(until));
         }
         if let RuleDecision::Hold(reason) = decision {
-            if self.config.mode == RunMode::Formal
-                && !matches!(
-                    reason,
-                    PauseReason::CrystalSpendGuard
-                        | PauseReason::CrystalSpendGuardBlocked
-                        | PauseReason::User
-                        | PauseReason::RunComplete
-                        | PauseReason::QualifiedPlanUnavailable
-                        | PauseReason::OctopusTargetFound
-                        | PauseReason::S5QualifiedFinalShop
-                        | PauseReason::BattleTakeover
-                        | PauseReason::BattleComplete
-                        | PauseReason::SortieComplete
-                )
-            {
-                return self.exit_screen(frame);
-            }
-            return self.hold(reason);
+            return self.resolve_hold(frame, reason);
         }
-        if let RuleDecision::Recover(reason) = decision {
-            if self.has_actions() {
-                return EngineStep::Wait(WaitReason::BlockedTransaction);
-            }
-            if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
-                return self.watchdog(frame.flags.blank_flash);
-            }
-            return match reason {
-                Recovery::ClearRecognition | Recovery::RecheckFrame => Self::recheck(reason),
-                Recovery::StaticUnknown => self.recover(reason),
-                Recovery::Watchdog | Recovery::RepeatedPageLoop => {
-                    EngineStep::Wait(WaitReason::Idle)
-                }
-            };
+        if matches!(decision, RuleDecision::Recover(_)) && self.has_actions() {
+            return EngineStep::Wait(WaitReason::BlockedTransaction);
         }
         if let RuleDecision::Milestone(mark) = decision
             && !frame.is_interrupt()
@@ -1105,7 +928,16 @@ impl Engine {
             self.last_progress = self.now;
         }
         if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
-            return self.watchdog(frame.flags.blank_flash);
+            return self.watchdog();
+        }
+        if let RuleDecision::Recover(reason) = decision {
+            return match reason {
+                Recovery::ClearRecognition | Recovery::RecheckFrame => Self::recheck(reason),
+                Recovery::StaticUnknown => self.recover(reason),
+                Recovery::Watchdog | Recovery::RepeatedPageLoop => {
+                    EngineStep::Wait(WaitReason::Idle)
+                }
+            };
         }
         let RuleDecision::Offer(spec) = decision else {
             return EngineStep::Wait(WaitReason::Idle);
@@ -1214,11 +1046,10 @@ impl Engine {
         let Some(evidence) = frame.flags.crystal_spend else {
             let guard = self.crystal.as_mut()?;
             guard.consecutive = 0;
+            // A disappearing charge title during the cancel tap is not a new
+            // prompt. A clear notice, however, is already a different screen.
             if frame.is_complete()
-                && !matches!(
-                    frame.page,
-                    PageId::Confirmation | PageId::NetworkDialog | PageId::Notice
-                )
+                && (!frame.is_confirmation_dialog() || self.now >= guard.retry_at)
             {
                 guard.clear_frames += 1;
                 if guard.clear_frames == 2 {
@@ -1229,20 +1060,9 @@ impl Engine {
             } else {
                 guard.clear_frames = 0;
             }
-            if frame.is_complete()
-                && guard.clear_frames == 0
-                && self.now.saturating_sub(guard.last_seen) >= CRYSTAL_PROOF_WAIT_MS
-            {
-                let reason = if guard.blocked_before_send {
-                    PauseReason::CrystalSpendGuardBlocked
-                } else {
-                    PauseReason::CrystalSpendGuard
-                };
-                return Some(self.hold(reason));
-            }
             if !frame.is_complete()
                 && self.config.mode == RunMode::Formal
-                && self.config.watchdog == Watchdog::Recover
+                && matches!(self.config.watchdog, Watchdog::Recover | Watchdog::Pause)
                 && self.now.saturating_sub(guard.last_seen) >= UNKNOWN_RESTART_MS
             {
                 self.crystal = None;
@@ -1304,834 +1124,5 @@ impl Engine {
             return Some(step);
         }
         Some(self.hold(PauseReason::CrystalSpendGuard))
-    }
-
-    fn recovery_input(&mut self, action: ActionTag, input: InputCommand) -> EngineStep {
-        let Some(attempt) = self.next_attempt() else {
-            return self.hold(PauseReason::CounterExhausted);
-        };
-        EngineStep::Act(ActionIntent {
-            attempt,
-            action,
-            input,
-            visit: self.visit,
-            transaction: None,
-        })
-    }
-
-    fn exit_screen(&mut self, frame: FrameSnapshot) -> EngineStep {
-        if self.task != crate::combat::TaskMode::Farm {
-            return self.hold(PauseReason::BattleTakeover);
-        }
-        self.exit_attempt = Some((frame.key(), self.now.saturating_add(EXIT_WAIT_MS)));
-        self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
-    }
-
-    fn verify_reward(&mut self, frame: &mut FrameSnapshot, readback: Option<&mut RewardFrame<'_>>) {
-        let explicit = frame.receipt.take();
-        if frame.flags.network_retry {
-            return;
-        }
-        let mut matches = Vec::new();
-        for (pending, released) in self
-            .pending
-            .iter_mut()
-            .map(|pending| (pending, false))
-            .chain(self.observing.iter_mut().map(|pending| (pending, true)))
-        {
-            if frame.sequence <= pending.origin_sequence
-                || pending.delivery == DeliveryState::AwaitingReport
-                || self.now >= pending.result_until
-            {
-                continue;
-            }
-            let Some(transaction) = pending.transaction.as_mut() else {
-                continue;
-            };
-            if explicit.is_some_and(|token| token != transaction.token)
-                || explicit.is_none() && transaction.inference_conflicted
-            {
-                continue;
-            }
-            let verified = if let Some(reward) = transaction.reward.as_mut() {
-                readback.as_ref().and_then(|view| {
-                    let credit = reward.verify(
-                        *frame,
-                        pending.origin,
-                        view.evidence,
-                        released,
-                        pending.delivery == DeliveryState::Sent,
-                    )?;
-                    Some(Some(VerifiedReward {
-                        facts: if credit {
-                            reward.verified_facts(view.evidence)
-                        } else {
-                            Vec::new()
-                        },
-                        actor: reward.actor,
-                        desire_target: (frame.page == PageId::DesireReward)
-                            .then(|| reward.paid_desire_target.clone())
-                            .flatten(),
-                    }))
-                })
-            } else {
-                (explicit == Some(transaction.token)).then_some(None)
-            };
-            if let Some(facts) = verified {
-                matches.push((transaction.token, facts));
-            }
-        }
-        if matches.len() > 1 {
-            // This result cannot distinguish the candidate actions. Expiration of one
-            // candidate must not make the same on-screen receipt attributable to another.
-            let owners = self.pending.iter_mut().chain(self.observing.iter_mut());
-            for transaction in owners.filter_map(|pending| pending.transaction.as_mut()) {
-                if matches.iter().any(|(token, _)| *token == transaction.token) {
-                    transaction.inference_conflicted = true;
-                }
-            }
-        } else if let Some((token, facts)) = matches.pop() {
-            frame.receipt = Some(token);
-            if let Some(facts) = facts
-                && let Some(readback) = readback
-            {
-                readback.verified = Some((token, facts));
-            }
-        }
-    }
-
-    fn advance(
-        &mut self,
-        frame: FrameSnapshot,
-        evidence: Option<&RewardReadback>,
-    ) -> Option<EngineStep> {
-        let key = frame.key();
-        if is_settlement_interrupt(frame.page) && !frame.flags.network_retry {
-            for pending in self.pending.iter_mut().chain(self.suspended.iter_mut()) {
-                if pending.action.policy().interrupt == InterruptPolicy::Settlement
-                    && pending.origin.page == PageId::Settlement
-                {
-                    pending.settlement_interrupted = true;
-                }
-            }
-        }
-        loop {
-            if self.pending.is_none()
-                && self
-                    .suspended
-                    .last()
-                    .is_some_and(|p| !frame.is_interrupt() || p.origin.same_screen(key))
-            {
-                self.pending = self.suspended.pop();
-                if let Some(pending) = &mut self.pending {
-                    pending.deadline.resume(self.now);
-                }
-            }
-            let mut pending = self.pending.take()?;
-            if pending.confirmed(frame) {
-                if let Some(step) = self.complete(pending, frame) {
-                    return Some(step);
-                }
-                continue;
-            }
-            let changed = !pending.origin.same_screen(key);
-            let policy = pending.action.policy();
-            let changed_board = pending.origin.board_changed(key);
-            if pending.transaction.is_some()
-                && (changed || changed_board || pending.deadline.elapsed(self.now))
-            {
-                let on_origin = !changed && !changed_board;
-                if on_origin
-                    && (pending.action == ActionTag::DesireReceiptClose
-                        || pending.action == ActionTag::FreeRewardConfirm
-                            && pending.delivery == DeliveryState::Sent)
-                {
-                    let sends = self.retries[&(pending.visit, pending.action)].sends;
-                    if matches!(policy.retry, RetryPolicy::Limited(limit) if sends > u32::from(limit))
-                    {
-                        self.last_exhausted = Some((pending.action, pending.visit));
-                    }
-                    self.observe_result(pending);
-                    return Some(EngineStep::Wait(WaitReason::Idle));
-                }
-                if pending.result_can_follow(frame, evidence, self.now, self.visit) {
-                    self.release_input(pending, on_origin);
-                } else {
-                    self.expire_result(&pending);
-                }
-                if changed_board && !changed {
-                    if !self.allocate_visit() {
-                        return Some(self.hold(PauseReason::CounterExhausted));
-                    }
-                    if !frame.is_interrupt() {
-                        self.business = Some((key, self.visit));
-                    }
-                }
-                if on_origin {
-                    return Some(Self::recheck(Recovery::RecheckFrame));
-                }
-                continue;
-            }
-            if changed && frame.is_interrupt() {
-                if policy.interrupt == InterruptPolicy::RetireOnPreview
-                    && frame.page == PageId::CardDetail
-                    && matches!(pending.origin.page, PageId::FlashList | PageId::CopyList)
-                    && matches!(frame.subtype, None | Some(2))
-                {
-                    continue;
-                }
-                pending.deadline.freeze(self.now);
-                self.suspended.push(pending);
-                return None;
-            }
-            // A highlight change completes a boss selection, not a sent confirmation.
-            // Wait for the destination or the original deadline before selecting again.
-            let confirming_boss = pending.action == ActionTag::BossSelect
-                && matches!(pending.completion, Completion::OneOf(_))
-                && pending.delivery == DeliveryState::Sent
-                && !pending.deadline.elapsed(self.now);
-            let changed_board = policy.lock_instance && changed_board && !confirming_boss;
-            if (changed || changed_board) && pending.transaction.is_none() {
-                if changed_board {
-                    if !self.allocate_visit() {
-                        return Some(self.hold(PauseReason::CounterExhausted));
-                    }
-                    if !frame.is_interrupt() {
-                        self.business = Some((key, self.visit));
-                    }
-                }
-                continue;
-            }
-            if !pending.deadline.elapsed(self.now)
-                && pending.nightmare_retry_at.is_none_or(|at| self.now < at)
-            {
-                let waiting = if pending.delivery == DeliveryState::AwaitingReport {
-                    WaitReason::AwaitingDelivery
-                } else {
-                    WaitReason::AwaitingEvidence
-                };
-                self.pending = Some(pending);
-                if self.watchdog_due(self.last_progress, frame.flags.blank_flash) {
-                    return Some(self.watchdog(frame.flags.blank_flash));
-                }
-                return Some(EngineStep::Wait(waiting));
-            }
-            let ledger = self
-                .retries
-                .entry((pending.visit, pending.action))
-                .or_default();
-            let uncertain = pending.delivery != DeliveryState::Sent;
-            if pending.action == ActionTag::CloseInterrupt
-                && matches!(policy.retry,RetryPolicy::Limited(limit) if ledger.sends > u32::from(limit))
-                && self.config.watchdog == Watchdog::Recover
-            {
-                return Some(self.watchdog(false));
-            }
-            match policy.retry {
-                RetryPolicy::Navigation {
-                    fast_retries,
-                    backoff_ms,
-                } if ledger.sends > u32::from(fast_retries) => {
-                    ledger.ready_at = self.now.saturating_add(backoff_ms);
-                }
-                // Repeat only after rechecking the same notice or result button.
-                RetryPolicy::Limited(limit)
-                    if uncertain
-                        && !matches!(
-                            pending.action,
-                            ActionTag::CloseNotice | ActionTag::ExplorationResultContinue
-                        ) =>
-                {
-                    ledger.sends = u32::from(limit) + 1;
-                    return Some(Self::recheck(Recovery::RecheckFrame));
-                }
-                _ => {}
-            }
-            if matches!(
-                pending.action,
-                ActionTag::FreeRewardConfirm | ActionTag::StoryContinue
-            ) && matches!(policy.retry,RetryPolicy::Limited(count) if ledger.sends > u32::from(count))
-            {
-                self.last_exhausted = Some((pending.action, pending.visit));
-            }
-            if self.config.mode == RunMode::Debug {
-                let exhausted = match policy.retry {
-                    RetryPolicy::Never => true,
-                    RetryPolicy::Limited(count) => ledger.sends > u32::from(count),
-                    RetryPolicy::Navigation { fast_retries, .. } => {
-                        ledger.sends > u32::from(fast_retries)
-                    }
-                };
-                if exhausted {
-                    return Some(self.hold(PauseReason::ActionNeedsUser));
-                }
-            }
-        }
-    }
-
-    fn release_input(&mut self, pending: Pending, still_on_origin: bool) {
-        if let Some(receipt) = pending.receipt() {
-            // The treasury rule limits retries per visible chest.
-            if pending.action != ActionTag::TreasuryPickup {
-                self.quarantined.insert((pending.visit, pending.action));
-            }
-            if still_on_origin {
-                self.released_inputs.push((receipt, pending.visit));
-            }
-            self.observe_result(pending);
-        }
-    }
-
-    fn observe_result(&mut self, pending: Pending) {
-        if self.observing.len() == RESULT_LIMIT {
-            let oldest = self.observing.remove(0);
-            self.expire_result(&oldest);
-        }
-        self.observing.push(pending);
-    }
-
-    fn expire_result(&mut self, pending: &Pending) {
-        if let Some(receipt) = pending.receipt() {
-            self.expired_receipts.push((receipt, pending.visit));
-        }
-    }
-
-    fn discard_unrelated_results(
-        &mut self,
-        frame: FrameSnapshot,
-        evidence: Option<&RewardReadback>,
-    ) {
-        for index in (0..self.observing.len()).rev() {
-            let action = &mut self.observing[index];
-            if action.receipt() != frame.receipt
-                && !action.result_can_follow(frame, evidence, self.now, self.visit)
-            {
-                let pending = self.observing.remove(index);
-                self.expire_result(&pending);
-            }
-        }
-    }
-
-    fn expire_results(&mut self) {
-        for index in (0..self.observing.len()).rev() {
-            if self.now >= self.observing[index].result_until {
-                let pending = self.observing.remove(index);
-                self.expire_result(&pending);
-            }
-        }
-    }
-
-    fn complete(&mut self, pending: Pending, frame: FrameSnapshot) -> Option<EngineStep> {
-        let policy = pending.action.policy();
-        let board_changed = policy.lock_instance && pending.origin.board_changed(frame.key());
-        if board_changed && !self.allocate_visit() {
-            return Some(self.hold(PauseReason::CounterExhausted));
-        }
-        if board_changed && !frame.is_interrupt() {
-            self.business = Some((frame.key(), self.visit));
-        }
-        // A settlement returning after a linked interrupt can run its continuation again on page 23.
-        if policy.interrupt == InterruptPolicy::Settlement && pending.settlement_interrupted {
-            self.retries.remove(&(pending.visit, pending.action));
-        }
-        if let Some(receipt) = pending.receipt() {
-            self.note_progress();
-            return Some(EngineStep::Collected(receipt));
-        }
-        if board_changed {
-            self.note_progress();
-        }
-        None
-    }
-
-    fn propose(&mut self, frame: FrameSnapshot, spec: ActionSpec) -> EngineStep {
-        let policy = spec.policy();
-        if spec.tag == ActionTag::UnknownSafeTap {
-            return EngineStep::Wait(WaitReason::BlockedTransaction);
-        }
-        if policy.interrupt == InterruptPolicy::Dismiss && !policy.dismiss_on.contains(&frame.page)
-            || policy.interrupt == InterruptPolicy::Settlement && frame.page != PageId::Settlement
-        {
-            return EngineStep::Wait(WaitReason::Idle);
-        }
-        if self.has_actions()
-            && !(frame.is_interrupt() && policy.interrupt == InterruptPolicy::Dismiss)
-        {
-            return EngineStep::Wait(WaitReason::BlockedTransaction);
-        }
-        if spec.transaction.is_some_and(|id| self.spent.contains(&id)) {
-            return EngineStep::Wait(WaitReason::Idle);
-        }
-        if spec.transaction.is_some() && self.quarantined.contains(&(self.visit, spec.tag)) {
-            return self.exit_screen(frame);
-        }
-        if spec.completion == Completion::SamePage {
-            let Some(attempt) = self.next_attempt() else {
-                return self.hold(PauseReason::CounterExhausted);
-            };
-            self.same_page_dispatch = Some((attempt, self.now.saturating_add(policy.timeout_ms)));
-            return EngineStep::Act(ActionIntent {
-                attempt,
-                action: spec.tag,
-                input: spec.input,
-                visit: self.visit,
-                transaction: None,
-            });
-        }
-        let state = self
-            .retries
-            .get(&(self.visit, spec.tag))
-            .copied()
-            .unwrap_or_default();
-        // A checked hide box alone cannot prove the confirm button is still active.
-        if spec.tag == ActionTag::NightmareConfirm
-            && state.sends > 0
-            && !frame.flags.nightmare_retry_ready
-        {
-            return EngineStep::Wait(WaitReason::Idle);
-        }
-        if self.now < state.ready_at {
-            return EngineStep::Wait(WaitReason::BackoffUntil(state.ready_at));
-        }
-        let allowed = match policy.retry {
-            RetryPolicy::Never => state.sends == 0 || spec.transaction.is_some(),
-            RetryPolicy::Limited(count) => state.sends <= u32::from(count),
-            RetryPolicy::Navigation { fast_retries, .. } => {
-                self.config.mode == RunMode::Formal || state.sends <= u32::from(fast_retries)
-            }
-        };
-        if !allowed {
-            if spec.tag == ActionTag::DesireReturn {
-                // Let the offer rule refresh or skip on the next observation of this visit.
-                self.last_exhausted = Some((spec.tag, self.visit));
-            }
-            // The current frame has passed the gateway again after the last tap's deadline.
-            // Use the existing single Back and bounded exit check, never replay a purchase.
-            if matches!(
-                spec.tag,
-                ActionTag::CloseNotice
-                    | ActionTag::DesireReceiptClose
-                    | ActionTag::ExplorationResultContinue
-                    | ActionTag::BossSelect
-            ) {
-                return if self.config.watchdog == Watchdog::Recover {
-                    self.exit_screen(frame)
-                } else {
-                    self.hold(PauseReason::ActionNeedsUser)
-                };
-            }
-            return EngineStep::Wait(WaitReason::Idle);
-        }
-        let Some(attempt) = self.next_attempt() else {
-            return self.hold(PauseReason::CounterExhausted);
-        };
-        if matches!(
-            spec.tag,
-            ActionTag::FreeRewardConfirm | ActionTag::DesireReceiptClose
-        ) {
-            // Only one observation can own the same claim or receipt after a retry.
-            self.observing
-                .retain(|p| p.visit != self.visit || p.action != spec.tag);
-        }
-        let transaction = spec.transaction.map(|id| {
-            self.spent.insert(id);
-            ActiveTransaction {
-                token: ReceiptEvidence {
-                    transaction: id,
-                    action: spec.tag,
-                },
-                reward: spec.reward,
-                inference_conflicted: false,
-            }
-        });
-        self.retries
-            .entry((self.visit, spec.tag))
-            .or_default()
-            .sends = state.sends.saturating_add(1);
-        let intent = ActionIntent {
-            attempt,
-            action: spec.tag,
-            input: spec.input.clone(),
-            visit: self.visit,
-            transaction: spec.transaction,
-        };
-        self.pending = Some(Pending {
-            action: spec.tag,
-            completion: spec.completion,
-            origin: frame.key(),
-            visit: self.visit,
-            attempt,
-            origin_sequence: frame.sequence,
-            delivery: DeliveryState::AwaitingReport,
-            deadline: Deadline::Running(self.now.saturating_add(policy.timeout_ms)),
-            nightmare_retry_at: None,
-            transaction,
-            result_until: self.now.saturating_add(RESULT_WINDOW_MS),
-            settlement_interrupted: false,
-        });
-        EngineStep::Act(intent)
-    }
-
-    fn has_actions(&self) -> bool {
-        self.pending.is_some() || self.same_page_dispatch.is_some() || !self.suspended.is_empty()
-    }
-
-    fn unknown(&mut self, frame: FrameSnapshot) -> EngineStep {
-        self.candidate = None;
-        let since = *self.unknown_since.get_or_insert(self.now);
-        if self.task != crate::combat::TaskMode::Farm {
-            // No wake-up tap, Escape or ADB fallback inside an unverified sortie.
-            return if self.now.saturating_sub(since) >= 18_000 {
-                self.hold(PauseReason::BattleTakeover)
-            } else {
-                EngineStep::Wait(WaitReason::Unknown)
-            };
-        }
-        // A flash selection can lead straight to an unclassified results overlay.
-        // Its expired, non-transactional input must not own the unknown-screen recovery.
-        if frame.page == PageId::Unknown
-            && self.pending.as_ref().is_some_and(|p| {
-                p.action == ActionTag::FlashEffectChoose
-                    && p.transaction.is_none()
-                    && p.delivery != DeliveryState::AwaitingReport
-                    && p.deadline.elapsed(self.now)
-            })
-        {
-            self.pending = None;
-        }
-        if self.pending.as_ref().is_some_and(|p| {
-            // Event equipment can fade through Loading before settlement.
-            // Keep the direct transition eligible until the first confirmed
-            // page or the existing receipt deadline. Loading alone pays nothing.
-            let fitting = p.action == ActionTag::FreeRewardConfirm
-                && p.origin.page == PageId::EquipmentRecipient
-                && p.delivery == DeliveryState::Sent
-                && self.now < p.result_until;
-            p.transaction.is_some() && p.deadline.elapsed(self.now) && !fitting
-        }) && let Some(pending) = self.pending.take()
-        {
-            self.release_input(pending, true);
-        }
-        if self.config.mode == RunMode::Formal
-            && self.config.watchdog == Watchdog::Recover
-            && frame.page == PageId::Unknown
-            && frame.motion.is_some()
-            && self.now.saturating_sub(since) >= UNKNOWN_RESTART_MS
-        {
-            return self.recover(Recovery::StaticUnknown);
-        }
-        let in_battle = self.current.is_some_and(|key| key.page == PageId::Battle);
-        if self.watchdog_due(
-            if in_battle { since } else { self.last_progress },
-            frame.flags.blank_flash,
-        ) {
-            return self.watchdog(frame.flags.blank_flash);
-        }
-        if self.config.mode == RunMode::Debug
-            && !in_battle
-            && !frame.flags.blank_flash
-            && self.now.saturating_sub(since) >= 6000
-            && !self.has_actions()
-        {
-            return self.hold(PauseReason::UnknownInDebug);
-        }
-        if self.config.mode == RunMode::Debug
-            || frame.page != PageId::Unknown
-            || frame.flags.overlay_incomplete
-            || frame.flags.network_retry
-            || frame.flags.blank_flash
-        {
-            self.quiet = None;
-            return EngineStep::Wait(WaitReason::Unknown);
-        }
-        if frame.flags.route_survey_exit
-            && self
-                .current
-                .is_some_and(|key| key.page == PageId::ExpandedMap)
-            && !self.has_actions()
-        {
-            return self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back);
-        }
-        let Some(sample) = frame.motion else {
-            self.quiet = None;
-            return EngineStep::Wait(WaitReason::Unknown);
-        };
-        if frame.quality == FrameQuality::Unknown
-            && !self.has_actions()
-            && let Some(wake) = self.startup_wake
-            && self.now >= wake.at_ms
-        {
-            // A refused or swallowed tap doesn't reveal the home controls. Wait for
-            // a fresh frame before retrying, with a separate startup-only budget.
-            self.startup_wake = (wake.remaining > 1).then(|| StartupWake {
-                at_ms: self.now.saturating_add(STARTUP_WAKE_MS),
-                remaining: wake.remaining - 1,
-            });
-            return self.recovery_input(
-                ActionTag::UnknownSafeTap,
-                InputCommand::Tap(UNKNOWN_SAFE_POINT),
-            );
-        }
-        let follows_story = self.current.is_some_and(FrameKey::story_arrow)
-            && self
-                .retries
-                .get(&(self.visit, ActionTag::StoryContinue))
-                .is_some_and(|retry| retry.sends > 0);
-        let story_can_release = follows_story
-            && self.same_page_dispatch.is_none()
-            && self.suspended.is_empty()
-            && self.pending.as_ref().is_none_or(|pending| {
-                matches!(
-                    pending.action,
-                    ActionTag::StoryContinue | ActionTag::StorySafeTap
-                ) && pending.transaction.is_none()
-                    && pending.delivery == DeliveryState::Sent
-                    && pending.deadline.elapsed(self.now)
-            });
-        if self
-            .quiet
-            .is_none_or(|q| q.sample != sample || self.now.saturating_sub(q.last) > QUIET_GAP_MS)
-        {
-            self.quiet = Some(QuietScreen {
-                sample,
-                since: self.now,
-                last: self.now,
-                stage: UnknownStage::Clear,
-            });
-            return EngineStep::Wait(WaitReason::Unknown);
-        }
-        let Some(quiet) = &mut self.quiet else {
-            unreachable!()
-        };
-        quiet.last = self.now;
-        if story_can_release
-            && frame.quality == FrameQuality::Unknown
-            && self.story_unknown_tapped != Some(self.visit)
-            && self.now.saturating_sub(quiet.since) >= STORY_UNKNOWN_SETTLE_MS
-        {
-            self.story_unknown_tapped = Some(self.visit);
-            self.pending = None;
-            quiet.stage = UnknownStage::Back;
-            return self.recovery_input(
-                ActionTag::UnknownSafeTap,
-                InputCommand::Tap(UNKNOWN_SAFE_POINT),
-            );
-        }
-        if self.now.saturating_sub(quiet.since) < UNKNOWN_STAGES[quiet.stage.index()] {
-            return EngineStep::Wait(WaitReason::Unknown);
-        }
-        match quiet.stage {
-            UnknownStage::Clear => {
-                quiet.stage = UnknownStage::FirstTap;
-                Self::recheck(Recovery::ClearRecognition)
-            }
-            UnknownStage::FirstTap | UnknownStage::SecondTap => {
-                quiet.stage = if matches!(quiet.stage, UnknownStage::FirstTap) {
-                    UnknownStage::SecondTap
-                } else {
-                    UnknownStage::Back
-                };
-                if !self.in_run || self.has_actions() || follows_story {
-                    return EngineStep::Wait(WaitReason::Unknown);
-                }
-                self.recovery_input(
-                    ActionTag::UnknownSafeTap,
-                    InputCommand::Tap(UNKNOWN_SAFE_POINT),
-                )
-            }
-            UnknownStage::Back => {
-                quiet.stage = UnknownStage::Finished;
-                if self.in_run && !self.has_actions() {
-                    self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
-                } else {
-                    EngineStep::Wait(WaitReason::Unknown)
-                }
-            }
-            UnknownStage::Finished => EngineStep::Wait(WaitReason::Unknown),
-        }
-    }
-
-    fn watchdog_due(&self, since: u64, blank_flash: bool) -> bool {
-        (self.config.watchdog == Watchdog::Recover
-            || self.config.mode == RunMode::Debug && blank_flash)
-            && self.now.saturating_sub(since) >= WATCHDOG_MS
-    }
-
-    fn watchdog(&mut self, _blank_flash: bool) -> EngineStep {
-        if self.config.mode == RunMode::Debug {
-            return self.hold(PauseReason::StalledInDebug);
-        }
-        self.recover(Recovery::Watchdog)
-    }
-
-    fn recheck(reason: Recovery) -> EngineStep {
-        EngineStep::Recover(RecoveryIntent {
-            reason,
-            ticket: None,
-        })
-    }
-
-    fn recover(&mut self, reason: Recovery) -> EngineStep {
-        if self.task != crate::combat::TaskMode::Farm {
-            return self.hold(PauseReason::BattleTakeover);
-        }
-        if self.restarting_round() {
-            self.round_restart = RoundRestart::Escalated;
-        }
-        self.page_loop = PageLoop::default();
-        if self.config.mode == RunMode::Formal
-            && reason == Recovery::Watchdog
-            && let Some(page) = self.business_page().filter(|page| *page != PageId::Login)
-        {
-            if self.recovery_origin != Some(page) {
-                self.recovery_origin = Some(page);
-                self.recovery_attempts = 0;
-            } else if self.recovery_attempts >= 2 {
-                return self.hold(PauseReason::RecoveryExhausted);
-            }
-        }
-        if self.config.mode == RunMode::Debug
-            && (self.recovery_failures >= 3 || self.recovery_attempts >= 2)
-        {
-            return self.hold(PauseReason::RecoveryExhausted);
-        }
-        let Some(ticket) = self.next_attempt() else {
-            return self.hold(PauseReason::CounterExhausted);
-        };
-        if let Some(pending) = self.pending.take() {
-            self.expire_result(&pending);
-        }
-        self.same_page_dispatch = None;
-        self.not_before_ms = 0;
-        for pending in std::mem::take(&mut self.suspended) {
-            self.expire_result(&pending);
-        }
-        self.clear_results();
-        self.retries.clear();
-        self.quarantined.clear();
-        self.current = None;
-        self.business = None;
-        self.candidate = None;
-        self.quiet = None;
-        self.exit_attempt = None;
-        self.recovery = Some(RecoveryAttempt::Dispatch {
-            ticket,
-            expires: self.now.saturating_add(RECOVERY_TIMEOUT_MS),
-        });
-        EngineStep::Recover(RecoveryIntent {
-            reason,
-            ticket: Some(ticket),
-        })
-    }
-
-    fn recovering_frame(&mut self, frame: FrameSnapshot) -> Option<EngineStep> {
-        match self.recovery? {
-            RecoveryAttempt::Dispatch { ticket, expires } if self.now >= expires => {
-                Some(self.finish_recovery(ticket, false))
-            }
-            RecoveryAttempt::Dispatch { .. } => Some(EngineStep::Wait(WaitReason::Recovering)),
-            RecoveryAttempt::BackingOff { until } => {
-                // A late launch can outlive the host's reply budget. Two fresh
-                // matching game frames take precedence even at the retry deadline.
-                if self.recovery_screen_ready(frame) {
-                    self.recovery = None;
-                    None
-                } else if self.now >= until {
-                    Some(self.recover(Recovery::Watchdog))
-                } else {
-                    Some(EngineStep::Wait(WaitReason::BackoffUntil(until)))
-                }
-            }
-            RecoveryAttempt::Starting { until } if self.now >= until => {
-                Some(if self.config.mode == RunMode::Formal {
-                    self.schedule_recovery_retry()
-                } else {
-                    self.recover(Recovery::Watchdog)
-                })
-            }
-            RecoveryAttempt::Starting { .. } => {
-                if !self.recovery_screen_ready(frame) {
-                    return Some(EngineStep::Wait(if self.candidate.is_some() {
-                        WaitReason::Confirming
-                    } else {
-                        WaitReason::Recovering
-                    }));
-                }
-                self.recovery = None;
-                None
-            }
-        }
-    }
-
-    fn recovery_screen_ready(&mut self, frame: FrameSnapshot) -> bool {
-        if !frame.is_complete() || frame.is_interrupt() || frame.flags.startup_season_observation {
-            self.candidate = None;
-            return false;
-        }
-        self.candidate.replace(frame.key()) == Some(frame.key())
-    }
-
-    fn finish_recovery(&mut self, ticket: AttemptId, success: bool) -> EngineStep {
-        if !matches!(self.recovery,Some(RecoveryAttempt::Dispatch {ticket:id,..}) if id==ticket) {
-            return EngineStep::Wait(WaitReason::StaleInput);
-        }
-        self.candidate = None;
-        if success {
-            self.recovery_attempts = self.recovery_attempts.saturating_add(1);
-            self.recovery = Some(RecoveryAttempt::Starting {
-                until: self.now.saturating_add(WATCHDOG_MS),
-            });
-            self.in_run = false;
-            self.unknown_since = Some(self.now);
-            return EngineStep::Wait(WaitReason::Confirming);
-        }
-        self.schedule_recovery_retry()
-    }
-
-    /// Switch a watchdog recovery from an external restart to in-game navigation.
-    pub(crate) fn begin_round_restart(
-        &mut self,
-        ticket: AttemptId,
-        back_on_unknown: bool,
-    ) -> Option<EngineStep> {
-        if self.config.mode != RunMode::Formal
-            || !self.in_run
-            || self.round_restart != RoundRestart::Available
-            || !matches!(self.recovery, Some(RecoveryAttempt::Dispatch { ticket: id, .. }) if id == ticket)
-        {
-            return None;
-        }
-        self.recovery = None;
-        self.round_restart = RoundRestart::Escaping {
-            until: self.now.saturating_add(ROUND_RESTART_WINDOW_MS),
-        };
-        self.unknown_since = None;
-        self.note_progress();
-        Some(if back_on_unknown {
-            self.recovery_input(ActionTag::RecoveryBack, InputCommand::Back)
-        } else {
-            Self::recheck(Recovery::ClearRecognition)
-        })
-    }
-
-    fn round_restart_expired(&self) -> bool {
-        matches!(self.round_restart, RoundRestart::Escaping { until } if self.now >= until)
-    }
-
-    fn schedule_recovery_retry(&mut self) -> EngineStep {
-        self.candidate = None;
-        self.recovery_failures = self.recovery_failures.saturating_add(1);
-        if self.config.mode == RunMode::Debug && self.recovery_failures >= 3 {
-            return self.hold(PauseReason::RecoveryExhausted);
-        }
-        let stage = usize::from(self.recovery_failures - 1).min(RECOVERY_BACKOFF_MS.len() - 1);
-        let delay = if self.config.mode == RunMode::Debug {
-            5_000
-        } else {
-            RECOVERY_BACKOFF_MS[stage]
-        };
-        let until = self.now.saturating_add(delay);
-        self.recovery = Some(RecoveryAttempt::BackingOff { until });
-        EngineStep::Wait(WaitReason::BackoffUntil(until))
     }
 }

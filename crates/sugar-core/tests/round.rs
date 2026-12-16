@@ -217,6 +217,125 @@ fn watchdog_reopens_the_round_through_its_verified_escape_menu() {
     assert!(round.common.flow.escape_seen);
 }
 
+fn stall_card_goals(required: bool, received: usize) -> GoalLedger {
+    use sugar_core::{GoalFact, GoalReceipt, GoalTarget};
+
+    let mut goals = GoalLedger::new(GoalConfig {
+        actor: GoalActor::Middle,
+        section: GoalSection::FullFlow,
+        opening_chapter: false,
+        linked_s3: false,
+        targets: vec![
+            GoalTarget::cards(&[("拦截".into(), 1, required), ("能量护盾".into(), 1, false)])
+                .unwrap(),
+        ],
+        quotas: EventQuotas::default(),
+    });
+    for name in ["拦截", "能量护盾"].into_iter().take(received) {
+        assert!(
+            goals
+                .receive(GoalReceipt {
+                    id: name.into(),
+                    actor: Some(GoalActor::Middle),
+                    confirmed: true,
+                    fact: GoalFact::Card(name.into()),
+                })
+                .unwrap()
+        );
+    }
+    goals
+}
+
+#[test]
+fn qualified_stall_pauses_before_local_escape_or_host_fallback_and_resumes() {
+    use sugar_core::{PauseReason, WaitReason};
+
+    for (required, received, known, protect) in [
+        (true, 1, true, true),
+        (true, 1, false, false),
+        (true, 0, true, false),
+        (false, 1, true, false),
+        (false, 2, true, true),
+        (false, 2, false, false),
+    ] {
+        for stalled in [
+            FrameSnapshot::unknown(3, None),
+            FrameSnapshot::known(3, PageId::Story),
+        ] {
+            let mut run = round();
+            run.enable_round_restart_on_stall();
+            let view = RoundObservation::default();
+            let story = |seq| FrameSnapshot::known(seq, PageId::Story);
+            run.on_frame(0, story(1), &view);
+            run.on_frame(250, story(2), &view);
+            run.goals = stall_card_goals(required, received);
+            run.goals.set_progress_unknown(!known);
+            let step = run.on_frame(180_500, stalled, &view).engine;
+            if protect {
+                assert_eq!(step, EngineStep::HoldForUser(PauseReason::QualifiedStall));
+                assert!(!run.restarting_round_on_stall());
+                let goals = run.goals.clone();
+                run.control(180_600, EngineEvent::Resume);
+                run.on_frame(180_750, story(4), &view);
+                assert_eq!(
+                    run.on_frame(181_000, story(5), &view).engine,
+                    EngineStep::Wait(WaitReason::Idle)
+                );
+                assert_eq!(run.goals, goals);
+            } else {
+                assert!(
+                    matches!(step, EngineStep::Recover(intent) if intent.ticket.is_some() == (stalled.page == PageId::Unknown)),
+                    "{step:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn qualified_stall_respects_the_session_policy_and_manual_or_planned_exits() {
+    use sugar_core::{PauseReason, rules_common::CheckpointEnd};
+
+    let mut view = RoundObservation::default();
+    let story = |seq| FrameSnapshot::known(seq, PageId::Story);
+    for local_restart in [false, true] {
+        let mut run = round();
+        if local_restart {
+            run.enable_round_restart_on_stall();
+            run.protect_qualified_on_stall = false;
+        }
+        run.restart(0, &run.goals.clone());
+        run.on_frame(0, story(1), &view);
+        run.on_frame(250, story(2), &view);
+        run.goals = stall_card_goals(true, 1);
+        let step = run.on_frame(180_500, story(3), &view).engine;
+        assert!(
+            matches!(step, EngineStep::Recover(intent) if intent.ticket.is_none() == local_restart)
+        );
+        assert_eq!(run.restarting_round_on_stall(), local_restart);
+    }
+
+    let mut run = round();
+    run.enable_round_restart_on_stall();
+    run.goals = stall_card_goals(true, 1);
+    run.on_frame(0, story(1), &view);
+    run.on_frame(250, story(2), &view);
+    assert_eq!(
+        run.control(500, EngineEvent::Pause),
+        EngineStep::HoldForUser(PauseReason::User)
+    );
+    run.control(750, EngineEvent::Resume);
+    run.config.common.checkpoint_end = CheckpointEnd::AtTenths(20);
+    view.common.checkpoint = CheckpointObservation::Reached(2);
+    let checkpoint = |seq| FrameSnapshot::known(seq, PageId::CheckpointNotice);
+    run.on_frame(1_000, checkpoint(3), &view);
+    let step = run.on_frame(1_250, checkpoint(4), &view).engine;
+    assert!(
+        matches!(step, EngineStep::Act(ref intent) if intent.action == ActionTag::EscapeMenu),
+        "{step:?}"
+    );
+}
+
 #[test]
 fn round_restart_does_not_tap_an_unverified_menu_or_confirm_crystals() {
     use sugar_core::{CrystalSpend, LogicalPoint};
@@ -246,6 +365,288 @@ fn round_restart_does_not_tap_an_unverified_menu_or_confirm_crystals() {
             ),
             "{step:?}"
         );
+    }
+}
+
+fn restart_pending_on_story() -> Round {
+    let mut run = round();
+    run.enable_round_restart_on_stall();
+    for (seq, now) in [(1, 0), (2, 250), (3, 180_500)] {
+        run.on_frame(
+            now,
+            FrameSnapshot::known(seq, PageId::Story),
+            &RoundObservation::default(),
+        );
+    }
+    assert!(run.restarting_round_on_stall());
+    run
+}
+
+#[test]
+fn round_restart_yields_to_a_confirmed_new_page_before_the_first_escape_input() {
+    use sugar_core::rules_common::CheckpointEnd;
+    for (visible, due, planned) in [
+        (true, 181_000, false),
+        (false, 181_000, false),
+        (true, 192_500, false),
+        (true, 181_000, true),
+    ] {
+        let mut run = restart_pending_on_story();
+        if planned {
+            run.config.common.checkpoint_end = CheckpointEnd::AtTenths(20);
+        }
+        let mut view = RoundObservation::default();
+        view.common.checkpoint = CheckpointObservation::Reached(2);
+        view.common.escape_menu_visible = visible;
+        let checkpoint = |seq| FrameSnapshot::known(seq, PageId::CheckpointNotice);
+        run.on_frame(due - 250, checkpoint(4), &view);
+        assert!(
+            run.restarting_round_on_stall(),
+            "one frame is not a confirmed change"
+        );
+        let step = run.on_frame(due, checkpoint(5), &view).engine;
+        let expected = if planned {
+            ActionTag::EscapeMenu
+        } else {
+            ActionTag::CheckpointConfirm
+        };
+        assert!(
+            matches!(&step, EngineStep::Act(a) if a.action == expected),
+            "{visible} {due} {planned} {step:?}"
+        );
+        assert!(!run.restarting_round_on_stall());
+        assert_eq!(run.common.escape_requested, planned);
+    }
+}
+
+#[test]
+fn round_restart_yields_to_a_confirmed_new_event_board_even_at_the_deadline() {
+    use sugar_core::{BoardFingerprint, MotionFingerprint};
+    for (next, due, resumed) in [
+        (Some(20), 181_250, true),
+        (Some(20), 192_500, true),
+        (Some(10), 181_250, false),
+        (None, 181_250, false),
+    ] {
+        let mut run = round();
+        run.enable_round_restart_on_stall();
+        let mut view = RoundObservation::default();
+        view.route.event.board = Some(BoardFingerprint(10));
+        for (seq, now) in [(1, 0), (2, 250), (3, 180_500)] {
+            run.on_frame(now, FrameSnapshot::known(seq, PageId::Event), &view);
+        }
+        assert!(run.restarting_round_on_stall());
+        view.route.event.board = next.map(BoardFingerprint);
+        let event = |seq| FrameSnapshot {
+            motion: Some(MotionFingerprint(seq)),
+            ..FrameSnapshot::known(seq, PageId::Event)
+        };
+        run.on_frame(due - 250, event(4), &view);
+        assert!(run.restarting_round_on_stall());
+        view.common.escape_menu_visible = true;
+        let step = run.on_frame(due, event(5), &view).engine;
+        assert_eq!(
+            !run.restarting_round_on_stall(),
+            resumed,
+            "{next:?} {due} {step:?}"
+        );
+        if resumed {
+            assert!(!matches!(step, EngineStep::Act(ref a) if a.action == ActionTag::EscapeMenu));
+            assert!(!matches!(step, EngineStep::Recover(intent) if intent.ticket.is_some()));
+        }
+    }
+}
+
+#[test]
+fn round_restart_yields_to_progress_when_the_escape_menu_never_opened() {
+    for report in [
+        DeliveryReport::Sent,
+        DeliveryReport::DeliveryUnknown,
+        DeliveryReport::NotSent,
+    ] {
+        let mut run = restart_pending_on_story();
+        let mut view = RoundObservation::default();
+        view.common.escape_menu_visible = true;
+        let story = |seq| FrameSnapshot::known(seq, PageId::Story);
+        run.on_frame(180_750, story(4), &view);
+        let EngineStep::Act(menu) = run.on_frame(181_000, story(5), &view).engine else {
+            panic!("same stalled page still needs an escape");
+        };
+        assert_eq!(menu.action, ActionTag::EscapeMenu);
+        run.control(181_001, EngineEvent::Delivery(menu.attempt, report));
+        view.common.checkpoint = CheckpointObservation::Reached(2);
+        let checkpoint = |seq| FrameSnapshot::known(seq, PageId::CheckpointNotice);
+        run.on_frame(181_750, checkpoint(6), &view);
+        let step = run.on_frame(182_000, checkpoint(7), &view).engine;
+        assert!(!run.restarting_round_on_stall(), "{report:?} {step:?}");
+        assert!(!run.common.escape_requested);
+        assert!(matches!(step, EngineStep::Act(a) if a.action == ActionTag::CheckpointConfirm));
+    }
+}
+
+#[test]
+fn round_restart_only_yields_to_the_new_route_while_running() {
+    let mut view = RoundObservation::default();
+    view.common.escape_menu_visible = true;
+    for paused in [false, true] {
+        let mut run = restart_pending_on_story();
+        if paused {
+            run.control(180_600, EngineEvent::Pause);
+        }
+        for (seq, now) in [(4, 180_750), (5, 181_000), (6, 192_501)] {
+            let step = run
+                .on_frame(now, FrameSnapshot::known(seq, PageId::Route), &view)
+                .engine;
+            if paused {
+                assert_eq!(step, EngineStep::HoldForUser(sugar_core::PauseReason::User));
+            } else {
+                assert!(
+                    !matches!(step, EngineStep::Act(ref a) if a.action == ActionTag::EscapeMenu),
+                    "{step:?}"
+                );
+                assert!(!matches!(step, EngineStep::Recover(i) if i.ticket.is_some()));
+                assert_eq!(run.restarting_round_on_stall(), seq == 4);
+            }
+        }
+    }
+}
+
+#[test]
+fn round_restart_keeps_the_deadline_across_loading_and_a_single_new_frame() {
+    let mut run = restart_pending_on_story();
+    let view = RoundObservation::default();
+    for (seq, page) in [
+        PageId::Loading,
+        PageId::Loading,
+        PageId::Route,
+        PageId::Story,
+        PageId::Story,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = seq as u64 + 4;
+        run.on_frame(180_000 + 250 * seq, FrameSnapshot::known(seq, page), &view);
+        assert!(run.restarting_round_on_stall());
+    }
+    let step = run
+        .on_frame(192_500, FrameSnapshot::unknown(9, None), &view)
+        .engine;
+    assert!(matches!(step, EngineStep::Recover(intent) if intent.ticket.is_some()));
+}
+
+#[test]
+fn round_restart_does_not_mistake_a_navigation_loop_for_progress() {
+    for after in [PageId::Story, PageId::CheckpointNotice, PageId::Route] {
+        check_loop_exit(after);
+    }
+}
+
+fn check_loop_exit(after: PageId) {
+    let mut run = round();
+    run.enable_round_restart_on_stall();
+    let mut view = RoundObservation::default();
+    view.common.story_continue = true;
+    view.common.checkpoint = CheckpointObservation::Reached(2);
+    let mut sequence = 0;
+    for visit in 0..6 {
+        let page = if visit % 2 == 0 {
+            PageId::Story
+        } else {
+            PageId::CheckpointNotice
+        };
+
+        loop {
+            sequence += 1;
+            assert!(sequence < 60, "visit {visit}");
+            let now = sequence * 300;
+            let mut frame = FrameSnapshot::known(sequence, page);
+            frame.flags.loop_fingerprint = Some(u64::from(page.raw()));
+            match run.on_frame(now, frame, &view).engine {
+                EngineStep::Wait(_) => continue,
+                EngineStep::Act(action) if visit < 5 => {
+                    run.control(
+                        now + 1,
+                        EngineEvent::Delivery(action.attempt, DeliveryReport::Sent),
+                    );
+                }
+                EngineStep::Recover(_) if visit == 5 => {
+                    assert!(run.engine.take_repeated_page_loop().is_some());
+                    assert!(run.restarting_round_on_stall());
+                }
+                other => panic!("visit {visit} {other:?}"),
+            }
+            break;
+        }
+    }
+
+    view.common.escape_menu_visible = true;
+    let mut next = |page| {
+        sequence += 1;
+        let mut frame = FrameSnapshot::known(sequence, page);
+        frame.flags.loop_fingerprint = Some(u64::from(page.raw()));
+        run.on_frame(sequence * 300, frame, &view).engine
+    };
+    // One spurious different frame cannot cancel the loop.
+    assert!(matches!(next(PageId::Route), EngineStep::Wait(_)));
+    if after != PageId::Route {
+        assert!(matches!(next(after), EngineStep::Wait(_)));
+    }
+    let step = next(after);
+    assert_eq!(
+        run.restarting_round_on_stall(),
+        after != PageId::Route,
+        "{after:?} {step:?}"
+    );
+    assert_eq!(
+        matches!(step,EngineStep::Act(a) if a.action == ActionTag::EscapeMenu),
+        after != PageId::Route
+    );
+}
+
+#[test]
+fn city_and_treatment_screens_do_not_start_a_run_or_trigger_withdrawal() {
+    use PageId::*;
+    for page in [
+        Waypoint44,
+        Waypoint45,
+        Waypoint46,
+        Waypoint47,
+        Waypoint48,
+        Waypoint49,
+        Waypoint50,
+        ClinicReport,
+        Clinic,
+        Route,
+        Safety,
+    ] {
+        let mut r = round();
+        r.enable_round_restart_on_stall();
+        let outside = !matches!(page, Route | Safety);
+        for (i, now) in [100, 300, 800, 181_000, 185_000, 190_000]
+            .into_iter()
+            .enumerate()
+        {
+            let step = r
+                .on_frame(
+                    now,
+                    FrameSnapshot::known(i as u64 + 1, page),
+                    &RoundObservation::default(),
+                )
+                .engine;
+            if i == 1 {
+                assert_eq!(r.joined_in_progress(), !outside, "{page:?}");
+            }
+            if outside {
+                assert!(!r.restarting_round_on_stall(), "{page:?} {step:?}");
+            }
+            if let EngineStep::Act(intent) = step {
+                r.control(
+                    now + 1,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
     }
 }
 
@@ -387,6 +788,132 @@ fn a_frozen_or_black_screen_escalates_after_one_escape_window_and_retries_the_ho
         };
         assert!(retry.ticket.is_some());
         assert!(!round.restarting_round_on_stall());
+    }
+}
+
+fn startup_step(run: &mut Round, ms: u64, mut frame: FrameSnapshot) -> EngineStep {
+    frame.sequence = ms;
+    let step = run.on_frame(ms, frame, &RoundObservation::default()).engine;
+    if let EngineStep::Act(a) = &step {
+        run.control(
+            ms + 10,
+            EngineEvent::Delivery(a.attempt, DeliveryReport::Sent),
+        );
+    }
+    step
+}
+
+fn restarted_game() -> Round {
+    let mut run = round();
+    run.config.entry.enabled = true;
+    let EngineStep::Recover(restart) =
+        startup_step(&mut run, 180_001, FrameSnapshot::unknown(0, None))
+    else {
+        panic!("expected host restart");
+    };
+    run.control(
+        180_003,
+        EngineEvent::RecoveryFinished(restart.ticket.unwrap(), true),
+    );
+    run
+}
+
+#[test]
+fn restarted_game_clears_only_known_interrupts_before_login_and_home() {
+    use sugar_core::{
+        ActionTag::{CloseAnnouncement, Reconnect},
+        EngineStep::{Act, Wait},
+        InputCommand,
+        PageId::*,
+        WaitReason::*,
+    };
+    for (page, subtype, retry, tag, point) in [
+        (Announcement, None, false, CloseAnnouncement, [1208, 33]),
+        (Announcement, Some(1), false, CloseAnnouncement, [1166, 86]),
+        (NetworkDialog, Some(3), false, Reconnect, [822, 552]),
+        (NetworkDialog, Some(3), true, Reconnect, [640, 670]),
+        (NetworkDialog, Some(4), true, Reconnect, [640, 670]),
+    ] {
+        let mut run = restarted_game();
+        let mut observe = |at, f| startup_step(&mut run, at, f);
+        let screen = |id| FrameSnapshot::known(0, id);
+        let mut prompt = screen(page);
+        prompt.subtype = subtype;
+        prompt.flags.network_retry = retry;
+        prompt.flags.overlay_incomplete = true;
+        assert_eq!(observe(180_050, prompt), Wait(Recovering));
+        prompt.flags.overlay_incomplete = false;
+        assert_eq!(observe(180_100, prompt), Wait(Confirming));
+        let Act(input) = observe(180_325, prompt) else {
+            panic!("blocked {page:?} {subtype:?}")
+        };
+        assert_eq!(
+            (input.action, input.input),
+            (tag, InputCommand::Tap(point.into()))
+        );
+        assert!(matches!(observe(180_650, prompt), Wait(_)));
+        // A delivered dismissal is not evidence that the game is ready.
+        let mut at = 181_000;
+        for next in [Loading, Confirmation, NetworkDialog, Notice] {
+            for _ in 0..2 {
+                assert_eq!(observe(at, screen(next)), Wait(Recovering));
+                at += 250;
+            }
+        }
+        for (next, expected) in [(Login, ActionTag::LoginEnter), (Home, ActionTag::HomeOpen)] {
+            assert_eq!(observe(at, screen(next)), Wait(Confirming));
+            assert!(matches!(observe(at + 250, screen(next)), Act(a) if a.action == expected));
+            at += 1000;
+        }
+    }
+}
+
+#[test]
+fn restarted_game_preserves_the_startup_deadline_on_repeated_prompts() {
+    use sugar_core::{EngineStep::*, WaitReason};
+    for (page, tag) in [
+        (PageId::Announcement, ActionTag::CloseAnnouncement),
+        (PageId::NetworkDialog, ActionTag::Reconnect),
+    ] {
+        let mut run = restarted_game();
+        let mut prompt = FrameSnapshot::known(0, page);
+        prompt.subtype = (page == PageId::NetworkDialog).then_some(3);
+        let mut tick = |at| startup_step(&mut run, at, prompt);
+        assert!(matches!(tick(180_100), Wait(_)));
+        assert!(matches!(tick(180_325), Act(a) if a.action == tag));
+        assert!(matches!(tick(183_324), Wait(_)));
+        assert!(matches!(tick(183_500), Act(a) if a.action == tag));
+        let backoff = Wait(WaitReason::BackoffUntil(375_003));
+        assert_eq!(tick(360_003), backoff);
+        assert_eq!(tick(374_999), backoff);
+        assert!(matches!(tick(375_003), Recover(r) if r.ticket.is_some()));
+    }
+}
+
+#[test]
+fn restarted_game_respects_reconnect_off_crystals_and_user_pause() {
+    use sugar_core::{CrystalSpend, EngineStep::*, PauseReason};
+    for (enabled, expected) in [
+        (false, ActionTag::RecoveryBack),
+        (true, ActionTag::CrystalCancel),
+    ] {
+        let mut run = restarted_game();
+        run.config.common.reconnect = enabled;
+        let mut dialog = FrameSnapshot::known(0, PageId::NetworkDialog);
+        dialog.subtype = Some(3);
+        if enabled {
+            dialog.flags.crystal_spend = Some(CrystalSpend::Cancel([448, 570].into()));
+        }
+        assert!(matches!(startup_step(&mut run, 180_100, dialog), Wait(_)));
+        assert!(matches!(startup_step(&mut run, 180_325, dialog), Act(a) if a.action == expected));
+        run.control(180_400, EngineEvent::Pause);
+        let home = FrameSnapshot::known(0, PageId::Home);
+        for at in [181_000, 181_250, 360_100] {
+            assert_eq!(
+                startup_step(&mut run, at, home),
+                HoldForUser(PauseReason::User)
+            );
+        }
     }
 }
 
@@ -1265,6 +1792,34 @@ fn story_branch_and_incomplete_overlay_do_not_use_the_continue_arrow() {
 }
 
 #[test]
+fn unverified_story_input_does_not_authorize_the_alternate_tap() {
+    for report in [DeliveryReport::DeliveryUnknown, DeliveryReport::TimedOut] {
+        let mut run = round();
+        let mut view = RoundObservation::default();
+        let mut sent = vec![];
+        for seq in 1..=34 {
+            // A fresh line of text must still be allowed to advance.
+            view.common.story_continue = true;
+            view.common.story_board =
+                Some(sugar_core::BoardFingerprint(if seq < 33 { 1 } else { 2 }));
+            let time = seq * 250;
+            let frame = FrameSnapshot::known(seq, PageId::Story);
+            if let EngineStep::Act(action) = run.on_frame(time, frame, &view).engine {
+                sent.push((seq, action.action));
+                run.control(time + 1, EngineEvent::Delivery(action.attempt, report));
+            }
+        }
+        assert_eq!(
+            sent,
+            [
+                (2, ActionTag::StoryContinue),
+                (34, ActionTag::StoryContinue)
+            ]
+        );
+    }
+}
+
+#[test]
 fn ordinary_story_rearms_on_the_next_text_without_rearming_the_same_board() {
     use sugar_core::{BoardFingerprint, InputCommand, LogicalPoint};
 
@@ -1792,6 +2347,67 @@ fn treated_clinic_exits_after_a_story_and_loading_without_waiting_for_a_patient(
 }
 
 #[test]
+fn an_unavailable_card_yields_to_another_target_when_confirm_is_disabled() {
+    use sugar_core::{
+        GoalTarget, InputCommand, LogicalPoint,
+        reward_cards::CardIdentity::{Named, Unavailable, Unread},
+    };
+    for (clearly_unavailable, confirm_enabled) in [(true, false), (true, true), (false, false)] {
+        let mut run = Round::new(
+            EngineConfig::default(),
+            RoundConfig::default(),
+            GoalLedger::new(GoalConfig {
+                actor: GoalActor::Top,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: false,
+                quotas: EventQuotas::default(),
+                targets: vec![
+                    GoalTarget::cards(&[("拦截".into(), 1, true), ("梦之边境".into(), 1, false)])
+                        .unwrap(),
+                ],
+            }),
+            0,
+        );
+        let mut view = RoundObservation::default();
+        view.cards.offered = [Named("拦截".into()), Named("梦之边境".into()), Unread];
+        let frame = |seq| FrameSnapshot::known(seq, PageId::CardOffer);
+        run.on_frame(100, frame(1), &view);
+        let EngineStep::Act(first) = run.on_frame(300, frame(2), &view).engine else {
+            panic!("first card")
+        };
+        assert_eq!(first.input, InputCommand::Tap(LogicalPoint([345, 348])));
+        run.control(
+            301,
+            EngineEvent::Delivery(first.attempt, DeliveryReport::Sent),
+        );
+        view.cards.offered[0] = if clearly_unavailable {
+            Unavailable
+        } else {
+            Unread
+        };
+        view.cards.confirm_ready = Some(confirm_enabled);
+        let EngineStep::Act(next) = run.on_frame(901, frame(3), &view).engine else {
+            panic!("next card action")
+        };
+        if clearly_unavailable && !confirm_enabled {
+            assert_eq!(next.action, ActionTag::SelectCard);
+            assert_eq!(next.input, InputCommand::Tap(LogicalPoint([639, 348])));
+        } else {
+            assert_eq!(next.action, ActionTag::SimpleRewardConfirm);
+        }
+        assert_eq!(
+            run.goals
+                .card_progress()
+                .iter()
+                .map(|(_, total, remaining)| (total, remaining))
+                .collect::<Vec<_>>(),
+            [(&1, &1), (&1, &1)]
+        );
+    }
+}
+
+#[test]
 fn unread_offer_slots_neither_hide_a_target_nor_stall_the_entire_reward() {
     use sugar_core::{
         GoalTarget, InputCommand, LogicalPoint,
@@ -1863,5 +2479,22 @@ fn unread_offer_slots_neither_hide_a_target_nor_stall_the_entire_reward() {
                 assert_eq!(action.action, ActionTag::SkipReward);
             }
         }
+    }
+}
+
+#[test]
+fn a_playable_page_at_the_startup_deadline_wins_over_another_restart() {
+    for at in [360_002, 360_003, 360_150] {
+        let mut run = restarted_game();
+        let home = FrameSnapshot::known(0, PageId::Home);
+        assert!(matches!(
+            startup_step(&mut run, at - 250, home),
+            EngineStep::Wait(_)
+        ));
+        let next = startup_step(&mut run, at, home);
+        assert!(
+            matches!(&next, EngineStep::Act(a) if a.action == ActionTag::HomeOpen),
+            "{at} {next:?}"
+        );
     }
 }

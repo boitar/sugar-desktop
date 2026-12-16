@@ -829,6 +829,106 @@ fn a_mark_on_a_different_body_cannot_reappear_when_the_same_wearer_shows_the_tar
 }
 
 #[test]
+fn a_swallowed_mark_confirm_can_retry_once_without_replacing_its_receipt() {
+    for retry_report in [DeliveryReport::Sent, DeliveryReport::DeliveryUnknown] {
+        let mut r = run(true);
+        let mut board = engraving_board(GoalActor::Middle, Some(BODY));
+        board.power.mask.mark_name = Some(MARK.into());
+        board.power.mask.mark_family = Some(MarkFamily::Light);
+        board.power.mask.mark_receipt_supported = [true; 2];
+        let page = PageId::MaskEngraving;
+        see(&mut r, 0, page, &board);
+        let step = see(&mut r, 250, page, &board);
+        let original = send(
+            &mut r,
+            250,
+            step,
+            ActionTag::MaskEngravingConfirm,
+            DeliveryReport::Sent,
+        );
+        assert!(!matches!(
+            see(&mut r, 3000, page, &board).engine,
+            EngineStep::Act(_)
+        ));
+        see(&mut r, 3250, page, &board);
+        let step = see(&mut r, 3500, page, &board);
+        let retry = send(
+            &mut r,
+            3500,
+            step,
+            ActionTag::SimpleRewardConfirm,
+            retry_report,
+        );
+        assert_eq!(retry.input, original.input);
+        assert_eq!(retry.transaction, None);
+        assert_eq!(r.goals.mask_engraving(MaskSlot::First), None);
+        let mut receipt = RoundObservation::default();
+        receipt.power.mask.mark_receipts[0] = Some(MaskMarkReceipt {
+            known_name: MARK.into(),
+            slots: [Some(MarkFamily::Light), None],
+        });
+        see(&mut r, 3900, PageId::Notice, &receipt);
+        let credited = see(&mut r, 4150, PageId::Notice, &receipt);
+        assert!(
+            matches!(credited.engine, EngineStep::Collected(t) if Some(t.transaction) == original.transaction)
+        );
+        assert_eq!(credited.grants, [Ok(true)]);
+        assert!(
+            see(&mut r, 4400, PageId::Notice, &receipt)
+                .grants
+                .is_empty()
+        );
+        assert_eq!(r.goals.mask_engraving(MaskSlot::First), Some(&MARK.into()));
+    }
+}
+
+#[test]
+fn a_mark_retry_needs_the_same_candidate_empty_slot_and_wearer() {
+    for case in [
+        "unknown", "other", "filled", "wearer", "family", "obscured", "frozen",
+    ] {
+        let mut r = run(true);
+        let mut board = engraving_board(GoalActor::Middle, Some(BODY));
+        board.power.mask.mark_name = Some(MARK.into());
+        board.power.mask.mark_family = Some(MarkFamily::Light);
+        board.power.mask.mark_receipt_supported = [true; 2];
+        let page = PageId::MaskEngraving;
+        see(&mut r, 0, page, &board);
+        let step = see(&mut r, 250, page, &board);
+        let report = if case == "unknown" {
+            DeliveryReport::DeliveryUnknown
+        } else {
+            DeliveryReport::Sent
+        };
+        send(&mut r, 250, step, ActionTag::MaskEngravingConfirm, report);
+        match case {
+            "other" => board.power.mask.mark_name = Some("另一刻印".into()),
+            "filled" => board.power.mask.slots = Some([Some(MarkFamily::Light), None]),
+            "wearer" => board.power.mask.selected_actor = Some(GoalActor::Top),
+            "family" => board.power.mask.mark_family = Some(MarkFamily::Dark),
+            "obscured" => board.power.blocked = true,
+            _ => {}
+        }
+        let mut retries = 0;
+        for now in (3250..=9750).step_by(250) {
+            if let EngineStep::Act(intent) = see(&mut r, now, page, &board).engine {
+                if intent.action == ActionTag::SkipReward {
+                    break;
+                }
+                assert_eq!(intent.action, ActionTag::SimpleRewardConfirm, "{case}");
+                retries += 1;
+                r.control(
+                    now + 30,
+                    EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent),
+                );
+            }
+        }
+        assert_eq!(retries, u32::from(case == "frozen"), "{case}");
+        assert_eq!(r.goals.mask_engraving(MaskSlot::First), None);
+    }
+}
+
+#[test]
 fn equipped_mask_proof_reconciles_an_earlier_unattributed_mark_with_the_current_slots() {
     for still_equipped in [true, false] {
         let mut round = run(true);

@@ -254,8 +254,7 @@ fn category(page: PageId) -> Option<&'static str> {
         Home | HomeAlternate | EntryBranch | OldEntry | OldEntryAlternate | CodexSystem
         | CodexSlot | Formation | NightmarePrompt | SeasonActivity | SeasonList | CodexEntry
         | CodexSynthesis | CodexChoice | CodexReward => "入口与法典",
-        Route | TunnelMap | ExpandedMap | Waypoint44 | Waypoint45 | Waypoint46 | Waypoint47
-        | Waypoint48 | Waypoint49 | Waypoint50 => "地图路线",
+        Route | TunnelMap | ExpandedMap => "地图路线",
         Event | Story | Dice => "事件剧情",
         Battle | Sortie => "战斗",
         OpeningDestiny | CharacterFlash | CharacterCopy | CardOffer | TrainingCard
@@ -263,7 +262,8 @@ fn category(page: PageId) -> Option<&'static str> {
         | EquipmentRecipient | FlashEffect | FlashEffectNext | GearEngraving | CardDetail => {
             "卡牌装备"
         }
-        Shop | Safety | Clinic | ClinicReport => "商店休整",
+        Shop | Safety | Waypoint44 | Waypoint45 | Waypoint46 | Waypoint47 | Waypoint48
+        | Waypoint49 | Waypoint50 | Clinic | ClinicReport => "商店休整",
         TabooOffer | MaskOffer | MaskEngraving | DesireReward | MemoryOffer | PromiseOffer
         | Workshop | MemoryReplacement | MemoryUpgrade | BossChoice => "赛季玩法",
         Confirmation | NetworkDialog | Notice | ItemReceipt | Announcement | CollapseNotice
@@ -438,6 +438,25 @@ mod tests {
                 assert_eq!(sample.is_some(), i == 3, "{strategy:?} frame {i}");
             }
         }
+    }
+
+    #[test]
+    fn city_and_clinic_samples_keep_their_actual_names_outside_routes() {
+        use PageId::*;
+        for (page, label) in [
+            (Waypoint44, "方舟城市"),
+            (Waypoint45, "方舟街区"),
+            (Waypoint46, "外出"),
+            (Waypoint47, "咖啡店"),
+            (Waypoint48, "咖啡店点单"),
+            (Waypoint49, "创伤中心"),
+            (Waypoint50, "治疗室"),
+        ] {
+            assert_eq!(page_name(page), label);
+            assert_eq!(category(page), Some("商店休整"));
+        }
+        assert_eq!(category(Route), Some("地图路线"));
+        assert_eq!(category(Safety), Some("商店休整"));
     }
 
     #[test]
@@ -675,7 +694,6 @@ mod tests {
                 locale: Some("zh-CN".into()),
                 season: Some(5),
                 farming_mode: true,
-                ..Default::default()
             },
             None,
         )

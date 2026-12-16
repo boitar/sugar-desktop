@@ -131,7 +131,7 @@ pub struct StorageObservation {
     pub cultivation_slot: u8,
     /// The save exists even though a mental collapse hides its delete button.
     pub cultivation_collapsed: bool,
-    /// Only the round that entered the run can dispose of its saves.
+    /// Only a run started here can earn credit or discard the cultivation save.
     pub(crate) owned_run: bool,
     pub(crate) required_status: Option<GoalStatus>,
     pub qualified: bool,
@@ -226,9 +226,9 @@ struct ExtraPayment {
 struct StorageReturn {
     qualified: bool,
     disposition: StorageDisposition,
-    // A collapsed slot has no delete button. Keep the observed result separate
-    // from the requested disposition, which still controls treatment and streaks.
+    // A collapsed cultivation save exists until the clinic reports its removal.
     untreated_collapse: bool,
+    manual_collapse: bool,
     tracked: bool,
     season: bool,
     debug_discard: bool,
@@ -470,10 +470,22 @@ impl CommonState {
         }
     }
 
+    pub(crate) fn cultivation_collapsed(&self) -> bool {
+        self.storage_return
+            .is_some_and(|save| save.untreated_collapse)
+    }
+
+    pub(crate) fn hand_off_collapse(&mut self) {
+        if let Some(save) = &mut self.storage_return {
+            save.manual_collapse = true;
+        }
+    }
+
     pub fn restore_storage_disposition(&mut self, disposition: StorageDisposition) {
         self.storage_return = Some(StorageReturn {
             disposition,
             untreated_collapse: false,
+            manual_collapse: false,
             qualified: false,
             tracked: false,
             season: false,
@@ -595,8 +607,11 @@ impl CommonState {
         }
         if page == PageId::ClinicReport
             && let Some(pending) = &mut self.storage_return
+            && pending.untreated_collapse
         {
             pending.untreated_collapse = false;
+            pending.disposition = StorageDisposition::Discard;
+            pending.tracked = false;
         }
         if let Some(pending) = self.storage_return {
             self.advance_storage(page, pending, obs.storage.required_status);
@@ -613,6 +628,7 @@ impl CommonState {
         if is_interrupt_page(page)
             || matches!(page, StorageList | CollapseNotice)
             || self.clinic_requested && matches!(page, Waypoint50 | ClinicReport | Story)
+            || pending.manual_collapse && matches!(page, Waypoint50 | Clinic | ClinicReport | Story)
         {
             return;
         }
@@ -634,7 +650,12 @@ impl CommonState {
             )
         };
         if returned {
-            self.flow.storage_result = match pending.disposition {
+            let disposition = if pending.manual_collapse && pending.untreated_collapse {
+                StorageDisposition::Unreadable
+            } else {
+                pending.disposition
+            };
+            self.flow.storage_result = match disposition {
                 StorageDisposition::Keep => match required_status {
                     Some(GoalStatus::Unverified) => None,
                     Some(GoalStatus::Collected) => Some(StorageResult::Qualified),
@@ -647,8 +668,9 @@ impl CommonState {
                 StorageDisposition::Discard => Some(StorageResult::Discarded),
                 StorageDisposition::Unreadable => None,
             };
-            self.flow.storage_completed |= pending.disposition != StorageDisposition::Unreadable;
-            self.flow.storage_confirmed |= pending.tracked;
+            self.flow.storage_completed |= disposition != StorageDisposition::Unreadable;
+            self.flow.storage_confirmed |=
+                pending.tracked && disposition != StorageDisposition::Unreadable;
             self.flow.season_stored |= pending.season;
             self.flow.season_returned |= pending.season;
             self.flow.debug_storage_handled |= pending.debug_discard;
@@ -998,7 +1020,7 @@ pub(crate) fn decide_common_after_priority(
     let decision = match page {
         Loading | Unknown => RuleDecision::Idle,
         Confirmation | NetworkDialog => crate::modal::decide(
-            if crate::modal::is_reconnect(ctx) {
+            if ctx.frame.is_reconnect() {
                 crate::modal::ModalKind::Reconnect
             } else {
                 crate::modal::ModalKind::Unknown
@@ -1058,9 +1080,7 @@ pub(crate) fn decide_common_after_priority(
         ExplorationResult => tap(ExplorationResultContinue, CONTINUE, Advanced),
         StorageList => storage(ctx, cfg, obs, state),
         CollapseNotice => {
-            let treat = cfg.clinic != ClinicMode::Disabled
-                && state.allow_treatment
-                && state.storage_disposition() == Some(StorageDisposition::Discard);
+            let treat = cfg.clinic != ClinicMode::Disabled && state.allow_treatment;
             if treat {
                 tap(CollapseTreat, LogicalPoint::new(865, 659), Departed)
             } else {
@@ -1421,11 +1441,6 @@ fn storage(
     state: &mut CommonState,
 ) -> RuleDecision {
     let mut evidence = obs.storage;
-    if !evidence.owned_run {
-        // Attaching at the warehouse grants neither deletion rights nor save credit.
-        state.storage_offer = None;
-        return tap(ActionTag::StorageContinue, CONTINUE, Completion::Advanced);
-    }
     let cultivation = usize::from(evidence.cultivation_slot);
     if cfg.debug && cultivation >= evidence.removable.len() {
         return hold();
@@ -1435,10 +1450,11 @@ fn storage(
     let save_unqualified = cfg.save_cleared_runs || evidence.save_unqualified_clear;
     let clear = flow.boss && flow.cleared;
     let failed_or_aborted = flow.failed || flow.escape_seen;
-    let keep = !failed_or_aborted
-        && (qualified
-            || evidence.required_status == Some(GoalStatus::Unverified)
-            || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
+    let keep = !evidence.owned_run
+        || !failed_or_aborted
+            && (qualified
+                || evidence.required_status == Some(GoalStatus::Unverified)
+                || flow.result && (evidence.season_preferences_only || save_unqualified && clear));
     // Without a verified cultivation index, no row may be assumed safe to delete.
     let can_delete = cultivation < evidence.removable.len() && !ctx.has_suspended;
     for (slot, removable) in evidence.removable.iter_mut().enumerate() {
@@ -1470,6 +1486,10 @@ fn storage(
             }
             return tap(ActionTag::StorageDelete, point, Completion::SamePage);
         }
+    }
+    if !evidence.owned_run {
+        state.storage_offer = None;
+        return tap(ActionTag::StorageContinue, CONTINUE, Completion::Advanced);
     }
     let mut disposition = StorageDisposition::Discard;
     if !cfg.debug {
@@ -1535,6 +1555,7 @@ fn storage(
     state.storage_offer = Some(StorageReturn {
         disposition,
         untreated_collapse: evidence.cultivation_collapsed,
+        manual_collapse: false,
         qualified,
         tracked,
         season: evidence.season_return,

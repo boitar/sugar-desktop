@@ -70,6 +70,28 @@ pub struct NeutralCatalog {
 }
 
 impl NeutralCatalog {
+    pub fn opening_rarity(&self, name: &str, season: Option<u8>) -> Option<NeutralRarity> {
+        self.configured
+            .get(name)
+            .filter(|card| card.rarity.opening_drop() && card.available_in(season))
+            .map(|card| card.rarity)
+    }
+
+    pub(crate) fn opening_target<'a>(
+        &self,
+        goals: &'a crate::GoalLedger,
+        season: Option<u8>,
+    ) -> Option<(&'a crate::GoalName, NeutralRarity)> {
+        goals
+            .live(crate::GoalKind::Card)?
+            .accepted
+            .into_iter()
+            .find_map(|target| {
+                self.opening_rarity(target.as_str(), season)
+                    .map(|rarity| (target, rarity))
+            })
+    }
+
     pub fn load(assets: &Assets) -> Result<Self, serde_json::Error> {
         let Some(Asset::Reference(reference)) = assets.entries.get("reference.json") else {
             return Ok(Self::default());

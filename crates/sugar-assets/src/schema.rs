@@ -55,7 +55,12 @@ records! {
         conversion_caption_points: Vec<Value>, mask_flow: DataMap, gear_engraving_flow: DataMap,
         clinic_currency_cloud: Vec<Value>, safety_shop_title: DataMap, safety_rest_unavailable: DataMap,
         safety_gold_flash: DataMap, equipment_slots: DataMap, team_storage: DataMap, dice_flow: DataMap,
-        event_selection: DataMap, clinic_title_t_w: Vec<Value>, clinic_warning_t_w: Vec<Value>,
+        event_selection: DataMap,
+        // The pinned replay archive contains additional fields that are absent in national builds.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clinic_title_t_w: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clinic_warning_t_w: Vec<Value>,
         s5_child_event: DataMap,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         safety_exit_text: Option<Value>,
@@ -129,11 +134,11 @@ pub struct SceneCheck {
 #[serde(deny_unknown_fields)]
 pub struct Destiny {
     pub id: String,
-    #[serde(rename = "nameTW")]
+    #[serde(rename = "nameTW", default, skip_serializing_if = "String::is_empty")]
     pub name_tw: String,
     #[serde(rename = "effectCN")]
     pub effect_cn: String,
-    #[serde(rename = "effectTW")]
+    #[serde(rename = "effectTW", default, skip_serializing_if = "String::is_empty")]
     pub effect_tw: String,
     pub tags: Vec<Value>,
     pub penalty: bool,

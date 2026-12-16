@@ -675,7 +675,7 @@ impl SeasonPlugin for S3 {
         {
             self.goal_paused = true;
             return Some(RewardPlan::plain(RuleDecision::Hold(
-                PauseReason::ActionNeedsUser,
+                PauseReason::S3Qualified,
             )));
         }
         None

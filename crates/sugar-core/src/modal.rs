@@ -12,6 +12,7 @@ pub struct ModalObservation {
     pub ocr_confirm: Option<LogicalPoint>,
     pub ocr_meaning: Option<ModalMeaning>,
     pub ocr_body_fingerprint: Option<u64>,
+    pub body_glyph: Option<crate::BoardFingerprint>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,7 +102,7 @@ impl ModalCause {
             (EquipmentRecipient | CardRecipient, _, FreeRewardConfirm | PaidRewardConfirm)
             | (MemoryOffer | MemoryReplacement, _, MemoryConfirm)
             | (MaskOffer, _, MaskConfirm | SimpleRewardConfirm)
-            | (MaskEngraving, _, MaskEngravingConfirm)
+            | (MaskEngraving, _, MaskEngravingConfirm | SimpleRewardConfirm)
             | (GearEngraving, _, GearEngravingConfirm)
             | (DesireReward, _, DesireConfirm)
             | (PromiseOffer, _, PromiseConfirm) => Self::RewardConfirm,
@@ -187,6 +188,23 @@ pub(crate) enum BusinessRefusal {
     UnownedOperation,
 }
 
+fn ordinary_ocr_prompt(ctx: &RuleContext, obs: &ModalObservation) -> bool {
+    matches!(
+        obs.ocr_meaning,
+        Some(
+            ModalMeaning::Ordinary
+                | ModalMeaning::FreeCardSkip
+                | ModalMeaning::FreeShopRefresh
+                | ModalMeaning::MemorySkip
+        )
+    ) && obs
+        .ocr_confirm
+        .zip(confirm_point(ctx))
+        .is_some_and(|(ocr, layout)| {
+            (760..=940).contains(&ocr.0[0]) && ocr.0[1].abs_diff(layout.0[1]) <= 20
+        })
+}
+
 pub(crate) fn classify(
     ctx: &RuleContext,
     obs: &ModalObservation,
@@ -198,7 +216,7 @@ pub(crate) fn classify(
     if ctx.frame.flags.crystal_spend.is_some() {
         return ModalKind::Crystal;
     }
-    if is_reconnect(ctx) {
+    if ctx.frame.is_reconnect() {
         return ModalKind::Reconnect;
     }
     if validation_card_dialog {
@@ -213,26 +231,16 @@ pub(crate) fn classify(
         {
             ModalKind::Unknown
         }
+        (
+            None,
+            Some(ModalCause::CardSkip),
+            Some(ModalMeaning::Risky | ModalMeaning::PaidShopRefresh),
+        ) => ModalKind::Unknown,
         (None, Some(cause), _) if confirm_point(ctx).is_some() => ModalKind::Direct(cause),
         (None, None, Some(ModalMeaning::SettlementSkipValidation)) if obs.ocr_confirm.is_some() => {
             ModalKind::KnownSettlementPrompt
         }
-        (
-            None,
-            None,
-            Some(
-                ModalMeaning::Ordinary
-                | ModalMeaning::FreeCardSkip
-                | ModalMeaning::FreeShopRefresh
-                | ModalMeaning::MemorySkip,
-            ),
-        ) if obs
-            .ocr_confirm
-            .zip(confirm_point(ctx))
-            .is_some_and(|(ocr, layout)| {
-                (760..=940).contains(&ocr.0[0]) && ocr.0[1].abs_diff(layout.0[1]) <= 20
-            }) =>
-        {
+        (None, None, _) if ordinary_ocr_prompt(ctx, obs) => {
             ocr_trigger.map_or(ModalKind::Unknown, ModalKind::OcrVerified)
         }
         _ => ModalKind::Unknown,
@@ -259,11 +267,6 @@ pub(crate) fn layout(page: PageId, subtype: Option<u16>) -> Option<ModalLayout> 
         confirm: LogicalPoint::new(843, confirm_y),
         checkbox,
     })
-}
-
-pub(crate) fn is_reconnect(ctx: &RuleContext) -> bool {
-    ctx.frame.flags.network_retry
-        || ctx.frame.page == PageId::NetworkDialog && ctx.frame.subtype == Some(3)
 }
 
 pub(crate) fn cancel_point(ctx: &RuleContext, obs: &ModalObservation) -> Option<LogicalPoint> {
@@ -403,18 +406,35 @@ impl ModalTrigger {
     }
 
     fn sent(self) -> bool {
-        matches!(
-            self.delivery,
-            Some(DeliveryReport::Sent | DeliveryReport::DeliveryUnknown)
-        )
+        self.delivery == Some(DeliveryReport::Sent)
+            || (self.delivery == Some(DeliveryReport::DeliveryUnknown)
+                && !crate::is_interrupt_page(self.source))
     }
 }
 
 const MODAL_CAUSE_WINDOW_MS: u64 = 3_000;
 
+// A delivered right-button choice can be retried on this prompt only.
+// It is not a new trigger and never authorizes a transaction.
+struct ConfirmedPrompt {
+    attempt: AttemptId,
+    visit: crate::PageVisit,
+    key: crate::frame::FrameKey,
+    glyph: Option<crate::BoardFingerprint>,
+    body: Option<u64>,
+    kind: ModalKind,
+}
+
+impl ConfirmedPrompt {
+    fn same_glyph(&self, obs: &ModalObservation) -> bool {
+        self.glyph.is_some() && self.glyph == obs.body_glyph
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ModalTracker {
     modal_trigger: Option<ModalTrigger>,
+    confirmed: Option<ConfirmedPrompt>,
 }
 
 impl ModalTracker {
@@ -424,55 +444,13 @@ impl ModalTracker {
             trigger.sent()
                 && (trigger.action != ActionTag::StorageDelete
                     || (trigger.delivery == Some(DeliveryReport::Sent)
-                        && engine.business_visit() == Some(trigger.source_visit)
-                        && trigger
-                            .bound_visit
-                            .is_none_or(|(visit, _)| visit == engine.visit())))
-                && (now_ms.saturating_sub(trigger.at_ms) <= MODAL_CAUSE_WINDOW_MS
-                    || trigger
-                        .bound_visit
-                        .is_some_and(|(visit, until)| visit == engine.visit() && now_ms <= until))
+                        && engine.business_visit() == Some(trigger.source_visit)))
+                && match trigger.bound_visit {
+                    Some((visit, until)) => visit == engine.visit() && now_ms <= until,
+                    None => now_ms.saturating_sub(trigger.at_ms) <= MODAL_CAUSE_WINDOW_MS,
+                }
                 && (source == Some(trigger.source) || crate::is_interrupt_page(trigger.source))
         })
-    }
-
-    // Interrupt pages do not replace the business page. A delivered action
-    // there can own a benign prompt even if the last business page was Dice.
-    pub(crate) fn owns_interrupt_prompt(
-        &self,
-        now_ms: u64,
-        engine: &Engine,
-        meaning: Option<ModalMeaning>,
-    ) -> bool {
-        self.fresh_modal_trigger(now_ms, engine)
-            .is_some_and(|trigger| {
-                crate::is_interrupt_page(trigger.source)
-                    && trigger.tap
-                    && trigger.delivery == Some(DeliveryReport::Sent)
-                    && matches!(
-                        (trigger.cause(), meaning),
-                        (Some(_), Some(ModalMeaning::Ordinary))
-                            | (Some(ModalCause::CardSkip), Some(ModalMeaning::FreeCardSkip))
-                            | (
-                                Some(ModalCause::RewardMemoryLimit),
-                                Some(ModalMeaning::RewardMemoryLimit)
-                            )
-                    )
-            })
-    }
-
-    pub(crate) fn can_skip_confirmation_ocr(
-        &self,
-        now_ms: u64,
-        engine: &Engine,
-        linked_page: Option<PageId>,
-    ) -> bool {
-        engine.business_page() != Some(PageId::Dice)
-            && linked_page != Some(PageId::Dice)
-            && self
-                .fresh_modal_trigger(now_ms, engine)
-                .and_then(ModalTrigger::cause)
-                .is_some()
     }
 
     pub(crate) fn cause(&self, now_ms: u64, engine: &Engine) -> Option<ModalCause> {
@@ -527,6 +505,96 @@ impl ModalTracker {
         }
     }
 
+    pub(crate) fn record_confirmation(
+        &mut self,
+        intent: &ActionIntent,
+        ctx: &RuleContext,
+        obs: &ModalObservation,
+        kind: ModalKind,
+    ) {
+        if !matches!(kind, ModalKind::Direct(_) | ModalKind::OcrVerified(_))
+            || !matches!(intent.input, InputCommand::Tap(point) if point.0[0] > 640)
+        {
+            self.confirmed = None;
+            return;
+        }
+        self.confirmed.get_or_insert(ConfirmedPrompt {
+            attempt: intent.attempt,
+            visit: ctx.visit,
+            key: ctx.frame.key(),
+            glyph: obs.body_glyph,
+            body: obs.ocr_body_fingerprint,
+            kind,
+        });
+    }
+
+    pub(crate) fn observe_prompt(
+        &mut self,
+        frame: FrameSnapshot,
+        engine: &mut Engine,
+        obs: &ModalObservation,
+    ) {
+        if frame.flags.crystal_spend.is_some() {
+            self.pause();
+            return;
+        }
+        let Some(old) = &mut self.confirmed else {
+            return;
+        };
+        // The first click often bypasses OCR. Keep the first readable body
+        // only if the original visual sample still matches.
+        if old.visit != engine.visit() || old.key != frame.key() || !frame.is_confirmation_dialog()
+        {
+            self.pause();
+            return;
+        }
+        match old.body.zip(obs.ocr_body_fingerprint) {
+            Some((a, b)) if a != b => {
+                engine.retire_modal(old.visit, old.key);
+                self.pause();
+            }
+            Some(_) => {}
+            None if old.same_glyph(obs) => {
+                old.body = old.body.or(obs.ocr_body_fingerprint);
+            }
+            // Inconclusive pixels cannot authorize a retry or reverse the choice.
+            // Keep the decision for the existing single exit on missing evidence.
+            None => self.modal_trigger = None,
+        }
+    }
+
+    pub(crate) fn retry_prompt(
+        &self,
+        ctx: &RuleContext,
+        obs: &ModalObservation,
+    ) -> Option<ModalKind> {
+        let old = self
+            .confirmed
+            .as_ref()
+            .filter(|old| old.visit == ctx.visit)?;
+        // Never extend a purchase, a destructive operation or an unread authorization.
+        if old.body.zip(obs.ocr_body_fingerprint).is_none() && !old.same_glyph(obs) {
+            return Some(ModalKind::Unknown);
+        }
+        let ordinary = match old.kind {
+            ModalKind::Direct(
+                ModalCause::CardSkip | ModalCause::MemorySkip | ModalCause::EventConfirm,
+            ) => matches!(
+                obs.ocr_meaning,
+                None | Some(
+                    ModalMeaning::Ordinary | ModalMeaning::FreeCardSkip | ModalMeaning::MemorySkip
+                )
+            ),
+            ModalKind::OcrVerified(_) => ordinary_ocr_prompt(ctx, obs),
+            _ => false,
+        };
+        Some(if ordinary {
+            old.kind
+        } else {
+            ModalKind::Unknown
+        })
+    }
+
     pub(crate) fn bind(&mut self, context: &RuleContext) {
         if let Some(trigger) = &mut self.modal_trigger {
             trigger.bound_visit.get_or_insert((
@@ -556,6 +624,7 @@ impl ModalTracker {
                     | ActionTag::RecoveryBack
             );
         if !same_modal {
+            self.confirmed = None;
             self.modal_trigger = Some(ModalTrigger {
                 source: ctx.frame.page,
                 source_visit: ctx.visit,
@@ -570,7 +639,23 @@ impl ModalTracker {
         }
     }
 
+    pub(crate) fn confirmed_purchase(&self, id: AttemptId) -> Option<AttemptId> {
+        // record_confirmation only retains positive taps, never the cancel button.
+        let prompt = self.confirmed.as_ref()?;
+        let trigger = self.modal_trigger?;
+        (prompt.attempt == id
+            && prompt.kind == ModalKind::Direct(ModalCause::RewardConfirm)
+            && trigger.action == ActionTag::PaidRewardConfirm
+            && trigger.source == PageId::EquipmentRecipient)
+            .then_some(trigger.attempt)
+    }
+
     pub(crate) fn delivered(&mut self, id: AttemptId, report: DeliveryReport) {
+        if report != DeliveryReport::Sent
+            && self.confirmed.as_ref().is_some_and(|p| p.attempt == id)
+        {
+            self.confirmed = None;
+        }
         if let Some(trigger) = self
             .modal_trigger
             .as_mut()
@@ -581,6 +666,7 @@ impl ModalTracker {
     }
 
     pub(crate) fn pause(&mut self) {
+        self.confirmed = None;
         self.modal_trigger = None;
     }
 }
@@ -656,7 +742,6 @@ mod tests {
         tracker.delivered(intent.attempt, DeliveryReport::DeliveryUnknown);
         assert_eq!(tracker.cause(3_100, &engine), Some(ModalCause::ShopRefresh));
         assert_eq!(tracker.cause(3_101, &engine), None);
-        assert!(!tracker.can_skip_confirmation_ocr(200, &engine, Some(PageId::Dice)));
 
         let dialog = FrameSnapshot::known(4, PageId::Confirmation);
         engine.on_frame(1_000, FrameSnapshot::known(3, PageId::Confirmation), |_| {
@@ -907,6 +992,11 @@ mod tests {
             (
                 Page::MaskEngraving,
                 Action::MaskEngravingConfirm,
+                ModalCause::RewardConfirm,
+            ),
+            (
+                Page::MaskEngraving,
+                Action::SimpleRewardConfirm,
                 ModalCause::RewardConfirm,
             ),
             (

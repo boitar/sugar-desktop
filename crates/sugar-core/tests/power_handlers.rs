@@ -110,6 +110,403 @@ fn f04_memory_gray_frame_is_not_exhaustion_and_real_zero_still_exits() {
 }
 
 #[test]
+fn s51_unread_target_cannot_be_replaced_by_a_neighbor_or_refreshed_away() {
+    for ready in [false, true] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        let page = PageId::MemoryOffer;
+        view.cards_ready = Some(ready);
+        view.candidates[1].title = None;
+        view.candidates[1].refresh_available = Some(true);
+        view.candidates[1].refresh_remaining = Some(1);
+        view.candidates[1].refresh_exhausted = false;
+        for at in [0, 1000, 3250] {
+            assert_eq!(f04_tap(&mut state, &goals, &view, page, at), None);
+            assert!(!state.memory_target_exhausted());
+        }
+        view.candidates[1].title = Some("王国".into());
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 3500),
+            Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)))
+        );
+    }
+}
+
+#[test]
+fn s51_partial_titles_only_refresh_verified_misses_after_recheck() {
+    let (goals, mut view) = f04_board();
+    let page = PageId::MemoryOffer;
+    for row in &mut view.candidates[1..] {
+        row.refresh_available = Some(true);
+        row.refresh_remaining = Some(1);
+        row.refresh_exhausted = false;
+    }
+    for (unread, x) in [(0, 639), (1, 961), (2, 639)] {
+        let mut state = PowerState::default();
+        let mut board = view.clone();
+        board.candidates[unread].title = None;
+        for at in [0, 1000, 3250, 3999] {
+            assert_eq!(f04_tap(&mut state, &goals, &board, page, at), None);
+        }
+        let mut restored = board.clone();
+        restored.candidates[unread].title = Some("王国".into());
+        assert_eq!(
+            f04_tap(&mut state.clone(), &goals, &restored, page, 4000),
+            Some((
+                ActionTag::SelectCard,
+                LogicalPoint::new([324, 646, 968][unread], 311)
+            ))
+        );
+        assert_eq!(
+            f04_tap(&mut state, &goals, &board, page, 4500),
+            Some((ActionTag::MemoryRefresh, LogicalPoint::new(x, 593)))
+        );
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
+fn s5_last_unread_card_uses_its_own_count_and_never_declares_a_miss() {
+    for (available, remaining, preset, expected) in [
+        (true, Some(1), false, (ActionTag::MemoryRefresh, 961)),
+        (false, Some(0), false, (ActionTag::SelectCard, 968)),
+        (true, Some(1), true, (ActionTag::SelectCard, 968)),
+        (false, None, false, (ActionTag::SelectCard, 968)),
+    ] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        let last = &mut view.candidates[2];
+        last.title = None;
+        last.refresh_available = Some(available);
+        last.refresh_remaining = remaining;
+        last.refresh_exhausted = remaining == Some(0);
+        last.recommended = Some(preset);
+        let page = PageId::MemoryOffer;
+        for t in [0, 1000, 3999] {
+            assert_eq!(f04_tap(&mut state, &goals, &view, page, t), None);
+        }
+        let (tag, point) = f04_tap(&mut state, &goals, &view, page, 4100).unwrap();
+        assert_eq!((tag, point.0[0]), expected);
+        assert!(!state.memory_target_exhausted());
+        assert!(goals.wants(GoalKind::Memory, None));
+    }
+}
+
+#[test]
+fn unread_last_slot_recovering_its_title_is_not_a_fresh_refresh() {
+    for (title, preset) in [(Some("万花筒"), false), (Some("王国"), false), (None, true)] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        let last = &mut view.candidates[2];
+        last.title = None;
+        last.refresh_available = Some(true);
+        last.refresh_remaining = Some(1);
+        last.refresh_exhausted = false;
+        let page = PageId::MemoryOffer;
+        for at in [0, 1000] {
+            assert!(f04_tap(&mut state, &goals, &view, page, at).is_none());
+        }
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, page, 4100).unwrap().0,
+            ActionTag::MemoryRefresh
+        );
+        view.candidates[2].title = title.map(Into::into);
+        view.candidates[2].recommended = Some(preset);
+        if title == Some("万花筒") {
+            for at in [5900, 6200] {
+                assert!(f04_tap(&mut state, &goals, &view, page, at).is_none());
+            }
+            assert_eq!(
+                f04_tap(&mut state, &goals, &view, page, 7100).unwrap().0,
+                ActionTag::MemoryRefresh
+            );
+            for at in [9000, 10100, 11100, 11500] {
+                assert_ne!(
+                    f04_tap(&mut state, &goals, &view, page, at).map(|a| a.0),
+                    Some(ActionTag::MemoryRefresh)
+                );
+            }
+        } else {
+            let action = f04_tap(&mut state, &goals, &view, page, 7100).unwrap();
+            assert_eq!((action.0, action.1.0[0]), (ActionTag::SelectCard, 968));
+        }
+    }
+}
+
+#[test]
+fn last_slot_spending_a_refresh_gives_the_new_card_its_title_window() {
+    let (goals, mut view) = f04_board();
+    let mut state = PowerState::default();
+    let page = PageId::MemoryOffer;
+    let last = &mut view.candidates[2];
+    last.title = None;
+    last.refresh_available = Some(true);
+    last.refresh_remaining = Some(2);
+    last.refresh_exhausted = false;
+    for t in [0, 1000] {
+        assert!(f04_tap(&mut state, &goals, &view, page, t).is_none());
+    }
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 4100).unwrap().0,
+        ActionTag::MemoryRefresh
+    );
+    view.candidates[2].refresh_remaining = Some(1);
+    for t in [5900, 6150] {
+        assert!(f04_tap(&mut state, &goals, &view, page, t).is_none());
+    }
+    view.candidates[2].title = Some("王国".into());
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 6400).unwrap().0,
+        ActionTag::SelectCard
+    );
+}
+
+#[test]
+fn s51_unread_refreshable_slots_never_imply_exhaustion() {
+    let (goals, mut view) = f04_board();
+    let mut state = PowerState::default();
+    for row in &mut view.candidates[1..] {
+        row.title = None;
+        row.refresh_available = Some(true);
+        row.refresh_remaining = Some(1);
+        row.refresh_exhausted = false;
+    }
+    for at in [0, 1000, 4500, 8000, 180_500] {
+        assert_eq!(
+            f04_tap(&mut state, &goals, &view, PageId::MemoryOffer, at),
+            None
+        );
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
+fn s53_late_target_preempts_neighbor_retry_after_the_animation() {
+    let (goals, mut view) = f04_board();
+    let mut state = PowerState::default();
+    let page = PageId::MemoryOffer;
+    view.candidates[1].title = None;
+    view.candidates[2].refresh_available = Some(true);
+    view.candidates[2].refresh_remaining = Some(6);
+    view.candidates[2].refresh_exhausted = false;
+    for at in [0, 1250] {
+        assert_eq!(f04_tap(&mut state, &goals, &view, page, at), None);
+    }
+    let refresh = Some((ActionTag::MemoryRefresh, LogicalPoint::new(961, 593)));
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 4250), refresh);
+    let mut miss = state.clone();
+    view.candidates[1].title = Some("女子".into());
+    assert_eq!(f04_tap(&mut miss, &goals, &view, page, 7250), refresh);
+
+    view.candidates[1].title = Some("王国".into());
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 6049), None);
+    let same_frame = context(page, 4251, 6050);
+    let cfg = PowerConfig {
+        memory_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        read(
+            state
+                .decide(&same_frame, &cfg, &view, &goals, None)
+                .unwrap()
+                .decision()
+        ),
+        None
+    );
+    for at in [6050, 7250] {
+        let mut restored = state.clone();
+        assert_eq!(
+            f04_tap(&mut restored, &goals, &view, page, at),
+            Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)))
+        );
+        assert!(!restored.memory_target_exhausted());
+    }
+    assert!(goals.wants(GoalKind::Memory, None));
+}
+
+#[test]
+fn s53_recommendation_alone_does_not_preempt_a_pending_refresh() {
+    let goals = memory();
+    let (_, mut view) = f04_board();
+    let page = PageId::MemoryOffer;
+    let mut state = PowerState::default();
+    view.candidates[2].refresh_available = Some(true);
+    view.candidates[2].refresh_remaining = Some(6);
+    view.candidates[2].refresh_exhausted = false;
+    let refresh = Some((ActionTag::MemoryRefresh, LogicalPoint::new(961, 593)));
+    f04_tap(&mut state, &goals, &view, page, 0);
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 1000), refresh);
+    view.candidates[1].recommended = Some(true);
+    view.candidates[1].effect = Some("叠加卡牌".into());
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 2800), None);
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 4000), refresh);
+}
+
+#[test]
+fn s53_memory_digit_motion_does_not_reopen_the_refresh_budget() {
+    let (goals, mut view) = f04_board();
+    let page = PageId::MemoryOffer;
+    let mut state = PowerState::default();
+    let refresh = Some((ActionTag::MemoryRefresh, LogicalPoint::new(639, 593)));
+    view.candidates[1].refresh_available = Some(true);
+    view.candidates[1].refresh_remaining = Some(2);
+    view.candidates[1].refresh_exhausted = false;
+    f04_tap(&mut state, &goals, &view, page, 0);
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 1000), refresh);
+    let mut paid = state.clone();
+    let mut unread = state.clone();
+    let mut shifted = view.clone();
+    shifted.candidates[1].counter =
+        MemoryCounter::from_bits((0..460).map(|i| (20..40).contains(&i)));
+    // 暂停恢复后仍需同槽同名且亮键才能补点。
+    let mut resumed = state.clone();
+    resumed.resume();
+    let mut obscured = shifted.clone();
+    obscured.candidates[1].title = None;
+    assert_eq!(f04_tap(&mut resumed, &goals, &obscured, page, 4000), None);
+    obscured.candidates[1].title = shifted.candidates[1].title.clone();
+    obscured.candidates[1].refresh_available = Some(false);
+    assert_eq!(f04_tap(&mut resumed, &goals, &obscured, page, 4250), None);
+    assert_eq!(f04_tap(&mut resumed, &goals, &shifted, page, 4500), refresh);
+
+    for (at, board) in [(2800, &shifted), (3050, &view), (3900, &shifted)] {
+        assert_eq!(f04_tap(&mut state, &goals, board, page, at), None);
+    }
+    assert_eq!(f04_tap(&mut state, &goals, &shifted, page, 4000), refresh);
+    for (at, board) in [
+        (5800, &shifted),
+        (6100, &view),
+        (7000, &view),
+        (8000, &shifted),
+    ] {
+        assert_eq!(f04_tap(&mut state, &goals, board, page, at), None);
+    }
+    assert_ne!(f04_tap(&mut state, &goals, &view, page, 8250), refresh);
+    assert!(!state.memory_target_exhausted());
+
+    // 同名但次数确实扣减，即使轮廓没有变化也应继续刷新。
+    view.candidates[1].refresh_remaining = Some(1);
+    assert_eq!(f04_tap(&mut paid, &goals, &view, page, 2800), None);
+    assert_eq!(f04_tap(&mut paid, &goals, &view, page, 3050), refresh);
+
+    // 次数读空时保留原有轮廓证据。
+    shifted.candidates[1].refresh_remaining = None;
+    assert_eq!(f04_tap(&mut unread, &goals, &shifted, page, 2800), None);
+    assert_eq!(f04_tap(&mut unread, &goals, &shifted, page, 3050), refresh);
+}
+
+#[test]
+fn s54_late_refresh_reopens_only_the_changed_memory_slot() {
+    let (goals, mut view) = f04_board();
+    let mut state = PowerState::default();
+    let page = PageId::MemoryOffer;
+    let left = Some((ActionTag::MemoryRefresh, LogicalPoint::new(317, 593)));
+    let pick = Some((ActionTag::SelectCard, LogicalPoint::new(324, 311)));
+    for card in &mut view.candidates[..2] {
+        card.refresh_available = Some(true);
+        card.refresh_exhausted = false;
+        card.refresh_remaining = Some(5);
+    }
+    for (t, expected) in [(0, None), (1000, left), (4000, left), (8200, None)] {
+        assert_eq!(f04_tap(&mut state, &goals, &view, page, t), expected);
+    }
+
+    let middle = Some((ActionTag::MemoryRefresh, LogicalPoint::new(639, 593)));
+    view.candidates[1].title = Some("渴望".into());
+    view.candidates[1].refresh_remaining = Some(4);
+    view.candidates[0].counter = MemoryCounter::from_bits((0..460).map(|i| i > 400));
+    for (title, remaining, expected) in [
+        ("约定", None, middle),
+        ("约定", Some(5), middle),
+        ("约定", Some(4), left),
+        ("女子", Some(5), left),
+        ("女子", Some(4), left),
+        ("王国", Some(4), pick),
+    ] {
+        view.candidates[0].title = Some(title.into());
+        view.candidates[0].refresh_remaining = remaining;
+        assert_eq!(
+            f04_tap(&mut state.clone(), &goals, &view, page, 8400),
+            expected,
+            "{title} {remaining:?}"
+        );
+    }
+
+    let (_, zero) = f04_board();
+    assert_eq!(f04_tap(&mut state, &goals, &zero, page, 8400), pick);
+    assert!(state.memory_target_exhausted());
+}
+
+#[test]
+fn s54_gray_frame_cannot_reopen_the_original_memory_refresh_budget() {
+    let page = PageId::MemoryOffer;
+    let middle = Some((ActionTag::MemoryRefresh, LogicalPoint::new(639, 593)));
+    let right = Some((ActionTag::MemoryRefresh, LogicalPoint::new(961, 593)));
+    for (flash, count) in [("压抑", 2), ("压抑", 3), ("渴望", 0)] {
+        for (restored, remaining, expected) in [("渴望", 3, right), ("压抑", 2, middle)] {
+            let (goals, mut view) = f04_board();
+            let mut state = PowerState::default();
+            view.candidates[2].refresh_exhausted = false;
+            view.candidates[2].refresh_remaining = Some(6);
+            for (t, title, n, enabled, action) in [
+                (0, "渴望", 3, true, None),
+                (1250, "渴望", 3, true, middle),
+                (4250, "渴望", 3, true, middle),
+                (8250, "渴望", 3, true, None),
+                (8500, flash, count, false, None),
+                (8750, restored, remaining, true, expected),
+            ] {
+                view.candidates[1].title = Some(title.into());
+                view.candidates[1].refresh_remaining = Some(n);
+                view.candidates[1].refresh_exhausted = n == 0;
+                view.candidates[1].refresh_available = Some(enabled);
+                view.candidates[2].refresh_available = Some(enabled);
+                assert_eq!(f04_tap(&mut state, &goals, &view, page, t), action);
+            }
+            assert!(!state.memory_target_exhausted());
+        }
+    }
+}
+
+#[test]
+fn s54_late_same_memory_spend_needs_a_verified_original_count() {
+    let page = PageId::MemoryOffer;
+    let left = Some((ActionTag::MemoryRefresh, LogicalPoint::new(317, 593)));
+    let middle = Some((ActionTag::MemoryRefresh, LogicalPoint::new(639, 593)));
+    for (retry, timeout, title, pixels, expected) in [
+        (Some(5), None, Some("约定"), 20, left),
+        (None, Some(5), Some("约定"), 20, left),
+        (None, Some(5), None, 20, middle),
+        (None, Some(5), Some("约定"), 21, middle),
+        (Some(4), Some(5), Some("约定"), 20, middle),
+    ] {
+        let (goals, mut view) = f04_board();
+        let mut state = PowerState::default();
+        for card in &mut view.candidates[..2] {
+            card.refresh_available = Some(true);
+            card.refresh_exhausted = false;
+            card.refresh_remaining = Some(5);
+        }
+        for (t, count, action) in [
+            (0, None, None),
+            (1000, None, left),
+            (4000, retry, left),
+            (8200, timeout, None),
+            (8400, Some(4), expected),
+        ] {
+            let card = &mut view.candidates[0];
+            card.title = if t == 8200 { title } else { Some("约定") }.map(Into::into);
+            card.refresh_remaining = count;
+            let width = if t == 8200 { pixels } else { 20 };
+            card.counter = MemoryCounter::from_bits((0..460).map(|i| i < width));
+            assert_eq!(f04_tap(&mut state, &goals, &view, page, t), action);
+        }
+        assert!(!state.memory_target_exhausted());
+    }
+}
+
+#[test]
 fn f04_memory_late_title_wins_over_unchanged_refresh_pixels() {
     let (goals, mut v) = f04_board();
     let mut s = PowerState::default();
@@ -616,6 +1013,99 @@ fn matches_pinned_python_power_trace() {
 }
 
 #[test]
+fn s52_missing_memory_border_retries_only_the_target_then_exits() {
+    let (goals, mut view) = f04_board();
+    view.candidates[1].title = Some("王国".into());
+    view.candidates[0].recommended = Some(true);
+    let mut state = PowerState::default();
+    let page = PageId::MemoryOffer;
+    let pick = Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)));
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 0), None);
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 1000), pick);
+    view.confirmation_ready = Some(true);
+    view.selection_readable = true;
+    assert_eq!(f04_tap(&mut state, &goals, &view, page, 2200), pick);
+    view.selected_center = Some(318);
+    let plan = state
+        .decide(
+            &context(page, 5201, 5200),
+            &PowerConfig {
+                memory_enabled: true,
+                ..Default::default()
+            },
+            &view,
+            &goals,
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        plan.decision(),
+        RuleDecision::Hold(sugar_core::PauseReason::ActionNeedsUser)
+    ));
+    assert!(state.take_memory_assignment().is_none());
+}
+
+#[test]
+fn s52_changed_memory_board_reselects_the_target_before_confirming() {
+    let (goals, mut view) = f04_board();
+    view.candidates[1].title = Some("王国".into());
+    let mut state = PowerState::default();
+    let page = PageId::MemoryOffer;
+    f04_tap(&mut state, &goals, &view, page, 0);
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 1000),
+        Some((ActionTag::SelectCard, LogicalPoint::new(646, 311)))
+    );
+    view.candidates.swap(1, 2);
+    view.confirmation_ready = Some(true);
+    view.selected_center = Some(640);
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 1600),
+        Some((ActionTag::SelectCard, LogicalPoint::new(968, 311)))
+    );
+    view.selected_center = Some(962);
+    assert_eq!(
+        f04_tap(&mut state, &goals, &view, page, 2200).unwrap().0,
+        ActionTag::MemoryConfirm
+    );
+    assert_eq!(
+        state
+            .take_memory_assignment()
+            .unwrap()
+            .title
+            .unwrap()
+            .as_str(),
+        "王国"
+    );
+}
+
+#[test]
+fn s52_plain_memory_still_confirms_a_verified_selection() {
+    let mut state = PowerState::default();
+    let goals = memory();
+    let mut view = PowerEvidence {
+        cards_ready: Some(true),
+        ..Default::default()
+    };
+    let mut decide = |at, view: &PowerEvidence| {
+        let ctx = context(PageId::MemoryOffer, at + 1, at);
+        read(
+            state
+                .decide(&ctx, &PowerConfig::default(), view, &goals, None)
+                .unwrap()
+                .decision(),
+        )
+    };
+    assert_eq!(
+        decide(0, &view),
+        Some((ActionTag::SelectCard, LogicalPoint::new(324, 311)))
+    );
+    view.selected_center = Some(318);
+    view.confirmation_ready = Some(true);
+    assert_eq!(decide(500, &view).unwrap().0, ActionTag::MemoryConfirm);
+}
+
+#[test]
 fn verified_exact_memory_assignment_does_not_credit_the_ledger() {
     let goals = ledger(GoalTarget::memory(
         "定向",
@@ -669,13 +1159,13 @@ fn verified_exact_memory_assignment_does_not_credit_the_ledger() {
 }
 
 #[test]
-fn unverified_dice_modal_cannot_propose_the_generic_confirm() {
+fn dice_history_leaves_ordinary_prompts_to_the_modal_rule() {
     let evidence = DiceEvidence {
         linked_dice: true,
         ..DiceEvidence::default()
     };
     let mut ctx = context(PageId::Confirmation, 1, 0);
-    assert_eq!(dice::decide(&ctx, &evidence), Some(RuleDecision::Idle));
+    assert_eq!(dice::decide(&ctx, &evidence), None);
     ctx.frame.flags.network_retry = true;
     assert_eq!(dice::decide(&ctx, &evidence), None);
 }

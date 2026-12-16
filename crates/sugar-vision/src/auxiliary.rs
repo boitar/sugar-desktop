@@ -267,51 +267,44 @@ pub(crate) fn obscured_tag_column(crop: Crop<'_>) -> bool {
     })
 }
 
+const AFFIX_NAME: usize = 14;
+const AFFIX_TIER: usize = 45;
+const AFFIX_END: usize = 55;
+
 struct TagRow {
     top: usize,
     bottom: usize,
-    locale: &'static str,
     complete: bool,
-    name_start: usize,
-    digit_start: usize,
-    closing: usize,
 }
 
 fn codex_affix_rows(crop: Crop<'_>) -> Option<(Vec<TagRow>, usize, bool)> {
     let mask = |x, y| orange_tag(crop, x, y);
     let mut rows = Vec::new();
-    for (locale, opening, name_start, digit_start, closing) in
-        [("zh-CN", 9, 14, 45, 55), ("zh-TW", 18, 24, 55, 65)]
-    {
-        let active = (0..255).filter(|y| (opening..opening + 4).any(|x| mask(x, *y as usize)));
-        for (top, bottom) in chunks(active, 1) {
-            let top = top as usize;
-            let bottom = bottom as usize + 1;
-            let height = bottom - top;
-            if height < 4 || (top..bottom).any(|y| (0..opening).any(|x| mask(x, y))) {
-                continue;
-            }
-            let bracket = (opening..opening + 4)
-                .map(|x| (top..bottom).filter(|y| mask(x, *y)).count())
-                .max()?;
-            if bracket < height - 2 {
-                continue;
-            }
-            let complete = (14..=15).contains(&height)
-                && (top..bottom)
-                    .filter(|y| (closing..closing + 5).any(|x| mask(x, *y)))
-                    .count()
-                    >= 12;
-            rows.push(TagRow {
-                top,
-                bottom,
-                locale,
-                complete,
-                name_start,
-                digit_start,
-                closing,
-            });
+    let opening = 9;
+    let active = (0..255).filter(|y| (opening..opening + 4).any(|x| mask(x, *y as usize)));
+    for (top, bottom) in chunks(active, 1) {
+        let top = top as usize;
+        let bottom = bottom as usize + 1;
+        let height = bottom - top;
+        if height < 4 || (top..bottom).any(|y| (0..opening).any(|x| mask(x, y))) {
+            continue;
         }
+        let bracket = (opening..opening + 4)
+            .map(|x| (top..bottom).filter(|y| mask(x, *y)).count())
+            .max()?;
+        if bracket < height - 2 {
+            continue;
+        }
+        let complete = (14..=15).contains(&height)
+            && (top..bottom)
+                .filter(|y| (AFFIX_END..AFFIX_END + 5).any(|x| mask(x, *y)))
+                .count()
+                >= 12;
+        rows.push(TagRow {
+            top,
+            bottom,
+            complete,
+        });
     }
     rows.sort_by_key(|r| r.top);
     let unmatched = (0..255).filter(|y| {
@@ -339,11 +332,7 @@ pub fn codex_affixes(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Option<Va
     for TagRow {
         top,
         bottom,
-        locale,
         complete,
-        name_start,
-        digit_start,
-        closing,
     } in rows
     {
         if !complete {
@@ -351,12 +340,12 @@ pub fn codex_affixes(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Option<Va
             full += usize::from(top < 255 - 17);
             continue;
         }
-        let models = &entry.codex_affixes["models"][locale];
-        let name_bits = Glyph::from_mask(digit_start - name_start, bottom - top, |x, y| {
-            mask(x + name_start, y + top)
+        let models = &entry.codex_affixes["models"]["zh-CN"];
+        let name_bits = Glyph::from_mask(AFFIX_TIER - AFFIX_NAME, bottom - top, |x, y| {
+            mask(x + AFFIX_NAME, y + top)
         });
-        let tier_bits = Glyph::from_mask(closing - digit_start, bottom - top, |x, y| {
-            mask(x + digit_start, y + top)
+        let tier_bits = Glyph::from_mask(AFFIX_END - AFFIX_TIER, bottom - top, |x, y| {
+            mask(x + AFFIX_TIER, y + top)
         });
         let family = label(&name_bits, &models["families"], "family", 0.76);
         let model = family
@@ -408,15 +397,15 @@ pub(crate) fn codex_affixes_ocr(
             evidence.unread_full_rows += usize::from(row.top < 255 - 17);
             continue;
         }
-        let start = row.name_start as i32;
+        let start = AFFIX_NAME as i32;
         let region = Rect {
             x: area.x + start,
             y: area.y + row.top as i32 - 1,
-            w: row.closing as i32 - start,
+            w: AFFIX_END as i32 - start,
             h: (row.bottom - row.top) as i32 + 2,
         };
-        let digit_ink = (row.top..row.bottom)
-            .any(|y| (row.digit_start..row.closing).any(|x| orange_tag(crop, x, y)));
+        let digit_ink =
+            (row.top..row.bottom).any(|y| (AFFIX_TIER..AFFIX_END).any(|x| orange_tag(crop, x, y)));
         entry_ocr::read_affix(&mut evidence, pixels, entry, provider, region, digit_ink);
     }
     evidence.bottom_clear = !evidence.visible.is_empty() && bottom_clear;

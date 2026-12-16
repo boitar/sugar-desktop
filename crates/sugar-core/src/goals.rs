@@ -1438,6 +1438,22 @@ impl GoalLedger {
         self.required_status() == GoalStatus::Collected
     }
 
+    pub(crate) fn qualified_for_stall_protection(&self) -> bool {
+        if self.items.values().any(GoalItem::required) {
+            return self.required_complete();
+        }
+        // No mandatory threshold: only a fully verified, nonempty plan is worth protecting.
+        self.all_targets_verified()
+    }
+
+    pub(crate) fn all_targets_verified(&self) -> bool {
+        self.items.values().any(|item| item.total() > 0)
+            && self
+                .items
+                .iter()
+                .all(|(&kind, item)| self.progress_known(kind) && item.remaining() == 0)
+    }
+
     fn required_status(&self) -> GoalStatus {
         let mut status = GoalStatus::Collected;
         for (&kind, item) in &self.items {
@@ -1783,19 +1799,33 @@ impl DestinyScoring {
         if visible.len() == 1 {
             return DestinySelection::Single;
         }
-        if !visible.is_empty() && self.entries.is_empty() {
+        if (!visible.is_empty() && self.entries.is_empty()) || visible.iter().any(Option::is_none) {
             return DestinySelection::Wait;
         }
+        self.best_known(
+            ledger,
+            visible.iter().map(Option::as_ref),
+            priorities,
+            debug,
+        )
+    }
+
+    /// Keep physical indices even when the board contains empty or unread slots.
+    pub(crate) fn best_known<'a>(
+        &self,
+        ledger: &GoalLedger,
+        slots: impl Iterator<Item = Option<&'a DestinyName>>,
+        priorities: &[DestinyName],
+        debug: bool,
+    ) -> DestinySelection {
         let weights = self.weights(ledger);
         let mut best = -10.0;
         let mut selected = None;
         let mut preferred = None;
         let mut best_rank = priorities.len();
         let mut unknown = false;
-        for (index, name) in visible.iter().enumerate() {
-            let Some(name) = name else {
-                return DestinySelection::Wait;
-            };
+        for (index, name) in slots.enumerate() {
+            let Some(name) = name else { continue };
             let Some(score) = self.score(name, &weights) else {
                 unknown = true;
                 continue;

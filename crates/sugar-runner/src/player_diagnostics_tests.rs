@@ -253,6 +253,88 @@ fn fallback_keeps_first_sent_image_until_confirmed_departure_and_shares_the_even
 }
 
 #[test]
+fn same_page_fallback_pairs_only_a_sent_confirmation_and_a_verified_new_board() {
+    use sugar_core::route_events::EventTextReview;
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.identity = EventIdentity::Verified;
+    event.stage = Some("stage1".into());
+    event.board = Some(BoardFingerprint(11));
+    event.text_review = Some(EventTextReview {
+        title: Some("迷宫".into()),
+        options: vec![None],
+        issue: Some(EventReviewIssue::IncompleteOptions),
+    });
+    for report in [
+        DeliveryReport::Sent,
+        DeliveryReport::NotSent,
+        DeliveryReport::DeliveryUnknown,
+    ] {
+        for change_stage in [false, true] {
+            let mut trace = IncidentTrace::default();
+            let mut current = rules.clone();
+            let observe = |trace: &mut IncidentTrace,
+                           seq,
+                           rules: &RoundObservation,
+                           action: Option<ActionTag>| {
+                let mut shot = ocr_shot(seq, PageId::Event);
+                Arc::make_mut(&mut shot.diagnosis).frame.motion =
+                    Some(sugar_core::MotionFingerprint(seq));
+                let step = action.map_or(EngineStep::Wait(WaitReason::Idle), |tag| {
+                    click(seq, tag, 640, 576)
+                });
+                inspect(trace, &shot, rules, step, action.map(|_| 1))
+            };
+            for (seq, action, delivered) in [
+                (1, ActionTag::EventChoice, DeliveryReport::Sent),
+                (2, ActionTag::EventFallbackConfirm, report),
+            ] {
+                current.route.event.selected = if seq == 1 {
+                    SelectionProof::SameBoard
+                } else {
+                    SelectionProof::Selected
+                };
+                assert!(observe(&mut trace, seq, &current, Some(action)).is_none());
+                assert!(trace.delivery(AttemptId(seq), delivered, None).is_none());
+            }
+            current.route.event.text_review = None;
+            current.route.event.selected = SelectionProof::SameBoard;
+            assert!(observe(&mut trace, 3, &current, None).is_none());
+            if change_stage {
+                current.route.event.stage = Some("stage2".into());
+            } else {
+                current.route.event.board = Some(BoardFingerprint(22));
+            }
+            current.route.event.title_folded = true;
+            let reveal = change_stage.then_some(ActionTag::EventTitleReveal);
+            assert!(observe(&mut trace, 4, &current, reveal).is_none());
+            if reveal.is_some() {
+                trace.delivery(AttemptId(4), DeliveryReport::Sent, None);
+            }
+            current.route.event.title_folded = false;
+            current.route.event.selected = SelectionProof::Selected;
+            assert!(observe(&mut trace, 5, &current, None).is_none());
+            current.route.event.selected = SelectionProof::SameBoard;
+            current.route.event.partial = true;
+            assert!(observe(&mut trace, 6, &current, None).is_none());
+            current.route.event.partial = false;
+            let result = observe(&mut trace, 7, &current, None);
+            assert_eq!(result.is_some(), report == DeliveryReport::Sent);
+            if let Some(record) = result {
+                assert_eq!(record.details["outcome"], "advanced");
+                assert_eq!(record.details["attemptId"], 2);
+                assert_eq!(record.details["deliveryReport"], "Sent");
+                assert_eq!(record.details["action"], "EventFallbackConfirm");
+                assert_eq!(record.frames.len(), 2);
+                assert_eq!(record.frames[0].diagnosis.frame.sequence, 1);
+                assert_eq!(record.frames[1].diagnosis.frame.sequence, 7);
+            }
+            assert!(observe(&mut trace, 8, &current, None).is_none());
+        }
+    }
+}
+
+#[test]
 fn receipt_fallback_requires_ocr_timeout_sent_and_new_page() {
     let rules = RoundObservation::default();
     let mut trace = IncidentTrace::default();
@@ -347,7 +429,7 @@ fn receipt_fallback_requires_ocr_timeout_sent_and_new_page() {
 }
 
 #[test]
-fn takeover_and_failed_recovery_report_blocked_but_user_pause_does_not() {
+fn abnormal_takeover_is_recorded_but_user_pause_is_not() {
     let mut trace = IncidentTrace::default();
     let frame = shot(1, PageId::Battle);
     let mut hold = |reason| {
@@ -364,17 +446,212 @@ fn takeover_and_failed_recovery_report_blocked_but_user_pause_does_not() {
         PauseReason::RunComplete,
         PauseReason::QualifiedPlanUnavailable,
         PauseReason::OctopusTargetFound,
+        PauseReason::S3Qualified,
         PauseReason::S5QualifiedFinalShop,
+        PauseReason::QualifiedCollapse,
         PauseReason::BattleComplete,
         PauseReason::SortieComplete,
     ] {
         assert!(hold(reason).is_none());
     }
+    let protected = hold(PauseReason::QualifiedStall).unwrap();
+    assert_eq!(protected.details["reason"], "QualifiedStall");
+    assert!(protected.key.ends_with(":qualifiedStall"));
     let takeover = hold(PauseReason::BattleTakeover).unwrap();
-    let failed = IncidentTrace::recovery_failed(Season::S5, Recovery::Watchdog, true, Some(frame));
     assert_eq!(takeover.details["outcome"], "blocked");
-    assert_eq!(failed.details["outcome"], "blocked");
-    assert_eq!(failed.details["retryScheduled"], true);
+}
+
+#[test]
+fn recovering_the_original_event_does_not_finish_until_the_game_progresses() {
+    for (same_page, delivery) in [
+        (false, DeliveryReport::NotSent),
+        (true, DeliveryReport::Sent),
+    ] {
+        let mut trace = IncidentTrace::default();
+        let before = shot(1, PageId::Event);
+        let mut rules = RoundObservation::default();
+        rules.route.event.identity = EventIdentity::Verified;
+        rules.route.event.board = Some(BoardFingerprint(1));
+        trace.remember(&IncidentObservation {
+            now_ms: 500,
+            season: Season::S3,
+            visit: PageVisit(1),
+            confirmed: true,
+            postcondition: false,
+            step: &EngineStep::Wait(WaitReason::Idle),
+            image: &before.image,
+            diagnosis: &before.diagnosis,
+            rules: &rules,
+            fallback_ordinal: None,
+        });
+        let failure = shot(2, PageId::Unknown);
+        let record = trace
+            .intervention(
+                1000,
+                3,
+                failure.diagnosis.frame,
+                Some(failure),
+                None,
+                DiagnosticIncident {
+                    key: String::new(),
+                    title: "未知画面".into(),
+                    frames: Vec::new(),
+                    details: json!({"kind":"localRecovery","outcome":"blocked"}),
+                },
+            )
+            .unwrap();
+        trace.intervention_step(1000, &click(2, ActionTag::UnknownSafeTap, 640, 30), false);
+        trace.delivery(AttemptId(2), DeliveryReport::Sent, None);
+        for seq in 3..=6 {
+            let current = shot(
+                seq,
+                if !same_page && seq == 6 {
+                    PageId::Route
+                } else {
+                    PageId::Event
+                },
+            );
+            rules.route.event.board = Some(BoardFingerprint(if seq >= 5 { 2 } else { 1 }));
+            rules.route.event.partial = seq == 5;
+            let action = click(seq, ActionTag::EventChoice, 630, 400);
+            let result = trace.progress(
+                &IncidentObservation {
+                    now_ms: 500 * seq,
+                    season: Season::S3,
+                    visit: PageVisit(2),
+                    confirmed: true,
+                    postcondition: true,
+                    step: &action,
+                    image: &current.image,
+                    diagnosis: &current.diagnosis,
+                    rules: &rules,
+                    fallback_ordinal: None,
+                },
+                3,
+                false,
+                false,
+            );
+            if seq < 6 {
+                assert!(result.is_none());
+                trace.delivery(AttemptId(seq), delivery, None);
+            } else {
+                let result = result.unwrap();
+                assert_eq!(result.key, record.key);
+                assert_eq!(result.details["recoveryOutcome"], "resumedOriginalRound");
+                assert_eq!(result.details["evidenceFrames"]["after"]["sequence"], 6);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_receipt_can_finish_original_round_recovery_on_an_interrupt() {
+    let mut trace = IncidentTrace::default();
+    let failure = shot(2, PageId::Unknown);
+    trace
+        .intervention(
+            1000,
+            3,
+            failure.diagnosis.frame,
+            Some(failure),
+            None,
+            DiagnosticIncident {
+                key: String::new(),
+                title: "解卡".into(),
+                frames: Vec::new(),
+                details: json!({}),
+            },
+        )
+        .unwrap();
+    let notice = shot(3, PageId::ItemReceipt);
+    let rules = RoundObservation::default();
+    let receipt = EngineStep::Collected(sugar_core::ReceiptEvidence {
+        transaction: sugar_core::TransactionId(1),
+        action: ActionTag::FreeRewardConfirm,
+    });
+    let mut view = IncidentObservation {
+        now_ms: 1500,
+        season: Season::S3,
+        visit: PageVisit(2),
+        confirmed: false,
+        postcondition: false,
+        step: &receipt,
+        image: &notice.image,
+        diagnosis: &notice.diagnosis,
+        rules: &rules,
+        fallback_ordinal: None,
+    };
+    assert!(trace.progress(&view, 3, false, false).is_none());
+    view.confirmed = true;
+    assert_eq!(
+        trace.progress(&view, 3, false, false).unwrap().details["recoveryOutcome"],
+        "resumedOriginalRound"
+    );
+}
+
+#[test]
+fn restarted_game_is_only_complete_after_verified_gameplay_in_the_new_round() {
+    let mut trace = IncidentTrace::default();
+    let frame = shot(1, PageId::Shop);
+    let rules = RoundObservation::default();
+    let failure = trace
+        .intervention(
+            500,
+            7,
+            frame.diagnosis.frame,
+            Some(frame.clone()),
+            None,
+            DiagnosticIncident {
+                key: String::new(),
+                title: "恢复".into(),
+                frames: vec![],
+                details: json!({"kind":"recoveryRequested","outcome":"blocked"}),
+            },
+        )
+        .unwrap();
+    let launched = trace
+        .host_result(700, AttemptId(1), true, true, false, true)
+        .unwrap();
+    assert_eq!(failure.key, launched.key);
+    assert_eq!(launched.details["recoveryOutcome"], "unknown");
+    let wait = EngineStep::Wait(WaitReason::Idle);
+    for (sequence, page, round, confirmed) in [
+        (2, PageId::Home, 7, true),
+        (3, PageId::Formation, 7, true),
+        (4, PageId::Route, 8, false),
+        (5, PageId::Route, 8, true),
+    ] {
+        let frame = shot(sequence, page);
+        let record = trace.progress(
+            &IncidentObservation {
+                now_ms: sequence * 500,
+                season: Season::S5,
+                visit: PageVisit(sequence),
+                confirmed,
+                postcondition: false,
+                step: &wait,
+                image: &frame.image,
+                diagnosis: &frame.diagnosis,
+                rules: &rules,
+                fallback_ordinal: None,
+            },
+            round,
+            false,
+            false,
+        );
+        assert_eq!(record.is_some(), sequence == 5);
+        if let Some(record) = record {
+            assert_eq!(record.key, failure.key);
+            assert_eq!(record.details["recoveryOutcome"], "gameRestarted");
+            assert_eq!(
+                record.frames.len(),
+                1,
+                "identical pixels share one stored image"
+            );
+            assert_eq!(record.details["evidenceFrames"]["after"]["index"], 0);
+            assert_eq!(record.details["evidenceFrames"]["after"]["sequence"], 5);
+        }
+    }
 }
 
 #[test]
@@ -384,10 +661,10 @@ fn recovery_keeps_unknown_or_stalled_page_only_for_actual_restart_requests() {
         (1, PageId::Unknown, Recovery::StaticUnknown, None, false),
         (2, PageId::Unknown, Recovery::ClearRecognition, None, false),
         (3, PageId::Unknown, Recovery::StaticUnknown, Some(3), true),
-        (4, PageId::Unknown, Recovery::StaticUnknown, Some(4), false),
+        (4, PageId::Unknown, Recovery::StaticUnknown, Some(4), true),
         (5, PageId::Battle, Recovery::Watchdog, Some(5), true),
         (6, PageId::Loading, Recovery::Watchdog, Some(6), true),
-        (7, PageId::Login, Recovery::Watchdog, Some(7), false),
+        (7, PageId::Login, Recovery::Watchdog, Some(7), true),
         (8, PageId::Shop, Recovery::Watchdog, Some(8), true),
     ] {
         let mut frame = shot(seq, page);
@@ -464,6 +741,47 @@ fn shop_cancel_loop_emits_one_key_with_matching_frames_and_real_changes_reset_it
             .collect::<Vec<_>>(),
         [2, 3, 4]
     );
+    let mut cancel_chain = records.remove(0);
+    for (i, frame) in cancel_chain.frames.iter_mut().enumerate() {
+        frame.image = RgbaFrame::new(vec![i as u8; sugar_vision::FRAME_BYTES]).unwrap();
+    }
+    let failure = cancel_chain.frames[2].clone();
+    let mut trace_after_cancel = IncidentTrace::default();
+    let start = trace_after_cancel
+        .intervention(
+            2000,
+            3,
+            failure.diagnosis.frame,
+            Some(failure),
+            None,
+            cancel_chain,
+        )
+        .unwrap();
+    let mut after = shot(5, PageId::Route);
+    after.image = RgbaFrame::new(vec![3; sugar_vision::FRAME_BYTES]).unwrap();
+    let result = trace_after_cancel
+        .progress(
+            &IncidentObservation {
+                now_ms: 2500,
+                season: Season::S3,
+                visit: PageVisit(3),
+                confirmed: true,
+                postcondition: false,
+                step: &EngineStep::Wait(WaitReason::Idle),
+                image: &after.image,
+                diagnosis: &after.diagnosis,
+                rules: &shop,
+                fallback_ordinal: None,
+            },
+            3,
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(start.key, result.key);
+    assert_eq!(result.frames.len(), 4);
+    assert_eq!(result.details["evidenceFrames"]["intermediate"]["index"], 1);
+    assert_eq!(result.frames[1].diagnosis.frame.page, PageId::Confirmation);
     for n in 11..=20 {
         shop.route.shop.credits = Some(n * 100);
         let seq = u64::from(n * 2);
@@ -543,19 +861,19 @@ fn blocked_event_has_bounded_recheck_windows_and_resets_on_recognition() {
             rules: event,
         })
     };
-    let records = (0..20)
+    let records = (0..90)
         .filter_map(|tick| inspect(&mut trace, &event, tick * 1000))
         .collect::<Vec<_>>();
-    assert_eq!(records.len(), 2);
-    assert_eq!(records[0].key, records[1].key);
+    assert_eq!(records.len(), 9);
+    assert!(records.iter().all(|record| record.key == records[0].key));
     event.route.event.identity = EventIdentity::Verified;
-    assert!(inspect(&mut trace, &event, 20_000).is_none());
+    assert!(inspect(&mut trace, &event, 90_000).is_none());
     event.route.event.identity = EventIdentity::Unknown;
     event.route.event.text_review.as_mut().unwrap().title = Some("控制".into());
-    assert!(inspect(&mut trace, &event, 21_000).is_none());
-    assert!(inspect(&mut trace, &event, 22_000).is_none());
+    assert!(inspect(&mut trace, &event, 91_000).is_none());
+    assert!(inspect(&mut trace, &event, 92_000).is_none());
     assert_ne!(
-        inspect(&mut trace, &event, 27_000).unwrap().key,
+        inspect(&mut trace, &event, 97_000).unwrap().key,
         records[0].key
     );
 }
@@ -622,6 +940,46 @@ fn event_training_samples_classify_and_deduplicate_confirmed_boards() {
             .unwrap();
         assert_eq!(repeat.key, sample.key);
     }
+}
+
+#[test]
+fn event_variant_at_choice_is_not_a_wait_or_a_claim_of_progress() {
+    let mut rules = RoundObservation::default();
+    let event = &mut rules.route.event;
+    event.identity = EventIdentity::Verified;
+    event.option_variant = true;
+    event.text_review = Some(sugar_core::route_events::EventTextReview {
+        title: Some("坚定的信念".into()),
+        options: vec![Some("反驳布道".into())],
+        issue: None,
+    });
+    let mut trace = IncidentTrace::default();
+    let idle = EngineStep::Wait(WaitReason::Idle);
+    let start = ocr_shot(240, PageId::Event);
+    assert!(inspect(&mut trace, &start, &rules, idle.clone(), None).is_none());
+    let choice = ocr_shot(241, PageId::Event);
+    let tap = click(241, ActionTag::EventChoice, 640, 580);
+    let sample = inspect(&mut trace, &choice, &rules, tap, None).unwrap();
+    assert_eq!(sample.details["sample"], "optionVariant");
+    assert_eq!(sample.details["outcome"], "selecting");
+    assert_eq!(sample.frames[0].diagnosis.frame.sequence, 241);
+    assert!(!sample.title.contains("等待"));
+    assert!(
+        trace
+            .delivery(AttemptId(241), DeliveryReport::Sent, None)
+            .is_none()
+    );
+    rules.route.event.selected = SelectionProof::Selected;
+    let confirm = ocr_shot(244, PageId::Event);
+    let tap = click(244, ActionTag::EventConfirm, 640, 580);
+    assert!(inspect(&mut trace, &confirm, &rules, tap, None).is_none());
+    assert!(
+        trace
+            .delivery(AttemptId(244), DeliveryReport::Sent, None)
+            .is_none()
+    );
+    let route = ocr_shot(245, PageId::Route);
+    assert!(inspect(&mut trace, &route, &rules, idle, None).is_none());
 }
 
 #[test]

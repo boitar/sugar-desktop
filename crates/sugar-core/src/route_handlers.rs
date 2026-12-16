@@ -355,6 +355,7 @@ impl Routes {
         ledger: &GoalLedger,
     ) -> RouteNeeds {
         let mut needs = needs_from_ledger(ledger, &cfg.gear_profiles, self.map.progress);
+        needs.no_preset_removal = observation.shop.removal_stopped(&cfg.shop);
         if let Some(card) = observation.card_demand {
             needs.card_event = card.event;
             needs.card_train = card.ordinary;
@@ -364,6 +365,20 @@ impl Routes {
     }
 
     pub fn decide(
+        &mut self,
+        ctx: &RuleContext,
+        cfg: &RouteConfig,
+        observation: &RouteObservation,
+        ledger: &GoalLedger,
+    ) -> Option<RuleDecision> {
+        if self.event_is_ready(ctx) {
+            self.events.observe_transition(ctx, &observation.event);
+        }
+        self.decide_observed(ctx, cfg, observation, ledger)
+    }
+
+    /// Main loop entry after observe() has applied transitions on this frame.
+    pub(crate) fn decide_observed(
         &mut self,
         ctx: &RuleContext,
         cfg: &RouteConfig,
@@ -410,7 +425,11 @@ impl Routes {
             PageId::Event => {
                 let mut config = cfg.event.clone();
                 let quotas = ledger.quota_remaining();
-                config.remove_remaining = quotas.remove.min(u64::from(u16::MAX)) as u16;
+                config.remove_remaining = if observation.shop.removal_stopped(&cfg.shop) {
+                    0
+                } else {
+                    quotas.remove.min(u64::from(u16::MAX)) as u16
+                };
                 config.copy_remaining = quotas.copy.min(u64::from(u16::MAX)) as u16;
                 for slot in GearSlot::ALL {
                     if ledger.mark_reserved(slot) {
@@ -422,7 +441,8 @@ impl Routes {
                         }
                     }
                 }
-                self.events.decide(ctx, &config, &observation.event)
+                self.events
+                    .decide_observed(ctx, &config, &observation.event)
             }
             PageId::Shop => {
                 let mut config = cfg.shop;
@@ -632,5 +652,77 @@ fn gear_demand(
                 || need.item.has_priorities() && targets.iter().any(|p| !p.event_only),
         ),
         needs_slot: ledger.mark_reserved(slot),
+    }
+}
+
+#[test]
+fn r09_empty_removal_preset_changes_route_and_event_but_not_the_ledger() {
+    use crate::{
+        EventQuotas, FrameSnapshot, GoalActor, GoalConfig, GoalSection, InputCommand, LogicalPoint,
+        route_events::{EventIdentity, EventOption, RewardKind},
+        route_map::route_weights,
+    };
+    for (enabled, empty, copy) in [
+        (true, false, 0),
+        (true, true, 0),
+        (false, true, 0),
+        (true, true, 1),
+    ] {
+        let quotas = EventQuotas { remove: 1, copy };
+        let ledger = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Top,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: false,
+            quotas,
+            targets: vec![],
+        });
+        let mut routes = Routes::default();
+        let mut cfg = RouteConfig::default();
+        cfg.shop.skip_removal_without_preset = enabled;
+        cfg.event.enabled = true;
+        cfg.event.smart = true;
+        let mut obs = RouteObservation::default();
+        obs.shop.no_removal_preset = empty;
+        let stopped = enabled && empty;
+        let needs = routes.route_needs(&cfg, &obs, &ledger);
+        let weights = route_weights(&needs, &cfg.map, false).0;
+        assert_eq!(weights[2] > weights[4], !stopped || copy > 0);
+        cfg.map.route_order = vec![RouteNode::Shop, RouteNode::Event];
+        let custom = route_weights(&needs, &cfg.map, false).0;
+        assert!(custom[4] > custom[2]);
+        obs.event.identity = EventIdentity::Verified;
+        obs.event.stage = Some("test".into());
+        obs.event.event_id = Some("test".into());
+        for (key, kind) in [
+            ("remove", RewardKind::Remove),
+            ("credits", RewardKind::Credits),
+        ] {
+            let mut option = EventOption {
+                key: key.into(),
+                available: Some(true),
+                ..Default::default()
+            };
+            option.direct.kinds.push(kind);
+            option.direct.remove = u16::from(kind == RewardKind::Remove);
+            obs.event.options.push(option);
+        }
+        let ctx = RuleContext {
+            frame: FrameSnapshot {
+                subtype: Some(2),
+                ..FrameSnapshot::known(1, PageId::Event)
+            },
+            visit: PageVisit(1),
+            now_ms: 1000,
+            has_suspended: false,
+        };
+        let Some(RuleDecision::Offer(a)) = routes.decide(&ctx, &cfg, &obs, &ledger) else {
+            panic!("missing event choice")
+        };
+        assert_eq!(
+            a.input_command(),
+            &InputCommand::Tap(LogicalPoint::new(if stopped { 807 } else { 472 }, 575))
+        );
+        assert_eq!(ledger.quota_remaining(), quotas);
     }
 }

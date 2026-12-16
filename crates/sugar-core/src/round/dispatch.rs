@@ -19,8 +19,7 @@ struct ConfirmedRound<'a> {
     takeovers: &'a mut Takeovers,
     route_survey: &'a mut crate::route_survey_runtime::SurveyRuntime,
     team_start: &'a mut Option<(AttemptId, u64)>,
-    codex_entry_pending: &'a mut Option<(AttemptId, u64, crate::codex_entry::CodexDetails)>,
-    restarting_round: bool,
+    codex_entry_pending: &'a mut Option<PendingCodexEntry>,
     modal_tracker: &'a mut ModalTracker,
 }
 
@@ -31,28 +30,30 @@ impl Round {
         input: &FrameInput<'_>,
         output: &mut FrameOutput,
     ) -> (EngineStep, Option<crate::reward_flow::VerifiedReward>) {
-        let mut round = ConfirmedRound {
-            combat: &mut self.combat,
-            sortie: &mut self.sortie,
-            common: &mut self.common,
-            routes: &mut self.routes,
-            goals: &mut self.goals,
-            rewards: &mut self.rewards,
-            entry: &mut self.entry,
-            codex: &mut self.codex,
-            season: &mut self.season,
-            octopus: &mut self.octopus,
-            takeovers: &mut self.takeovers,
-            route_survey: &mut self.route_survey,
-            team_start: &mut self.team_start,
-            codex_entry_pending: &mut self.codex_entry_pending,
-            restarting_round: self.engine.restarting_round(),
-            modal_tracker: &mut self.modal_tracker,
-        };
         let config = &mut self.config;
         self.engine
-            .on_reward_frame(now_ms, input.frame, &input.readback, |context| {
+            .on_reward_frame(now_ms, input.frame, &input.readback, |context, feedback| {
+                let mut round = ConfirmedRound {
+                    combat: &mut self.combat,
+                    sortie: &mut self.sortie,
+                    common: &mut self.common,
+                    routes: &mut self.routes,
+                    goals: &mut self.goals,
+                    rewards: &mut self.rewards,
+                    entry: &mut self.entry,
+                    codex: &mut self.codex,
+                    season: &mut self.season,
+                    octopus: &mut self.octopus,
+                    takeovers: &mut self.takeovers,
+                    route_survey: &mut self.route_survey,
+                    team_start: &mut self.team_start,
+                    codex_entry_pending: &mut self.codex_entry_pending,
+                    modal_tracker: &mut self.modal_tracker,
+                };
                 // Only confirmed frames reach this point. Crystal and network guards retain priority.
+                if matches!(context.frame.page, PageId::Home | PageId::HomeAlternate) {
+                    self.confirmed_entry = None;
+                }
                 if round
                     .common
                     .withdrawal_wait(&context, input.original.common.checkpoint)
@@ -60,7 +61,9 @@ impl Round {
                     output.domain = DecisionDomain::Common;
                     return RuleDecision::Idle;
                 }
-                if let Some(decision) = round.sync_entry(context.frame, config) {
+                if let Some(decision) =
+                    round.sync_entry(context.frame, &input.original.codex, config)
+                {
                     output.domain = DecisionDomain::Entry;
                     return decision;
                 }
@@ -79,6 +82,7 @@ impl Round {
                     );
                 }
                 let view = DecisionFrame {
+                    feedback,
                     context: &context,
                     input,
                     config,
@@ -94,30 +98,61 @@ impl Round {
 }
 
 struct DecisionFrame<'a> {
+    feedback: crate::engine::RuleFeedback<'a>,
     context: &'a RuleContext,
     input: &'a FrameInput<'a>,
     config: &'a RoundConfig,
     season_config: &'a SeasonConfig,
 }
 
+impl DecisionFrame<'_> {
+    fn rewards<'a>(
+        &'a self,
+        goals: &'a GoalLedger,
+        routes: &'a Routes,
+        common: &'a CommonState,
+        watch_octopus: bool,
+    ) -> RewardFrame<'a> {
+        RewardFrame {
+            ctx: self.context,
+            feedback: self.feedback,
+            original: self.input.original,
+            config: self.config,
+            goals,
+            routes,
+            common,
+            transaction: self.input.id,
+            watch_octopus,
+        }
+    }
+}
 impl ConfirmedRound<'_> {
     fn sync_entry(
         &mut self,
         frame: FrameSnapshot,
+        codex: &CodexEvidence,
         config: &mut RoundConfig,
     ) -> Option<RuleDecision> {
         if config.disable_route_survey && frame.page == PageId::Route {
             *self.route_survey = Default::default();
         }
         self.route_survey.observe(frame.page);
-        if let Some((_, sequence, details)) = *self.codex_entry_pending
-            && frame.sequence > sequence
-            && !frame.flags.network_retry
-            && matches!(
-                frame.page,
-                PageId::Formation | PageId::NightmarePrompt | PageId::Route | PageId::Battle
-            )
+        if let Some(pending) = *self.codex_entry_pending
+            && frame.sequence > pending.sequence
+            && !frame.is_interrupt()
         {
+            // 请求返回不代表已经离开，迟到的编队仍可能来自这次进入。
+            match frame.page {
+                PageId::Formation | PageId::NightmarePrompt | PageId::Route | PageId::Battle => {}
+                PageId::CodexSlot if !codex.changed_from(pending.slot, pending.details) => {
+                    return None;
+                }
+                _ => {
+                    *self.codex_entry_pending = None;
+                    self.entry.revoke_verified_team();
+                    return None;
+                }
+            }
             let settling = self.entry.active_run();
             // Formation already settles via common_priority. Prompts or in-run
             // pages may arrive first, so close the old round here before changing
@@ -136,7 +171,7 @@ impl ConfirmedRound<'_> {
             } else if settling {
                 return None;
             }
-            config.apply_entered_codex(Some(details), self.goals);
+            config.apply_entered_codex(Some(pending.details), self.goals);
             *self.codex_entry_pending = None;
         }
         None
@@ -187,6 +222,9 @@ impl ConfirmedRound<'_> {
         ) {
             *self.team_start = None;
         }
+        if self.rewards.power.exited_workshop_choice(frame) {
+            self.goals.set_memory_upgrade_pending(false);
+        }
         let attached_at_opening = !self.entry.active_run()
             && self.goals.checkpoint() == 0.0
             && original.route.floor.or(original.season.floor).is_none()
@@ -216,13 +254,12 @@ impl ConfirmedRound<'_> {
             input,
             config,
             season_config,
+            ..
         } = *view;
         let FrameInput {
             original,
             id,
-            last_exhausted,
             on_notice,
-            notice_receipt,
             ..
         } = *input;
         let frame = context.frame;
@@ -234,7 +271,7 @@ impl ConfirmedRound<'_> {
             && frame.subtype.unwrap_or_default() == 0
             && common.story_continue
             && common.story_board.is_some()
-            && last_exhausted == Some((ActionTag::StoryContinue, context.visit))
+            && view.feedback.fallback_ready(ActionTag::StoryContinue)
         {
             common.story_safe_retry = true;
         }
@@ -264,7 +301,10 @@ impl ConfirmedRound<'_> {
             }
         }
         if on_notice {
-            common.notice.kind = common.notice.kind.classify(readback, notice_receipt);
+            let owner = view
+                .feedback
+                .notice_owner(self.rewards.cards.removal_submitted());
+            common.notice.kind = common.notice.kind.classify(readback, owner);
         }
         common
     }
@@ -274,14 +314,14 @@ impl ConfirmedRound<'_> {
         let config = view.config;
         let original = view.input.original;
         let mut route = original.route.clone();
+        // Only this frame's modal can authorize a shop refresh.
+        route.shop.refresh_modal = None;
         let escaping = self.common.escape_requested;
         route.map_signals.must_leave |= escaping;
         route.safety.escaping |= escaping;
         route.shop.escaping |= escaping;
         route.event.escaping |= escaping;
-        if frame.page == PageId::Shop {
-            route.shop.no_removal_preset |= self.rewards.cards.no_removal_preset();
-        }
+        route.shop.no_removal_preset |= self.rewards.cards.no_removal_preset();
         if matches!(frame.page, PageId::Route | PageId::Shop | PageId::Safety)
             && !config.routes.event.collecting
         {
@@ -306,13 +346,9 @@ impl ConfirmedRound<'_> {
             input,
             config,
             season_config,
-        } = *view;
-        let FrameInput {
-            original,
-            id,
-            last_exhausted,
             ..
-        } = *input;
+        } = *view;
+        let original = input.original;
         let frame = context.frame;
         if config.combat.mode.battle_only() {
             // Nothing outside the fight may reach regular game rules. This
@@ -339,10 +375,14 @@ impl ConfirmedRound<'_> {
         }
         let linked = self.routes.last_frame.map(|anchor| anchor.page);
         let mut route = self.route_evidence(view);
-        let (modal_kind, early_modal) = self.modal_priority(view, common, &mut route, output);
-        if let Some(decision) = early_modal {
-            return (DecisionDomain::Modal, decision);
-        }
+        let modal_kind = if let Some(prompt) = &mut output.modal_decision {
+            if let Some(decision) = self.modal_priority(view, common, &mut route, prompt) {
+                return (DecisionDomain::Modal, decision);
+            }
+            prompt.kind
+        } else {
+            ModalKind::Waiting
+        };
 
         let boss_shop_arrival = self
             .routes
@@ -387,17 +427,7 @@ impl ConfirmedRound<'_> {
         } else {
             None
         };
-        let reward_frame = RewardFrame {
-            ctx: context,
-            original,
-            config,
-            goals: self.goals,
-            routes: self.routes,
-            common: self.common,
-            transaction: id,
-            last_exhausted,
-            watch_octopus,
-        };
+        let reward_frame = view.rewards(self.goals, self.routes, self.common, watch_octopus);
         let (cards, detail) = self.rewards.prepare_cards(
             &reward_frame,
             linked,
@@ -420,17 +450,7 @@ impl ConfirmedRound<'_> {
             return (domain, decision);
         }
         if modal_kind == ModalKind::BusinessBlocked {
-            let reward_frame = RewardFrame {
-                ctx: context,
-                original,
-                config,
-                goals: self.goals,
-                routes: self.routes,
-                common: self.common,
-                transaction: id,
-                last_exhausted,
-                watch_octopus,
-            };
+            let reward_frame = view.rewards(self.goals, self.routes, self.common, watch_octopus);
             let decision = self
                 .rewards
                 .decide_cards(&reward_frame, &cards, &mut output.rewards)
@@ -480,6 +500,20 @@ impl ConfirmedRound<'_> {
         let frame = view.context.frame;
         let config = view.config;
         let rules = view.input.original;
+        // Hand off a verified damaged cultivation save so the player can
+        // decide how to keep or treat it.
+        if frame.page == PageId::CollapseNotice
+            && self.common.cultivation_collapsed()
+            && self.common.storage_disposition()
+                == Some(crate::rules_common::StorageDisposition::Keep)
+            && self.goals.all_targets_verified()
+        {
+            self.common.hand_off_collapse();
+            return Some((
+                DecisionDomain::Common,
+                RuleDecision::Hold(crate::PauseReason::QualifiedCollapse),
+            ));
+        }
         if frame.page == PageId::Shop {
             self.takeovers.in_s5_final_shop |= rules.route.floor
                 == Some(FloorProgress::BeforeFinalBoss)
@@ -545,8 +579,8 @@ impl ConfirmedRound<'_> {
         view: &DecisionFrame<'_>,
         common: &CommonObservation,
         route: &mut RouteObservation,
-        output: &mut FrameOutput,
-    ) -> (ModalKind, Option<RuleDecision>) {
+        trace: &mut ModalDecisionTrace,
+    ) -> Option<RuleDecision> {
         let DecisionFrame {
             context,
             input,
@@ -564,25 +598,6 @@ impl ConfirmedRound<'_> {
         let frame = context.frame;
         let linked = self.routes.last_frame.map(|anchor| anchor.page);
         let meaning = common.modal.ocr_meaning;
-        if input.modal_page
-            && input.dice.linked_dice
-            && frame.flags.crystal_spend.is_none()
-            && !modal::is_reconnect(context)
-        {
-            if let Some(trace) = &mut output.modal_decision {
-                trace.kind = ModalKind::Unknown;
-                trace.reason = "保守取消 · 骰子后弹窗来源未核实";
-            }
-            return (
-                ModalKind::Unknown,
-                Some(modal::decide(
-                    ModalKind::Unknown,
-                    context,
-                    &common.modal,
-                    false,
-                )),
-            );
-        }
         let shop_refresh_trigger = cause == Some(ModalCause::ShopRefresh);
         let paid_refresh_text = meaning == Some(ModalMeaning::PaidShopRefresh);
         let shop_checks = ShopModalChecks {
@@ -598,7 +613,7 @@ impl ConfirmedRound<'_> {
             credits_before: self.routes.shop.refresh_credits_before(),
             refresh_minimum: config.routes.shop.refresh_minimum,
         };
-        let credit_blocked = cause == Some(ModalCause::ShopRefresh)
+        let credit_blocked = shop_refresh_trigger
             && shop_checks.paid_refresh_pending
             && shop_checks
                 .credits_before
@@ -607,32 +622,26 @@ impl ConfirmedRound<'_> {
         let shop_owns_confirmation = !credit_blocked
             && shop_checks.owns_confirmation()
             && (!paid_refresh_text || shop_checks.paid_refresh_pending);
-        if let Some(trace) = &mut output.modal_decision
-            && (paid_refresh_text || linked == Some(PageId::Shop) || shop_refresh_trigger)
-        {
+        if paid_refresh_text || linked == Some(PageId::Shop) || shop_refresh_trigger {
             trace.shop = Some(shop_checks);
         }
-        route.shop.refresh_modal = if cause == Some(ModalCause::ShopRefresh)
-            && shop_owns_confirmation
-            && modal::confirm_point(context).is_some()
-        {
-            if shop_checks.paid_refresh_pending {
+        let confirm = modal::confirm_point(context);
+        if shop_owns_confirmation && confirm.is_some() {
+            route.shop.refresh_modal = if shop_checks.paid_refresh_pending {
                 id.map(ShopRefreshModal::Paid)
             } else if shop_checks.free_refresh_pending {
-                modal::confirm_point(context).map(ShopRefreshModal::Free)
+                confirm.map(ShopRefreshModal::Free)
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
+        }
         // A pending request can outlive its page. Only a real confirmation
         // dialog can be refused; the clinic room and fee page own their steps.
         let modal_refusal = if !input.modal_page {
             None
         } else if credit_blocked {
             Some(modal::BusinessRefusal::CreditFloor)
-        } else if cause == Some(ModalCause::ShopRefresh) && route.shop.refresh_modal.is_none()
+        } else if shop_refresh_trigger && route.shop.refresh_modal.is_none()
             || self.common.clinic_modal_unowned(&config.common)
             || original.cards.flash_unique_warning
             || readback.removal_modal == Some(crate::reward_flow::RemovalModal::MemoryLimit)
@@ -646,7 +655,7 @@ impl ConfirmedRound<'_> {
         } else {
             None
         };
-        let modal_kind = modal::classify(
+        let mut modal_kind = modal::classify(
             context,
             &common.modal,
             cause,
@@ -654,48 +663,59 @@ impl ConfirmedRound<'_> {
             common.extra_reward.dialog,
             input.ocr_trigger,
         );
-        if let Some(trace) = &mut output.modal_decision {
-            trace.kind = modal_kind;
-            trace.reason = modal_kind.reason();
-            if matches!(modal_kind, ModalKind::OcrVerified(_)) {
-                trace.causal_confirmation = common.modal.ocr_confirm;
-            } else if modal_kind == ModalKind::Unknown
-                && trace.trigger.as_ref().is_some_and(|trigger| trigger.valid)
-            {
-                trace.reason = "保守取消 · 原因=正文未核实或属于费用提示";
+        if modal_kind == ModalKind::Unknown
+            && cause.is_none()
+            && let Some(previous) = self.modal_tracker.retry_prompt(context, &common.modal)
+        {
+            if previous == ModalKind::Unknown {
+                trace.reason = "退出弹窗 · 原因=原确认未推进，不再重复授权";
+                return Some(RuleDecision::Hold(crate::PauseReason::ActionNeedsUser));
             }
-            if matches!(modal_kind, ModalKind::Direct(_)) {
-                if codex_modal == Some(CodexModal::GodNoStorage) {
-                    trace.reason = "直通确认(免OCR) · 来源=领取神之介入法典";
-                }
-                trace.causal_confirmation = modal::confirm_point(context);
-                self.modal_tracker.bind(context);
+            modal_kind = previous;
+        }
+        trace.kind = modal_kind;
+        trace.reason = modal_kind.reason();
+        if matches!(modal_kind, ModalKind::OcrVerified(_)) {
+            trace.causal_confirmation = common.modal.ocr_confirm;
+        } else if modal_kind == ModalKind::Unknown
+            && trace.trigger.as_ref().is_some_and(|trigger| trigger.valid)
+        {
+            trace.reason = "保守取消 · 原因=正文未核实或属于费用提示";
+        }
+        if matches!(modal_kind, ModalKind::Direct(_)) {
+            if codex_modal == Some(CodexModal::GodNoStorage) {
+                trace.reason = "直通确认(免OCR) · 来源=领取神之介入法典";
             }
-            if matches!(
+            trace.causal_confirmation = confirm;
+            self.modal_tracker.bind(context);
+        }
+        if matches!(
+            modal_kind,
+            ModalKind::Direct(_) | ModalKind::OcrVerified(_) | ModalKind::KnownSettlementPrompt
+        ) && let Some(decision) = modal::preference(
+            context,
+            &common.modal,
+            self.common.popup_preference_set(context.visit),
+        ) {
+            trace.reason = if modal_kind == ModalKind::Direct(ModalCause::Meditation) {
+                "直通确认(免OCR) · 来源=冥想 · 先勾选不再显示"
+            } else {
+                "确认已获准 · 先勾选不再显示"
+            };
+            return Some(decision);
+        }
+        if matches!(
+            modal_kind,
+            ModalKind::Crystal | ModalKind::Reconnect | ModalKind::CreditFloor
+        ) {
+            return Some(modal::decide(
                 modal_kind,
-                ModalKind::Direct(_) | ModalKind::OcrVerified(_) | ModalKind::KnownSettlementPrompt
-            ) && let Some(decision) = modal::preference(
                 context,
                 &common.modal,
-                self.common.popup_preference_set(context.visit),
-            ) {
-                trace.reason = if modal_kind == ModalKind::Direct(ModalCause::Meditation) {
-                    "直通确认(免OCR) · 来源=冥想 · 先勾选不再显示"
-                } else {
-                    "确认已获准 · 先勾选不再显示"
-                };
-                return (modal_kind, Some(decision));
-            }
-            if matches!(
-                modal_kind,
-                ModalKind::Crystal | ModalKind::Reconnect | ModalKind::CreditFloor
-            ) {
-                let decision =
-                    modal::decide(modal_kind, context, &common.modal, config.common.reconnect);
-                return (modal_kind, Some(decision));
-            }
+                config.common.reconnect,
+            ));
         }
-        (modal_kind, None)
+        None
     }
 
     fn observe_route_and_season(
@@ -710,6 +730,7 @@ impl ConfirmedRound<'_> {
             input,
             config,
             season_config,
+            ..
         } = *view;
         let frame = context.frame;
         let original = input.original;
@@ -741,7 +762,12 @@ impl ConfirmedRound<'_> {
         }
         route.event.neutral_opening = self.rewards.cards.opening_card_rarity();
         let mut season = original.season.clone();
-        if input.last_exhausted == Some((ActionTag::DesireReturn, context.visit)) {
+        if self.routes.events.selection_active() {
+            season.s4.molt_badge = false;
+        }
+        if context.frame.page == PageId::DesireReward
+            && view.feedback.fallback_ready(ActionTag::DesireReturn)
+        {
             season.s4.back_ready = false;
         }
         season.floor = season.floor.max(self.routes.map.progress);
@@ -860,7 +886,7 @@ impl ConfirmedRound<'_> {
         if octopus_exit && matches!(frame.page, PageId::Route | PageId::Safety) {
             return Some(opening_escape());
         }
-        if self.restarting_round && !frame.ends_run() {
+        if view.feedback.restarting_round && !frame.ends_run() {
             if frame.page == PageId::Escape {
                 return Some(RuleDecision::Offer(
                     ActionSpec::input(
@@ -885,7 +911,7 @@ impl ConfirmedRound<'_> {
                 ));
             }
         }
-        if self.rewards.cards.restart_opening_card()
+        if self.rewards.cards.opening_restart_reason().is_some()
             && !self.common.escape_requested
             && matches!(frame.page, PageId::Route | PageId::Event | PageId::Safety)
         {
@@ -930,7 +956,7 @@ impl ConfirmedRound<'_> {
         codex.season_detail_verified |= checked_difficulty.is_some();
         codex.season_selected_at = codex.season_selected_at.or(checked_difficulty);
         self.codex.observe_confirmed(context, &codex);
-        let before_codex = self.codex.clone();
+        let mut before_codex = self.codex.clone();
         let codex_back = self.entry.requires_home()
             && matches!(frame.page, PageId::CodexSystem | PageId::CodexSlot);
         // The final save must stop at Formation even if the free codex was
@@ -941,8 +967,24 @@ impl ConfirmedRound<'_> {
             && !quota_reached
             && let Some(plan) = self.codex.decide(context, &config.codex, &codex, id)
         {
-            if matches!(plan.decision(), RuleDecision::Offer(_)) {
-                output.flow_undo = Some(FlowChange::Codex(Box::new(before_codex)));
+            let plan = if view.feedback.fallback_ready(ActionTag::CodexEnter)
+                && matches!(plan.decision(), RuleDecision::Offer(action) if action.tag() == ActionTag::CodexEnter)
+            {
+                self.codex.blocked_slot(
+                    &config.codex,
+                    true,
+                    "点击进入后仍停在法典页，请检查当前法典",
+                )
+            } else {
+                plan
+            };
+            // 返回只尝试一次，未送达也不能把已用过的退出机会还原。
+            if let RuleDecision::Offer(action) = plan.decision()
+                && !(frame.page == PageId::CodexSlot && action.tag() == ActionTag::RecoveryBack)
+            {
+                // 未发出的观测只撤销操作，保留本帧已读到的排除词条。
+                before_codex.season_excluded = self.codex.season_excluded;
+                output.flow_undo = Some(FlowChange::Codex(Box::new(before_codex), action.tag()));
             }
             output.rewards.commit = Some(plan.commit);
             return Some((DecisionDomain::Codex, plan.into_decision()));
@@ -982,26 +1024,10 @@ impl ConfirmedRound<'_> {
         let DecisionFrame {
             context,
             input,
-            config,
             season_config,
-        } = *view;
-        let FrameInput {
-            original,
-            id,
-            last_exhausted,
             ..
-        } = *input;
-        let reward_frame = RewardFrame {
-            ctx: context,
-            original,
-            config,
-            goals: self.goals,
-            routes: self.routes,
-            common: self.common,
-            transaction: id,
-            last_exhausted,
-            watch_octopus,
-        };
+        } = *view;
+        let reward_frame = view.rewards(self.goals, self.routes, self.common, watch_octopus);
         if let Some(decision) = self
             .rewards
             .decide_cards(&reward_frame, cards, &mut output.rewards)
@@ -1027,17 +1053,7 @@ impl ConfirmedRound<'_> {
         if let Some(decision) = self.decide_season(view, season, output) {
             return Some(decision);
         }
-        let reward_frame = RewardFrame {
-            ctx: context,
-            original,
-            config,
-            goals: self.goals,
-            routes: self.routes,
-            common: self.common,
-            transaction: id,
-            last_exhausted,
-            watch_octopus,
-        };
+        let reward_frame = view.rewards(self.goals, self.routes, self.common, watch_octopus);
         if let Some(decision) = self
             .rewards
             .decide_power(&reward_frame, &mut output.rewards)
@@ -1108,6 +1124,7 @@ impl ConfirmedRound<'_> {
             input,
             config,
             season_config,
+            ..
         } = *view;
         let frame = context.frame;
         let id = input.id;
@@ -1172,7 +1189,10 @@ impl ConfirmedRound<'_> {
             })
             .flatten()
             .map(crate::reward_flow::RewardPlan::into_decision)
-            .or_else(|| self.routes.decide(context, &route_cfg, route, self.goals));
+            .or_else(|| {
+                self.routes
+                    .decide_observed(context, &route_cfg, route, self.goals)
+            });
         if let Some(decision) = decision {
             if let RuleDecision::Offer(spec) = &decision {
                 if spec.tag() == ActionTag::EscapeMenu && frame.page == PageId::Route {
@@ -1222,7 +1242,7 @@ impl ConfirmedRound<'_> {
             ..
         } = *view;
         let frame = context.frame;
-        let decision = if frame.page == PageId::Battle && config.combat.needs_probes() {
+        if frame.page == PageId::Battle && config.combat.needs_probes() {
             // Preserve the existing opt-in opening-card exit. Otherwise combat
             // is the only domain allowed to act on this confirmed battle frame.
             if config.combat.mode == crate::combat::TaskMode::Farm
@@ -1241,18 +1261,22 @@ impl ConfirmedRound<'_> {
                     &input.original.battle_hand,
                 ),
             );
-        } else if input.modal_page {
-            modal::decide(modal_kind, context, &common.modal, config.common.reconnect)
-        } else if input.on_notice {
+        }
+        if input.modal_page {
+            return (
+                DecisionDomain::Modal,
+                modal::decide(modal_kind, context, &common.modal, config.common.reconnect),
+            );
+        }
+        if input.on_notice {
             let notice = self
                 .common
                 .notice_decision(context, &common.notice, config.common.debug);
             output.notice_reason = Some(notice.reason());
-            notice.into_rule()
-        } else {
-            decide_common_after_priority(context, &config.common, common, self.common)
-                .unwrap_or(RuleDecision::Idle)
-        };
+            return (DecisionDomain::Notice, notice.into_rule());
+        }
+        let decision = decide_common_after_priority(context, &config.common, common, self.common)
+            .unwrap_or(RuleDecision::Idle);
         if frame.page == PageId::CheckpointNotice {
             let tenths = self.common.highest_checkpoint_tenths;
             let progress = match tenths {
@@ -1267,13 +1291,6 @@ impl ConfirmedRound<'_> {
                 let _ = self.goals.observe_checkpoint(f64::from(tenths) / 10.0);
             }
         }
-        let domain = if input.modal_page {
-            DecisionDomain::Modal
-        } else if input.on_notice {
-            DecisionDomain::Notice
-        } else {
-            DecisionDomain::Common
-        };
-        (domain, decision)
+        (DecisionDomain::Common, decision)
     }
 }

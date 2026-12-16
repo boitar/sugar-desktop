@@ -322,10 +322,18 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
             self.clear();
             self.source_size = Some(image.source_size());
         }
+        // The task owns the season, including a codex with no element.
+        // A connection can span several runs and settings changes.
+        let season =
+            if config.season.farming && config.combat.mode == sugar_core::combat::TaskMode::Farm {
+                config.run_element().map(i64::from)
+            } else {
+                self.config.season
+            };
         let actual_vision;
-        let vision = if config.entered_codex.is_some() {
+        let vision = if season != self.config.season {
             actual_vision = Config {
-                season: config.run_element().map(i64::from).or(self.config.season),
+                season,
                 ..self.config.clone()
             };
             &actual_vision
@@ -458,7 +466,7 @@ impl<P: OcrProvider + Send + 'static> Observer for LiveObserver<P> {
                     &self.assets,
                     config,
                     goals,
-                    (self.config.locale.as_deref() != Some("zh-TW")).then_some(&self.gear_labels),
+                    Some(&self.gear_labels),
                 )
                 .map(Arc::new),
                 last_decision: None,
