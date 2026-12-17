@@ -66,11 +66,11 @@ impl EventOcrCatalog {
             .filter_map(|row| Some((row["id"].as_str()?, row)))
             .collect();
         for (index, row) in catalog.events.iter().enumerate() {
-            if let Some(title) = row["name"].as_str() {
-                out.by_title
-                    .entry(normalized_chinese(title))
-                    .or_default()
-                    .push(index);
+            for title in event_titles(row) {
+                let entry = out.by_title.entry(normalized_chinese(title)).or_default();
+                if !entry.contains(&index) {
+                    entry.push(index);
+                }
             }
         }
         if let Some(aliases) = catalog
@@ -453,9 +453,7 @@ impl EventOcrCatalog {
             title.as_ref().is_none_or(|title| {
                 catalog.events.iter().any(|row| {
                     row["id"] == event
-                        && row["name"]
-                            .as_str()
-                            .is_some_and(|name| normalized_chinese(name) == *title)
+                        && event_titles(row).any(|name| normalized_chinese(name) == *title)
                 })
             })
         };
@@ -1056,6 +1054,18 @@ fn prefer_context(
     if let Some(best) = candidates.iter().map(relevance).max() {
         candidates.retain(|candidate| relevance(candidate) == best);
     }
+}
+
+fn event_titles(row: &Value) -> impl Iterator<Item = &str> {
+    let mut seen = Vec::with_capacity(4);
+    for key in ["name", "displayName", "nameTW", "displayNameTW"] {
+        if let Some(title) = row[key].as_str().filter(|s| !s.is_empty())
+            && !seen.contains(&title)
+        {
+            seen.push(title);
+        }
+    }
+    seen.into_iter()
 }
 
 fn option_texts(option: &Value) -> impl Iterator<Item = &str> {
@@ -1946,5 +1956,20 @@ mod tests {
             index.catalog_bindings(&catalog, "新事件", &labels, &panels),
             Err(AmbiguousOrder)
         );
+    }
+
+    #[test]
+    fn event_titles_matches_both_cn_and_tw_names() {
+        let row = json!({
+            "id": "uk_sys_s02_01a",
+            "name": "基尔肯的传令兵",
+            "nameTW": "凱爾肯的傳令兵"
+        });
+        let titles: Vec<_> = event_titles(&row).collect();
+        assert_eq!(titles, vec!["基尔肯的传令兵", "凱爾肯的傳令兵"]);
+        let ocr_tw = normalized_chinese("凱爾肯的傳令兵");
+        assert!(event_titles(&row).any(|t| normalized_chinese(t) == ocr_tw));
+        let ocr_cn = normalized_chinese("基尔肯的传令兵");
+        assert!(event_titles(&row).any(|t| normalized_chinese(t) == ocr_cn));
     }
 }

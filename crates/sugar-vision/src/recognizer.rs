@@ -1287,10 +1287,43 @@ impl<'a> Recognizer<'a> {
     }
 
     fn story(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<String> {
+        const DEFAULT_ARROW: [[i32; 3]; 13] = [
+            [1193, 630, 1],
+            [1196, 630, 1],
+            [1200, 630, 1],
+            [1195, 632, 1],
+            [1198, 632, 1],
+            [1196, 634, 1],
+            [1197, 634, 1],
+            [1196, 623, 0],
+            [1196, 626, 0],
+            [1189, 631, 0],
+            [1204, 631, 0],
+            [1191, 635, 0],
+            [1202, 635, 0],
+        ];
+        const DEFAULT_FOOTER: [[i32; 6]; 10] = [
+            [1184, 643, 130, 130, 131, 25],
+            [1190, 643, 130, 130, 131, 25],
+            [1196, 643, 130, 130, 131, 25],
+            [1202, 643, 130, 130, 131, 25],
+            [1208, 643, 130, 130, 131, 25],
+            [1184, 646, 5, 5, 7, 20],
+            [1196, 646, 5, 5, 7, 20],
+            [1208, 646, 5, 5, 7, 20],
+            [640, 680, 1, 1, 1, 18],
+            [1196, 680, 1, 1, 1, 18],
+        ];
+        let default_arrow = mask_array(DEFAULT_ARROW);
         let arrow = self.points("STORY_CONTINUE_ARROW");
-        let footer = self.defined_colors("STORY_CONTINUE_FOOTER");
-        if arrow.is_empty() || footer.is_empty() {
-            return None;
+        let arrow = if arrow.is_empty() {
+            &default_arrow[..]
+        } else {
+            arrow
+        };
+        let mut footer = self.defined_colors("STORY_CONTINUE_FOOTER");
+        if footer.is_empty() {
+            footer = DEFAULT_FOOTER.to_vec();
         }
         // Keep the footer intact. The arrow above it also bobs independently.
         let (_, dy) = [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)]
@@ -1757,6 +1790,20 @@ impl<'a> Recognizer<'a> {
                 ));
             }
             if joined.contains("复制卡牌") {
+                if [(665, 650), (965, 650), (665, 690), (965, 690)]
+                    .into_iter()
+                    .filter(|&(x, y)| rgb_is(pixels, x, y, rgb_orange))
+                    .count()
+                    >= 3
+                {
+                    return Some(Recognition::page(
+                        34,
+                        Some(2),
+                        pixels,
+                        "复制卡牌确认预览",
+                        "tw-ocr-copy-preview",
+                    ));
+                }
                 return Some(Recognition::page(
                     34,
                     Some(1),
