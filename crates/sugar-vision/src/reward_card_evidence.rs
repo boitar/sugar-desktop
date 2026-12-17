@@ -486,6 +486,15 @@ impl Recognizer<'_> {
                                 .zip(Glyph::from_json(&glyph))
                                 .is_some_and(|(sample, model)| matches_shape(&sample, &model, 0.0));
                 }
+                if result
+                    .frame
+                    .markers
+                    .get("removalCompleteNotice")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    out.readback.removal_complete = true;
+                }
                 if page == Notice
                     && !matches!(
                         result.title.as_str(),
@@ -497,7 +506,13 @@ impl Recognizer<'_> {
                             | "卡牌闪光结果"
                     )
                 {
-                    out.readback.copy_notice = copy_notice(pixels, assets);
+                    out.readback.copy_notice = copy_notice(pixels, assets)
+                        || result
+                            .frame
+                            .markers
+                            .get("copyCompleteNotice")
+                            .and_then(Value::as_bool)
+                            == Some(true);
                     if out.readback.copy_notice
                         && let Some(ocr) = ocr
                     {

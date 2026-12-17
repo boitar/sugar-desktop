@@ -1711,7 +1711,8 @@ impl<'a> Recognizer<'a> {
             w: 440,
             h: 88,
         };
-        if let Some(joined) = read_norm(header_area) {
+        let header = read_norm(header_area);
+        if let Some(ref joined) = header {
             if joined.contains("记忆工坊") {
                 return Some(Recognition::page(
                     62,
@@ -1721,39 +1722,19 @@ impl<'a> Recognizer<'a> {
                     "tw-ocr-workshop",
                 ));
             }
-            if joined.contains("记忆雕琢")
+            if (joined.contains("记忆雕琢")
                 || joined.contains("精密加工成功")
                 || joined.contains("纯白记忆")
-                || joined.contains("记忆实体化")
+                || joined.contains("记忆实体化"))
+                && self.bottom_confirm(pixels)
             {
-                if self.bottom_confirm(pixels) {
-                    return Some(Recognition::page(
-                        64,
-                        None,
-                        pixels,
-                        "记忆加工结果",
-                        "tw-ocr-workshop-result",
-                    ));
-                }
-                if joined.contains("纯白记忆")
-                    && read_norm(Rect {
-                        x: 480,
-                        y: 646,
-                        w: 320,
-                        h: 52,
-                    })
-                    .is_some_and(|text| {
-                        text.contains("点击画面可关闭") || text.contains("点击空白")
-                    })
-                {
-                    return Some(Recognition::page(
-                        8,
-                        Some(0),
-                        pixels,
-                        "获得纯白记忆提示",
-                        "tw-ocr-pure-memory-notice",
-                    ));
-                }
+                return Some(Recognition::page(
+                    64,
+                    None,
+                    pixels,
+                    "记忆加工结果",
+                    "tw-ocr-workshop-result",
+                ));
             }
             if joined.contains("选择刻印的记忆") {
                 return Some(Recognition::page(
@@ -1791,6 +1772,82 @@ impl<'a> Recognizer<'a> {
                     "tw-ocr-codex-choice",
                 ));
             }
+        }
+        // Global TW full-screen notice overlays ("點擊畫面可關閉視窗。").
+        if read_norm(Rect {
+            x: 480,
+            y: 646,
+            w: 320,
+            h: 52,
+        })
+        .is_some_and(|text| {
+            text.contains("点击画面可关闭")
+                || text.contains("点击画面即可关闭")
+                || text.contains("点击画面关闭")
+                || text.contains("点击空白")
+        }) {
+            let title = header.as_deref().unwrap_or("");
+            if title.contains("纯白记忆") {
+                return Some(Recognition::page(
+                    8,
+                    Some(0),
+                    pixels,
+                    "获得纯白记忆提示",
+                    "tw-ocr-pure-memory-notice",
+                ));
+            }
+            if title.contains("灵光一闪") {
+                return Some(Recognition::page(
+                    8,
+                    None,
+                    pixels,
+                    "卡牌闪光结果",
+                    "card-flash-result",
+                ));
+            }
+            if title.contains("获得卡牌") {
+                return Some(
+                    Recognition::page(8, None, pixels, "通知提示", "tw-ocr-notice-close")
+                        .mark("cardReceiptNotice", json!(true)),
+                );
+            }
+            if title.contains("卡牌移除完成") || title.contains("删除卡牌完成") {
+                return Some(
+                    Recognition::page(8, None, pixels, "通知提示", "tw-ocr-notice-close")
+                        .mark("removalCompleteNotice", json!(true)),
+                );
+            }
+            if title.contains("卡牌复制完成") || title.contains("复制卡牌完成") {
+                return Some(
+                    Recognition::page(8, None, pixels, "通知提示", "tw-ocr-notice-close")
+                        .mark("copyCompleteNotice", json!(true)),
+                );
+            }
+            if title.contains("征服新难度") {
+                return Some(Recognition::page(
+                    8,
+                    None,
+                    pixels,
+                    "征服新难度提示",
+                    "tw-ocr-notice-close",
+                ));
+            }
+            if title.contains("探索记录") {
+                return Some(Recognition::page(
+                    8,
+                    None,
+                    pixels,
+                    "探索记录解锁提示",
+                    "tw-ocr-notice-close",
+                ));
+            }
+            return Some(Recognition::page(
+                8,
+                None,
+                pixels,
+                "通知提示",
+                "tw-ocr-notice-close",
+            ));
         }
         // Communication retry / network error banner check
         let center_area = Rect {

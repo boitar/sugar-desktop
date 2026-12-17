@@ -178,8 +178,12 @@ impl Recognizer<'_> {
                 );
             }
             Some(PageId::Notice | PageId::DesireReward) => {
-                if let Some(Asset::Desire(desire)) = assets.entries.get("desire_data.json") {
-                    let receipt = exact_or_unique_title(
+                let desire = match assets.entries.get("desire_data.json") {
+                    Some(Asset::Desire(desire)) => Some(desire),
+                    _ => None,
+                };
+                let receipt = desire.is_some_and(|desire| {
+                    exact_or_unique_title(
                         pixels,
                         rect(573, 62, 135, 39),
                         &desire.pages,
@@ -187,34 +191,42 @@ impl Recognizer<'_> {
                         white,
                         0.92,
                     )
-                    .is_some_and(|name| name == "receipt");
-                    if result.frame.page_id == PageId::Notice.raw() && receipt {
-                        // This glyph says 获得卡牌. Gear has a separate heading.
-                        if let Some(items) = items {
-                            let area = rect(566, 170, 198, 35);
-                            recipient.readback.notice_name = if config.season == Some(4) {
-                                items.card_or_desire(pixels, area)
-                            } else {
-                                items.card(pixels, area)
-                            };
+                    .is_some_and(|name| name == "receipt")
+                });
+                let tw_card_receipt = result
+                    .frame
+                    .markers
+                    .get("cardReceiptNotice")
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if result.frame.page_id == PageId::Notice.raw() && (receipt || tw_card_receipt) {
+                    // This glyph says 获得卡牌. Gear has a separate heading.
+                    if let Some(items) = items {
+                        let area = rect(566, 170, 198, 35);
+                        recipient.readback.notice_name = if config.season == Some(4) {
+                            items.card_or_desire(pixels, area)
                         } else {
-                            recipient.readback.notice_name = models
-                                .read("判据_卡牌", [411, 467, 567, 737])
-                                .filter(|name| *name != "■")
-                                .map(GoalName::from);
-                        }
-                    } else if result.frame.page_id == PageId::DesireReward.raw() {
-                        let inherit = exact_or_unique_title(
-                            pixels,
-                            rect(511, 91, 260, 28),
-                            &desire.pages,
-                            models.locale,
-                            white,
-                            0.92,
-                        )
-                        .is_some_and(|name| name == "inherit");
-                        recipient.readback.desire_stage_verified = receipt || inherit;
+                            items.card(pixels, area)
+                        };
+                    } else {
+                        recipient.readback.notice_name = models
+                            .read("判据_卡牌", [411, 467, 567, 737])
+                            .filter(|name| *name != "■")
+                            .map(GoalName::from);
                     }
+                } else if result.frame.page_id == PageId::DesireReward.raw()
+                    && let Some(desire) = desire
+                {
+                    let inherit = exact_or_unique_title(
+                        pixels,
+                        rect(511, 91, 260, 28),
+                        &desire.pages,
+                        models.locale,
+                        white,
+                        0.92,
+                    )
+                    .is_some_and(|name| name == "inherit");
+                    recipient.readback.desire_stage_verified = receipt || inherit;
                 }
             }
             _ => {}

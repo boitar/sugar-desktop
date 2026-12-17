@@ -879,7 +879,89 @@ pub(crate) fn normalize(text: &str) -> String {
 }
 
 pub(crate) fn simplified_char(ch: char) -> char {
-    TEXT.simplified_chars.get(&ch).copied().unwrap_or(ch)
+    TEXT.simplified_chars
+        .get(&ch)
+        .copied()
+        .unwrap_or_else(|| builtin_simplified_char(ch))
+}
+
+fn builtin_simplified_char(ch: char) -> char {
+    match ch {
+        '點' => '点',
+        '擊' => '击',
+        '畫' => '画',
+        '關' => '关',
+        '閉' => '闭',
+        '視' => '视',
+        '獲' => '获',
+        '純' => '纯',
+        '記' => '记',
+        '憶' => '忆',
+        '靈' => '灵',
+        '閃' => '闪',
+        '續' => '续',
+        '過' => '过',
+        '區' => '区',
+        '銀' => '银',
+        '災' => '灾',
+        '選' => '选',
+        '擇' => '择',
+        '運' => '运',
+        '詳' => '详',
+        '複' => '复',
+        '製' => '制',
+        '訊' => '讯',
+        '穩' => '稳',
+        '連' => '连',
+        '線' => '线',
+        '實' => '实',
+        '體' => '体',
+        '離' => '离',
+        '開' => '开',
+        '確' => '确',
+        '認' => '认',
+        '刪' => '删',
+        '圖' => '图',
+        '鑑' => '鉴',
+        '錄' => '录',
+        '鎖' => '锁',
+        '難' => '难',
+        '標' => '标',
+        '裝' => '装',
+        '備' => '备',
+        '訓' => '训',
+        '練' => '练',
+        '戰' => '战',
+        '鬥' => '斗',
+        '獎' => '奖',
+        '勵' => '励',
+        '無' => '无',
+        '與' => '与',
+        '進' => '进',
+        '週' => '周',
+        '層' => '层',
+        '數' => '数',
+        '張' => '张',
+        '額' => '额',
+        '棄' => '弃',
+        '捨' => '舍',
+        '強' => '强',
+        '護' => '护',
+        '傷' => '伤',
+        '減' => '减',
+        '費' => '费',
+        '結' => '结',
+        '業' => '业',
+        '時' => '时',
+        '間' => '间',
+        '後' => '后',
+        '從' => '从',
+        '對' => '对',
+        '為' => '为',
+        '會' => '会',
+        '將' => '将',
+        _ => ch,
+    }
 }
 
 fn prose(text: &str) -> String {
@@ -1588,5 +1670,19 @@ mod tests {
                 .card(frame.view(Rotation::Normal, Some(area)), area)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn builtin_simplified_chars_cover_global_tw_notice_and_ui_strings() {
+        assert_eq!(normalize("點擊畫面可關閉視窗。"), "点击画面可关闭视窗。");
+        assert_eq!(normalize("獲得卡牌"), "获得卡牌");
+        assert_eq!(normalize("獲得【純白記憶】"), "获得【纯白记忆】");
+        assert_eq!(normalize("靈光一閃卡牌"), "灵光一闪卡牌");
+        assert_eq!(normalize("獲得持續效果"), "获得持续效果");
+        assert_eq!(normalize("卡牌移除完成"), "卡牌移除完成");
+        assert_eq!(normalize("卡牌複製完成"), "卡牌复制完成");
+        assert_eq!(normalize("征服新難度"), "征服新难度");
+        assert_eq!(normalize("新探索記錄開放"), "新探索记录开放");
+        assert_eq!(normalize("跳過安全區域"), "跳过安全区域");
     }
 }
