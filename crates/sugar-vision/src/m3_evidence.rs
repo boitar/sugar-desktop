@@ -471,13 +471,25 @@ impl Recognizer<'_> {
             if page == PageId::Safety && out.route.safety.meditation_allowed {
                 out.route.safety.meditation_allowed = !service_price_red(pixels, 1040, 436, 64);
             }
-            if page == PageId::SeasonList
-                && let Some(provider) =
+            if page == PageId::SeasonList {
+                if let Some(provider) =
                     crate::entry_ocr::for_site(context.ocr, crate::OcrSite::Difficulty)
-                && let rows = crate::entry_evidence::ocr_difficulty_rows(pixels, provider)
-                && rows.iter().flatten().any(|row| !row.is_empty())
-            {
-                out.entry.season_rows = rows;
+                    && let rows = crate::entry_evidence::ocr_difficulty_rows(pixels, provider)
+                    && rows.iter().flatten().any(|row| !row.is_empty())
+                {
+                    out.entry.season_rows = rows;
+                } else if !out
+                    .entry
+                    .season_rows
+                    .iter()
+                    .flatten()
+                    .any(|row| !row.is_empty())
+                {
+                    let fallback = self.entry_detector().match_selected_difficulty(pixels);
+                    if fallback.iter().flatten().any(|row| !row.is_empty()) {
+                        out.entry.season_rows = fallback;
+                    }
+                }
             }
             crate::ocr_bridge::supplement(pixels, &context, page, result.frame.subtype, &mut out);
             let credits = match page {

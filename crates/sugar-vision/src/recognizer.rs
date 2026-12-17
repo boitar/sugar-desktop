@@ -900,7 +900,9 @@ impl<'a> Recognizer<'a> {
             [486, 274, 0],
             [510, 250, 0],
         ]);
-        let exit_visible = pixels.mask(&exit, 220, 0, 0, true);
+        // 1080p->720p nearest-neighbor sampling can land on antialiased white
+        // corners (~217) of the bottom-right exit icon while its dark interior stays <= 60.
+        let exit_visible = pixels.mask(&exit, 200, 0, 0, true);
         if !exit_visible && !pixels.mask(&logo, 220, 0, 0, true) {
             return None;
         }

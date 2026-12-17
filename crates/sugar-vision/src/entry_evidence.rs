@@ -16,11 +16,7 @@ pub(crate) struct EntryDetector {
     storage_red: Vec<u8>,
 }
 
-pub(crate) fn ocr_difficulty_rows(
-    pixels: Pixels<'_>,
-    provider: &dyn OcrProvider,
-) -> [Option<Vec<u16>>; 11] {
-    let mut result = std::array::from_fn(|_| Some(Vec::new()));
+pub(crate) fn selected_difficulty_center(pixels: Pixels<'_>) -> Option<i32> {
     let white = |x, y| {
         pixels
             .absolute(x, y)
@@ -34,17 +30,25 @@ pub(crate) fn ocr_difficulty_rows(
                 .count()
                 >= 2
     });
-    let Some(first) = centers.next() else {
-        return result;
-    };
+    let first = centers.next()?;
     let mut last = first;
     for y in centers {
         if y > last + 1 {
-            return result;
+            return None;
         }
         last = y;
     }
-    let y = (first + last) / 2;
+    Some((first + last) / 2)
+}
+
+pub(crate) fn ocr_difficulty_rows(
+    pixels: Pixels<'_>,
+    provider: &dyn OcrProvider,
+) -> [Option<Vec<u16>>; 11] {
+    let mut result = std::array::from_fn(|_| Some(Vec::new()));
+    let Some(y) = selected_difficulty_center(pixels) else {
+        return result;
+    };
     let area = Rect {
         x: 75,
         y: y - 15,
@@ -216,6 +220,75 @@ impl EntryDetector {
             }
             Some(centers)
         })
+    }
+
+    /// Fallback for scaled captures (e.g. 1920x1080 -> 1280x720) when both the strict
+    /// per-point matcher and PP-OCRv5 fail on tightly kerned numerals such as `VIII`.
+    pub(crate) fn match_selected_difficulty(&self, pixels: Pixels<'_>) -> [Option<Vec<u16>>; 11] {
+        let mut result = std::array::from_fn(|_| Some(Vec::new()));
+        let Some(cy) = selected_difficulty_center(pixels) else {
+            return result;
+        };
+        let is_ink = |[r, g, b]: [i32; 3]| g < 195 && r - g > 25 && b >= g;
+        let mut best: Option<(usize, i32, usize, usize)> = None;
+        let mut second_l1 = i32::MAX;
+        for (index, model) in self.season_rows.iter().enumerate() {
+            let glyph_points: Vec<[i32; 6]> =
+                model.iter().copied().filter(|p| p[0] >= 70).collect();
+            if glyph_points.is_empty() {
+                continue;
+            }
+            let total = glyph_points.len();
+            let mut best_shift = (i32::MAX, 0usize);
+            for dx in -1..=1 {
+                for ddy in -1..=1 {
+                    let mut sum_l1 = 0i32;
+                    let mut bin_hits = 0usize;
+                    let mut complete = true;
+                    for &[x, dy, r, g, b, _] in &glyph_points {
+                        let Some(actual) = pixels.absolute(x + dx, cy + dy + ddy) else {
+                            complete = false;
+                            break;
+                        };
+                        let a = actual.map(i32::from);
+                        sum_l1 += (a[0] - r).abs() + (a[1] - g).abs() + (a[2] - b).abs();
+                        if is_ink(a) == is_ink([r, g, b]) {
+                            bin_hits += 1;
+                        }
+                    }
+                    if complete {
+                        let avg_l1 = sum_l1 / total as i32;
+                        if avg_l1 < best_shift.0
+                            || (avg_l1 == best_shift.0 && bin_hits > best_shift.1)
+                        {
+                            best_shift = (avg_l1, bin_hits);
+                        }
+                    }
+                }
+            }
+            let (avg_l1, bin_hits) = best_shift;
+            match best {
+                Some((_, best_l1, _, _)) if avg_l1 < best_l1 => {
+                    second_l1 = best_l1;
+                    best = Some((index, avg_l1, bin_hits, total));
+                }
+                Some(_) if avg_l1 < second_l1 => {
+                    second_l1 = avg_l1;
+                }
+                None => {
+                    best = Some((index, avg_l1, bin_hits, total));
+                }
+                _ => {}
+            }
+        }
+        if let Some((index, avg_l1, bin_hits, total)) = best
+            && avg_l1 <= 50
+            && second_l1 >= avg_l1 + 10
+            && bin_hits * 10 >= total * 8
+        {
+            result[index] = Some(vec![cy as u16]);
+        }
+        result
     }
 }
 
