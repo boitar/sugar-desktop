@@ -997,7 +997,7 @@ fn empty_actors(pixels: Pixels<'_>, assets: &Assets, slot: GearSlot) -> Option<[
                         )
                     },
                 );
-                hits * 100 >= expected * 94 && extra * 4 <= (24 * 4).max(expected)
+                hits * 100 >= expected * 90 && extra * 4 <= (24 * 4).max(expected)
             });
     }
     Some(result)

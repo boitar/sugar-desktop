@@ -1672,15 +1672,19 @@ impl<'a> Recognizer<'a> {
         if config.locale.as_deref() != Some("zh-TW") || !ocr.available() {
             return None;
         }
-        let read_norm = |area: Rect| -> Option<String> {
-            let lines = crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryTitle, area)?;
+        let read_norm_site = |site: crate::OcrSite, area: Rect| -> Option<String> {
+            let lines = crate::entry_ocr::lines(pixels, ocr, site, area)?;
             let joined: String = lines
                 .iter()
                 .map(|line| crate::item_ocr::normalize(&line.text))
                 .collect();
             (!joined.is_empty()).then_some(joined)
         };
+        let read_norm = |area: Rect| read_norm_site(crate::OcrSite::EntryTitle, area);
         // Safety area (white "跳過" button before using rest/training/meditation).
+        // When Delang Shop is present, the bottom-right hint wraps into two lines
+        // ("請選擇1種想要在安全區域使用的功能。\n使用商店並不會消耗次數。"),
+        // shifting the first line upward above y=568.
         if eval.top_season_mark() == Some(1)
             && [(1130, 671), (1150, 671)]
                 .into_iter()
@@ -1692,13 +1696,30 @@ impl<'a> Recognizer<'a> {
                 h: 52,
             })
             .is_some_and(|text| text.contains("跳过"))
-            && read_norm(Rect {
-                x: 850,
-                y: 568,
-                w: 420,
-                h: 48,
-            })
-            .is_some_and(|text| text.contains("安全区域"))
+            && (read_norm_site(
+                crate::OcrSite::EntryList,
+                Rect {
+                    x: 830,
+                    y: 524,
+                    w: 440,
+                    h: 96,
+                },
+            )
+            .is_some_and(|text| text.contains("安全区域") || text.contains("使用商店"))
+                || read_norm(Rect {
+                    x: 850,
+                    y: 568,
+                    w: 420,
+                    h: 48,
+                })
+                .is_some_and(|text| text.contains("安全区域") || text.contains("使用商店"))
+                || read_norm(Rect {
+                    x: 840,
+                    y: 526,
+                    w: 430,
+                    h: 46,
+                })
+                .is_some_and(|text| text.contains("安全区域")))
         {
             return Some(
                 Recognition::page(21, None, pixels, "安全区界面", "tw-safety-skip-button")
@@ -2193,7 +2214,14 @@ impl<'a> Recognizer<'a> {
                     })
                     .is_some_and(|text| {
                         text.contains("休息") || text.contains("免费") || text.contains("无法使用")
-                    });
+                    })
+                    || read_norm(Rect {
+                        x: 370,
+                        y: 65,
+                        w: 200,
+                        h: 60,
+                    })
+                    .is_some_and(|text| text.contains("德朗") || text.contains("商店"));
                 if safety_service {
                     return Some(page("tw-safety-exit-button", true));
                 }

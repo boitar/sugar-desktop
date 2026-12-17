@@ -378,6 +378,15 @@ impl CardsState {
         })
     }
 
+    pub fn removal_exited(&self) -> bool {
+        self.removal.as_ref().is_some_and(|request| {
+            matches!(
+                request.stage,
+                RemovalStage::Skipped | RemovalStage::ManuallyCanceled
+            )
+        })
+    }
+
     pub fn interrupt_removal(&mut self) {
         if let Some(removal) = &mut self.removal {
             removal.interrupted = true;

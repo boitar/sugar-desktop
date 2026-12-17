@@ -27,6 +27,7 @@ pub(crate) struct EventOcrCatalog {
     labels: BTreeSet<String>,
     legacy: BTreeMap<Vec<String>, Vec<usize>>,
     by_title: BTreeMap<String, Vec<usize>>,
+    card_aliases: BTreeMap<String, BTreeSet<String>>,
     collection_only: BTreeSet<String>,
     reflections: BTreeMap<String, (String, String)>,
 }
@@ -60,6 +61,19 @@ impl EventOcrCatalog {
         ) else {
             return out;
         };
+        for (alias, canonical) in &objects.aliases {
+            let Some(canonical) = canonical.as_str() else {
+                continue;
+            };
+            let norm_alias = normalized_chinese(alias);
+            let norm_canonical = normalized_chinese(canonical);
+            if !norm_alias.is_empty() && !norm_canonical.is_empty() {
+                out.card_aliases
+                    .entry(norm_alias)
+                    .or_default()
+                    .insert(norm_canonical);
+            }
+        }
         let entries: BTreeMap<_, _> = catalog
             .events
             .iter()
@@ -509,8 +523,10 @@ impl EventOcrCatalog {
         });
         let verified = verified.or_else(|| {
             (evidence.identity != EventIdentity::Ambiguous
-                && (title.as_deref() == Some("基尔肯的传令兵")
-                    || title.is_none() && evidence.messenger))
+                && (matches!(
+                    title.as_deref(),
+                    Some("基尔肯的传令兵" | "凯尔肯的传令兵")
+                ) || title.is_none() && evidence.messenger))
                 .then(|| messenger_binding(catalog, labels.as_deref()?))
                 .flatten()
         });
@@ -586,7 +602,10 @@ impl EventOcrCatalog {
                 && self.blocked.get(&labels).is_none_or(|blocked| {
                     blocked.is_empty()
                         || objects.events[*index]["id"] == "s5-44"
-                            && title.as_deref() == Some("创世前的计划")
+                            && matches!(
+                                title.as_deref(),
+                                Some("创世前的计划" | "创世之前的计划" | "创世之前的计画")
+                            )
                             && blocked.len() == 1
                             && blocked.contains("uk_404_s01_15a")
                 })
@@ -596,7 +615,12 @@ impl EventOcrCatalog {
                 let mut candidate = evidence.clone();
                 if super::apply_legacy_options(row, false, &mut candidate).is_some() {
                     candidate.stage = row["id"].as_str().map(EventStageId::from);
-                    if row["id"] == "s5-44" && title.as_deref() == Some("创世前的计划") {
+                    if row["id"] == "s5-44"
+                        && matches!(
+                            title.as_deref(),
+                            Some("创世前的计划" | "创世之前的计划" | "创世之前的计画")
+                        )
+                    {
                         candidate.name = title.clone();
                     }
                     candidate.title = if folded {
@@ -613,7 +637,13 @@ impl EventOcrCatalog {
             evidence.text_review = Some(review);
             return;
         };
-        if !bodies_match(catalog, &bound, &panels, exact.as_ref() == Some(&bound)) {
+        if !bodies_match(
+            catalog,
+            &bound,
+            &panels,
+            exact.as_ref() == Some(&bound),
+            Some(&self.card_aliases),
+        ) {
             evidence.identity = EventIdentity::Unknown;
             review.issue = Some(EventReviewIssue::UnverifiedBody);
             evidence.text_review = Some(review);
@@ -855,7 +885,7 @@ impl EventOcrCatalog {
                     let panel = panel.as_ref().ok_or(IncompleteOptions)?;
                     if (panel.body.is_empty()
                         && (!panel.blank_body || !dialogue_without_body(option)))
-                        || !body_matches_option(option, panel, false)
+                        || !body_matches_option(option, panel, false, Some(&self.card_aliases))
                         || [("removeCount", "移除"), ("copyCount", "复制")]
                             .into_iter()
                             .any(|(key, verb)| {
@@ -1339,14 +1369,23 @@ fn gallery_appraisal_choice(
     labels: &[String],
     panels: &[Option<PanelText>],
 ) -> Option<usize> {
-    let expected = [
+    let expected_cn = [
         "这是将被永恒封存的杰作",
         "这是扭曲的神话",
         "这是辉煌崩落的残片",
     ];
-    if !matches!((title, folded), (Some("渴望的品鉴"), _) | (None, true))
-        || labels != expected
-        || panels.len() != 3
+    let expected_tw = ["将被永远封存的杰作", "扭曲的神话", "灿烂崩塌的碎片"];
+    let expected = if labels == expected_cn {
+        &expected_cn
+    } else if labels == expected_tw {
+        &expected_tw
+    } else {
+        return None;
+    };
+    if !matches!(
+        (title, folded),
+        (Some("渴望的品鉴" | "品尝渴望"), _) | (None, true)
+    ) || panels.len() != 3
         || !panels.iter().all(|panel| {
             panel
                 .as_ref()
@@ -1388,13 +1427,19 @@ fn bodies_match(
     binding: &ChoiceBinding,
     panels: &[Option<PanelText>],
     exact_board: bool,
+    card_aliases: Option<&BTreeMap<String, BTreeSet<String>>>,
 ) -> bool {
     match_panels(catalog, binding, panels, |option, panel| {
-        body_matches_option(option, panel, exact_board)
+        body_matches_option(option, panel, exact_board, card_aliases)
     })
 }
 
-fn body_matches_option(option: &Value, panel: &PanelText, exact_board: bool) -> bool {
+fn body_matches_option(
+    option: &Value,
+    panel: &PanelText,
+    exact_board: bool,
+    card_aliases: Option<&BTreeMap<String, BTreeSet<String>>>,
+) -> bool {
     if panel.conflicting {
         return false;
     }
@@ -1415,8 +1460,13 @@ fn body_matches_option(option: &Value, panel: &PanelText, exact_board: bool) -> 
             .split_once("卡牌[")
             .and_then(|(_, text)| text.split_once(']'))
             .map(|(name, _)| name);
+        let expected = normalized_chinese(name);
         if !rendered.map_or(exact_board, |rendered| {
-            normalized_chinese(rendered) == normalized_chinese(name)
+            let observed = normalized_chinese(rendered);
+            observed == expected
+                || card_aliases
+                    .and_then(|aliases| aliases.get(&observed))
+                    .is_some_and(|targets| targets.contains(&expected))
         }) {
             return false;
         }
@@ -1802,7 +1852,12 @@ mod tests {
             })
         });
         let events = [1, 2, 3].map(|i| json!({
-            "id":format!("uk_402_s01_13b-{i}"), "name":"渴望的品鉴", "options":labels.iter().map(|label| json!({"text":label,"outcomes":["获得奖励"],"conditions":[{}]})).collect::<Vec<_>>()
+            "id":format!("uk_402_s01_13b-{i}"), "name":"渴望的品鉴", "nameTW":"品嘗渴望",
+            "options": [
+                {"text":"这是将被永恒封存的杰作","textTW":"將被永遠封存的傑作","outcomes":["获得奖励"],"conditions":[{}]},
+                {"text":"这是扭曲的神话","textTW":"扭曲的神話","outcomes":["获得奖励"],"conditions":[{}]},
+                {"text":"这是辉煌崩落的残片","textTW":"燦爛崩塌的碎片","outcomes":["获得奖励"],"conditions":[{}]}
+            ]
         }));
         let mut catalog: Events = serde_json::from_value(json!({
             "version": 1, "categories": [], "bindings": {}, "legacyPreferences": {},
@@ -1811,6 +1866,23 @@ mod tests {
             "events": events
         }))
         .unwrap();
+        let tw_labels = ["將被永遠封存的傑作", "扭曲的神話", "燦爛崩塌的碎片"].map(option_label);
+        let tw_panels = tw_labels.clone().map(|label| {
+            Some(PanelText {
+                label,
+                body: option_label("無法預測結果"),
+                conflicting: false,
+                ..Default::default()
+            })
+        });
+        assert_eq!(
+            gallery_appraisal_choice(&catalog, Some("品尝渴望"), false, &tw_labels, &tw_panels),
+            Some(3)
+        );
+        assert_eq!(
+            gallery_appraisal_choice(&catalog, None, true, &tw_labels, &tw_panels),
+            Some(3)
+        );
         assert_eq!(
             gallery_appraisal_choice(&catalog, Some("渴望的品鉴"), false, &labels, &panels),
             Some(3)
@@ -1889,16 +1961,23 @@ mod tests {
             conflicting: false,
             ..Default::default()
         };
-        assert!(body_matches_option(&card, &panel, false));
+        assert!(body_matches_option(&card, &panel, false, None));
         panel.body = "获得卡牌[倒挂的天选者]".into();
-        assert!(!body_matches_option(&card, &panel, false));
+        assert!(!body_matches_option(&card, &panel, false, None));
+        let aliases = BTreeMap::from([(
+            normalized_chinese("倒吊的彌賽亞"),
+            BTreeSet::from([normalized_chinese("倒挂的天选者")]),
+        )]);
+        let messiah = json!({"outcomes": ["执行：获得指定卡牌：倒挂的天选者；"]});
+        panel.body = "獲得卡牌[倒吊的彌賽亞]".into();
+        assert!(body_matches_option(&messiah, &panel, false, Some(&aliases)));
         panel.body = "信用点增加80".into();
-        assert!(!body_matches_option(&card, &panel, false));
+        assert!(!body_matches_option(&card, &panel, false, None));
         let remove = json!({"removeCount": 2});
         panel.body = "移除2张所选卡牌".into();
-        assert!(body_matches_option(&remove, &panel, false));
+        assert!(body_matches_option(&remove, &panel, false, None));
         panel.body = "移除1张所选卡牌".into();
-        assert!(!body_matches_option(&remove, &panel, false));
+        assert!(!body_matches_option(&remove, &panel, false, None));
     }
 
     #[test]

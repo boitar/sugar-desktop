@@ -328,16 +328,36 @@ fn colors(pixels: Pixels<'_>, probes: &[(i32, i32, u8, u8, u8, u8)]) -> Option<b
 }
 
 pub(crate) fn expanded_controls(pixels: Pixels<'_>) -> bool {
-    colors(
-        pixels,
-        &[
-            (59, 646, 214, 255, 255, 25),
-            (101, 646, 214, 255, 255, 25),
-            (143, 646, 214, 255, 255, 25),
-            (101, 693, 214, 255, 255, 25),
-            (99, 667, 205, 248, 246, 25),
-        ],
-    ) == Some(true)
+    let cyan_border = |x, y| {
+        pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+            r.abs_diff(214) <= 42
+                && g.abs_diff(255) <= 42
+                && b.abs_diff(255) <= 42
+                && g >= r.saturating_add(25)
+                && b >= r.saturating_add(25)
+        })
+    };
+    let dark_interior = pixels
+        .absolute(99, 665)
+        .is_some_and(|[r, g, b]| r < 60 && g < 75 && b < 85);
+    let cyan_minus = |x, y| {
+        pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+            r >= 135
+                && g >= 175
+                && b >= 175
+                && g >= r.saturating_add(20)
+                && b >= r.saturating_add(20)
+                && r.abs_diff(205) <= 70
+                && g.abs_diff(248) <= 73
+                && b.abs_diff(246) <= 71
+        })
+    };
+    cyan_border(59, 646)
+        && cyan_border(101, 646)
+        && cyan_border(143, 646)
+        && (cyan_border(101, 693) || cyan_border(101, 694))
+        && dark_interior
+        && (cyan_minus(99, 667) || cyan_minus(99, 668))
 }
 
 fn expanded_map(pixels: Pixels<'_>) -> Option<ExpandedBoard> {
@@ -1071,5 +1091,48 @@ mod tests {
             assert_eq!(desire_actor_selected(pixels, 1), Some(expected));
             assert_eq!(desire_actor_selected(pixels, 0), Some(false));
         }
+    }
+
+    #[test]
+    fn expanded_controls_matches_native_and_1080p_downscaled_buttons() {
+        let paint = |pts: &[(usize, usize, [u8; 3])]| {
+            let mut rgba = vec![0; FRAME_BYTES];
+            for &(x, y, rgb) in pts {
+                let i = (y * 1280 + x) * 4;
+                rgba[i..i + 3].copy_from_slice(&rgb);
+                rgba[i + 3] = 255;
+            }
+            RgbaFrame::new(rgba).unwrap()
+        };
+        // Native 720p control border & icon.
+        let native = paint(&[
+            (59, 646, [214, 255, 255]),
+            (101, 646, [214, 255, 255]),
+            (143, 646, [214, 255, 255]),
+            (101, 693, [214, 255, 255]),
+            (99, 665, [15, 32, 46]),
+            (99, 667, [205, 248, 246]),
+        ]);
+        assert!(expanded_controls(native.view(Rotation::Normal, None)));
+        // 1080p -> 720p downscaled border shifted 1px down with antialiased cyan minus.
+        let scaled_1080 = paint(&[
+            (59, 646, [178, 217, 218]),
+            (101, 646, [179, 218, 219]),
+            (143, 646, [179, 219, 220]),
+            (101, 694, [213, 255, 255]),
+            (99, 665, [17, 36, 47]),
+            (99, 668, [162, 200, 202]),
+        ]);
+        assert!(expanded_controls(scaled_1080.view(Rotation::Normal, None)));
+        // Non-cyan bright interior must be rejected.
+        let false_white = paint(&[
+            (59, 646, [214, 255, 255]),
+            (101, 646, [214, 255, 255]),
+            (143, 646, [214, 255, 255]),
+            (101, 694, [214, 255, 255]),
+            (99, 665, [200, 200, 200]),
+            (99, 667, [205, 248, 246]),
+        ]);
+        assert!(!expanded_controls(false_white.view(Rotation::Normal, None)));
     }
 }

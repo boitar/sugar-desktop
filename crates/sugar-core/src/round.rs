@@ -851,3 +851,122 @@ fn run_evidence(common: &CommonState, goals: &GoalLedger) -> RunEvidence {
         ready_to_stop: goals.ready_to_stop(),
     }
 }
+
+#[cfg(test)]
+mod removal_skip_tests {
+    use super::*;
+    use crate::{
+        ActionTag, DeliveryReport, EngineConfig, EngineEvent, EngineStep, FrameSnapshot,
+        GearQuality, GearSlot, GoalActor, GoalConfig, GoalKind, GoalSection, GoalTarget,
+        reward_equipment::{GearEvidence, GearIdentity},
+        route_events::{EventIdentity, EventOption, EventTitle, SelectionProof},
+    };
+
+    #[test]
+    fn skipping_event_removal_clears_lock_for_following_equipment_recipient() {
+        let mut cfg = RoundConfig::default();
+        cfg.routes.event.enabled = true;
+        cfg.routes.event.smart = true;
+        cfg.cards.enabled = true;
+        cfg.equipment.enabled = true;
+        cfg.equipment.actor = GoalActor::Middle;
+        cfg.recipient.enabled = true;
+        cfg.recipient.actor = GoalActor::Middle;
+        let goals = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Middle,
+            section: GoalSection::FirstBoss,
+            opening_chapter: false,
+            linked_s3: false,
+            targets: vec![GoalTarget::collection(
+                GoalKind::Gear(GearSlot::Weapon),
+                "武器",
+                vec!["凝聚的辉光残片".into()],
+                1,
+                true,
+            )],
+            quotas: Default::default(),
+        });
+        let mut round = Round::with_engine(Engine::new(EngineConfig::default(), 0), cfg, goals);
+        let mut seq = 0u64;
+        let mut now = 1_000u64;
+        let mut send_until_act = |round: &mut Round,
+                                  page: PageId,
+                                  subtype: Option<u16>,
+                                  obs: &RoundObservation|
+         -> ActionIntent {
+            for _ in 0..20 {
+                seq += 1;
+                now += 500;
+                let mut frame = FrameSnapshot::known(seq, page);
+                frame.subtype = subtype;
+                let step = round.on_frame(now, frame, obs);
+                if let EngineStep::Act(intent) = step.engine {
+                    now += 50;
+                    round.control(now, EngineEvent::Delivery(intent.attempt, DeliveryReport::Sent));
+                    return intent;
+                }
+            }
+            panic!("expected action on {page:?}, stayed idle/waiting");
+        };
+
+        // 1. Enter event & select+confirm an opening removal option (洗清罪孽).
+        let mut ev_obs = RoundObservation::default();
+        ev_obs.route.event.identity = EventIdentity::Verified;
+        ev_obs.route.event.title = EventTitle::Verified;
+        ev_obs.route.event.name = Some("基尔肯的传令兵".into());
+        ev_obs.route.event.board = Some(BoardFingerprint(42));
+        let mut rm = EventOption::default();
+        rm.available = Some(true);
+        rm.label = Some("洗清罪孽".into());
+        rm.removes_now = true;
+        rm.opening_remove_two = true;
+        ev_obs.route.event.options = vec![rm];
+        let a1 = send_until_act(&mut round, PageId::Event, Some(1), &ev_obs);
+        assert_eq!(a1.action, ActionTag::EventChoice);
+
+        ev_obs.route.event.selected = SelectionProof::Selected;
+        let a2 = send_until_act(&mut round, PageId::Event, Some(1), &ev_obs);
+        assert_eq!(a2.action, ActionTag::EventConfirm);
+
+        // 2. Enter PageId::Removal -> triggers RemovalSafeSkip (no removal preset).
+        let mut rm_obs = RoundObservation::default();
+        rm_obs.cards.skip_ready = Some(true);
+        rm_obs.cards.confirm_ready = Some(false);
+        let a3 = send_until_act(&mut round, PageId::Removal, None, &rm_obs);
+        assert_eq!(a3.action, ActionTag::RemovalSafeSkip);
+        assert!(round.routes.events.removal().is_some());
+
+        // 3. Confirm skip modal -> Settlement -> EquipmentRecipient.
+        let a4 = send_until_act(
+            &mut round,
+            PageId::Confirmation,
+            None,
+            &RoundObservation::default(),
+        );
+        assert_eq!(a4.action, ActionTag::DismissModal);
+        let a5 = send_until_act(
+            &mut round,
+            PageId::Settlement,
+            Some(2),
+            &RoundObservation::default(),
+        );
+        assert_eq!(a5.action, ActionTag::SettlementContinue);
+        assert!(
+            round.routes.events.removal().is_none(),
+            "event removal lock must clear upon leaving Removal via RemovalSafeSkip"
+        );
+
+        // 4. EquipmentRecipient (subtype 0, non-target gear): must act (refine), not stall Idle.
+        let mut eq_obs = RoundObservation::default();
+        eq_obs.equipment.refine_ready = true;
+        eq_obs.equipment.recipient = GearEvidence {
+            identity: GearIdentity::Known,
+            name: Some("截骨机".into()),
+            slot: Some(GearSlot::Weapon),
+            quality: Some(GearQuality::Rare),
+            ..Default::default()
+        };
+        let a6 = send_until_act(&mut round, PageId::EquipmentRecipient, Some(0), &eq_obs);
+        assert_eq!(a6.action, ActionTag::RefineFreeEquipment);
+    }
+}

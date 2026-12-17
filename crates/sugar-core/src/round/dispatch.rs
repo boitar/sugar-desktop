@@ -70,6 +70,18 @@ impl Round {
                 let season_config = config.run_season_config();
                 output.began_new_run =
                     round.sync_run(context.frame, input.original, config, &season_config);
+                // Leaving Removal after a safe skip or manual cancel ends the pending
+                // event/shop removal request even if the next page is Settlement or
+                // EquipmentRecipient rather than a route boundary.
+                if context.frame.is_complete()
+                    && !context.frame.is_interrupt()
+                    && context.frame.page != PageId::Removal
+                    && round.rewards.cards.removal_exited()
+                {
+                    round.rewards.cards.finish_removal();
+                    round.routes.events.clear_removal();
+                    round.routes.shop.clear_removal_request();
+                }
                 if context.frame.page == PageId::MaskEngraving
                     && context.frame.is_complete()
                     && !context.frame.flags.network_retry
