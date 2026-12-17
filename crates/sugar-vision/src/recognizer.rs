@@ -297,16 +297,8 @@ impl<'a> Recognizer<'a> {
             }
         }
         let safety_skip = ["SAFETY_SKIP_CURRENT", "SAFETY_SKIP_LEGACY"].map(|name| {
-            masks
-                .get(name)
-                .filter(|points| !points.is_empty())
-                .cloned()
-                .with_context(|| {
-                    format!("缺少本地识别资料 {name}。请按 README 准备已获准使用的资料后重新编译。")
-                })
+            masks.get(name).cloned().unwrap_or_default()
         });
-        let [current, legacy] = safety_skip;
-        let safety_skip = [current?, legacy?];
         let program = Program::compile(assets.scenes(), 1.0, exclusion, safety_skip)?;
         let dice = crate::dice_evidence::DiceDetector::compile(assets.private()).ok();
         let entry = crate::entry_evidence::EntryDetector::new(assets);
@@ -338,9 +330,11 @@ impl<'a> Recognizer<'a> {
     }
 
     fn defined_colors(&self, name: &str) -> Vec<[i32; 6]> {
-        self.literals[name]
-            .iter()
-            .map(|v| v.as_slice().try_into().expect("six color components"))
+        self.literals
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_slice().try_into().ok())
             .collect()
     }
 
@@ -1090,9 +1084,10 @@ impl<'a> Recognizer<'a> {
         }
         let confirm = mask_array([[1123, 660, 1], [1123, 676, 1]]);
         if m("copyCardChoiceLive", 220)
+            || m("copyCardChoiceTW", 220)
             || strict("UPDATED_COPY_CHOICE", 220)
             || pixels.mask(&confirm, 205, 0, 0, true)
-                && ["UPDATED_COPY_CHOICE", "copyCardChoiceLive"]
+                && ["UPDATED_COPY_CHOICE", "copyCardChoiceLive", "copyCardChoiceTW"]
                     .into_iter()
                     .any(|name| layout(pixels, self.points(name), &[]))
         {
@@ -1117,9 +1112,13 @@ impl<'a> Recognizer<'a> {
         }
         for (name, id, title, outcome) in [
             ("resultFailure", 40, "探险结果界面", Some("failure")),
+            ("resultFailureTW", 40, "探险结果界面", Some("failure")),
             ("resultNormal", 40, "探险结果界面", Some("normal")),
             ("resultNormalBestLive", 40, "探险结果界面", Some("normal")),
+            ("resultNormalBestTW", 40, "探险结果界面", Some("normal")),
             ("maskCard", 57, "选赠面具卡牌界面", None),
+            ("maskCardTW", 57, "选赠面具卡牌界面", None),
+            ("maskCardTWNoPT", 57, "选赠面具卡牌界面", None),
         ] {
             if m(name, 220) {
                 let frame = page(id, None, title);
@@ -1130,20 +1129,35 @@ impl<'a> Recognizer<'a> {
                 });
             }
         }
-        if m("ownerFateNotice", 200) && (m("ownerFateClose", 190) || m("ownerFateClose", 120)) {
+        if (m("ownerFateNotice", 200) || m("ownerFateNoticeTW", 200))
+            && (m("ownerFateClose", 190) || m("ownerFateClose", 120))
+        {
             return Some(page(8, None, "获得物主命运提示"));
         }
+        for (name, title) in [
+            ("pureMemoryNoticeTW", "获得纯白记忆提示"),
+            ("explorationUnlockTW", "探索记录解锁提示"),
+            ("bestiaryUnlockTW", "图鉴解锁提示"),
+            ("difficultyUnlockTW", "征服新难度提示"),
+        ] {
+            if m(name, 200) {
+                return Some(page(8, None, title));
+            }
+        }
         let team = || page(15, None, "编队界面");
-        if m("team", 200) {
+        if m("team", 200) || m("teamTW", 200) {
             return Some(self.team_markers(pixels, eval, team()));
         }
         for (name, id, title, cut) in [
             ("openingFate", 25, "选赠命运界面", 210),
             // The reward layout also contains the ordinary choice title.
             ("rewardChoice", 69, "通关奖励法典界面", 220),
+            ("rewardChoiceTW", 69, "通关奖励法典界面", 220),
             ("choice", 68, "获得法典界面", 220),
             ("synthesis", 67, "法典合成界面", 220),
+            ("synthesisTW", 67, "法典合成界面", 220),
             ("slot", 14, "零式图简介界面", 220),
+            ("slotTW", 14, "零式图简介界面", 220),
         ] {
             if let Some(offset) = self.entry_offset(pixels, name, cut) {
                 let mut result = page(id, None, title);
@@ -1151,7 +1165,7 @@ impl<'a> Recognizer<'a> {
                 return Some(result);
             }
         }
-        if m("reset", 220) || m("rewardReset", 220) {
+        if m("reset", 220) || m("rewardReset", 220) || m("rewardResetTW", 220) || m("coordinateResetTW", 220) {
             return Some(page(8, None, "法典坐标提示"));
         }
         None
@@ -1213,13 +1227,24 @@ impl<'a> Recognizer<'a> {
             }
             Some(mismatch <= 2)
         };
-        Some(
-            check(&private.clinic_title, |rgb| {
-                rgb.into_iter().max().unwrap() < 145
-            })? && check(&private.clinic_warning, |[r, g, b]| {
-                r > 220 && g < 160 && b < 190
-            })?,
-        )
+        let cn_match = check(&private.clinic_title, |rgb| {
+            rgb.into_iter().max().unwrap() < 145
+        })? && check(&private.clinic_warning, |[r, g, b]| {
+            r > 220 && g < 160 && b < 190
+        })?;
+        if cn_match {
+            return Some(true);
+        }
+        if !private.clinic_title_t_w.is_empty() && !private.clinic_warning_t_w.is_empty() {
+            return Some(
+                check(&private.clinic_title_t_w, |rgb| {
+                    rgb.into_iter().max().unwrap() < 145
+                })? && check(&private.clinic_warning_t_w, |[r, g, b]| {
+                    r > 220 && g < 160 && b < 190
+                })?,
+            );
+        }
+        Some(false)
     }
 
     fn caption(&self, pixels: Pixels<'_>, name: &str) -> Option<bool> {
@@ -1262,6 +1287,9 @@ impl<'a> Recognizer<'a> {
     fn story(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<String> {
         let arrow = self.points("STORY_CONTINUE_ARROW");
         let footer = self.defined_colors("STORY_CONTINUE_FOOTER");
+        if arrow.is_empty() || footer.is_empty() {
+            return None;
+        }
         // Keep the footer intact. The arrow above it also bobs independently.
         let (_, dy) = [(0, 0), (0, -1), (0, 1), (-1, 0), (1, 0)]
             .into_iter()
@@ -1413,7 +1441,7 @@ impl<'a> Recognizer<'a> {
             }
             _ => {}
         }
-        if let Some(frame) = self.safety(pixels, &mut eval) {
+        if let Some(frame) = self.safety(pixels, &mut eval, config, ocr) {
             return frame;
         }
         if config.season == Some(5)
@@ -1456,6 +1484,39 @@ impl<'a> Recognizer<'a> {
                                 "taboo-offer-foreground",
                             );
                         }
+                        if page == 27
+                            && !overlay_incomplete
+                            && config.locale.as_deref() == Some("zh-TW")
+                            && ocr.available()
+                            && let Some(lines) = crate::entry_ocr::lines(
+                                pixels,
+                                ocr,
+                                crate::OcrSite::EntryTitle,
+                                Rect {
+                                    x: 520,
+                                    y: 644,
+                                    w: 240,
+                                    h: 52,
+                                },
+                            )
+                        {
+                            let caption: String = lines
+                                .iter()
+                                .map(|line| crate::item_ocr::normalize(&line.text))
+                                .collect();
+                            if caption.contains("选择您的命运")
+                                || caption.contains("请选择命运")
+                                || caption.contains("选择命运")
+                            {
+                                return Recognition::page(
+                                    25,
+                                    None,
+                                    pixels,
+                                    "选赠命运界面",
+                                    "tw-ocr-opening-fate",
+                                );
+                            }
+                        }
                         let markers = mask_array([[850, 663, 1], [1005, 665, 1]]);
                         // A card title can scroll under the single actor marker.
                         // Prefer the full list header and let its own rule pick the subtype.
@@ -1470,9 +1531,10 @@ impl<'a> Recognizer<'a> {
                             eval.matches_group("移除卡牌界面颜色").map(|v| !v)
                         }
                     }
-                    34 if check.subtype == Some(1) => {
-                        Some(self.mask(pixels, "copyCardChoiceLive", 220, false))
-                    }
+                    34 if check.subtype == Some(1) => Some(
+                        self.mask(pixels, "copyCardChoiceLive", 220, false)
+                            || self.mask(pixels, "copyCardChoiceTW", 220, false),
+                    ),
                     25 | 29 => match eval.probe("判据_神光一闪透镜颜色", &[]) {
                         Some(1) => {
                             if self.caption(pixels, "divine") == Some(true) {
@@ -1545,6 +1607,9 @@ impl<'a> Recognizer<'a> {
             {
                 return Recognition::page(19, None, pixels, "战斗中界面", "battle-deck-hud");
             }
+            if let Some(frame) = self.tw_ocr_page_fallback(pixels, &mut eval, config, ocr) {
+                return frame;
+            }
         }
         let mut frame = Recognition::unknown(
             pixels,
@@ -1560,6 +1625,195 @@ impl<'a> Recognizer<'a> {
             frame = frame.mark("overlayIncomplete", json!(true));
         }
         frame
+    }
+
+    fn tw_ocr_page_fallback(
+        &self,
+        pixels: Pixels<'_>,
+        eval: &mut Eval<'_>,
+        config: &Config,
+        ocr: &dyn OcrProvider,
+    ) -> Option<Recognition> {
+        if config.locale.as_deref() != Some("zh-TW") || !ocr.available() {
+            return None;
+        }
+        let read_norm = |area: Rect| -> Option<String> {
+            let lines = crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryTitle, area)?;
+            let joined: String = lines
+                .iter()
+                .map(|line| crate::item_ocr::normalize(&line.text))
+                .collect();
+            (!joined.is_empty()).then_some(joined)
+        };
+        // Safety area (white "跳過" button before using rest/training/meditation).
+        if eval.top_season_mark() == Some(1)
+            && [(1130, 671), (1150, 671)]
+                .into_iter()
+                .all(|(x, y)| rgb_is(pixels, x, y, |rgb| rgb.into_iter().min().unwrap() >= 220))
+            && read_norm(Rect {
+                x: 1120,
+                y: 644,
+                w: 145,
+                h: 52,
+            })
+            .is_some_and(|text| text.contains("跳过"))
+            && read_norm(Rect {
+                x: 850,
+                y: 568,
+                w: 420,
+                h: 48,
+            })
+            .is_some_and(|text| text.contains("安全区域"))
+        {
+            return Some(
+                Recognition::page(21, None, pixels, "安全区界面", "tw-safety-skip-button")
+                    .mark("safetyExitReady", json!(false)),
+            );
+        }
+        // Season Activity hub ("銀河系災害").
+        if read_norm(Rect {
+            x: 94,
+            y: 12,
+            w: 156,
+            h: 44,
+        })
+        .is_some_and(|text| text.contains("银河系灾害"))
+            && crate::entry_ocr::lines(
+                pixels,
+                ocr,
+                crate::OcrSite::EntryList,
+                Rect {
+                    x: 85,
+                    y: 80,
+                    w: 260,
+                    h: 380,
+                },
+            )
+            .is_some_and(|lines| {
+                let panel: String = lines
+                    .iter()
+                    .map(|line| crate::item_ocr::normalize(&line.text))
+                    .collect();
+                panel.contains("银河徽章") || panel.contains("卡厄思") || panel.contains("每周进度")
+            })
+        {
+            return Some(Recognition::page(
+                54,
+                None,
+                pixels,
+                "赛季活动界面",
+                "tw-ocr-season-activity",
+            ));
+        }
+        let header_area = Rect {
+            x: 420,
+            y: 28,
+            w: 440,
+            h: 88,
+        };
+        if let Some(joined) = read_norm(header_area) {
+            if joined.contains("记忆工坊") {
+                return Some(Recognition::page(
+                    62,
+                    None,
+                    pixels,
+                    "加工记忆卡牌界面",
+                    "tw-ocr-workshop",
+                ));
+            }
+            if joined.contains("记忆雕琢")
+                || joined.contains("精密加工成功")
+                || joined.contains("纯白记忆")
+                || joined.contains("记忆实体化")
+            {
+                if self.bottom_confirm(pixels) {
+                    return Some(Recognition::page(
+                        64,
+                        None,
+                        pixels,
+                        "记忆加工结果",
+                        "tw-ocr-workshop-result",
+                    ));
+                }
+                if joined.contains("纯白记忆")
+                    && read_norm(Rect {
+                        x: 480,
+                        y: 646,
+                        w: 320,
+                        h: 52,
+                    })
+                    .is_some_and(|text| {
+                        text.contains("点击画面可关闭") || text.contains("点击空白")
+                    })
+                {
+                    return Some(Recognition::page(
+                        8,
+                        Some(0),
+                        pixels,
+                        "获得纯白记忆提示",
+                        "tw-ocr-pure-memory-notice",
+                    ));
+                }
+            }
+            if joined.contains("选择刻印的记忆") {
+                return Some(Recognition::page(
+                    60,
+                    None,
+                    pixels,
+                    "选赠记忆卡牌界面",
+                    "tw-ocr-memory-offer",
+                ));
+            }
+            if joined.contains("卡牌详情") {
+                return Some(Recognition::page(
+                    71,
+                    None,
+                    pixels,
+                    "卡牌查看详情",
+                    "tw-ocr-card-detail",
+                ));
+            }
+            if joined.contains("复制卡牌") {
+                return Some(Recognition::page(
+                    34,
+                    Some(1),
+                    pixels,
+                    "复制卡牌界面",
+                    "tw-ocr-copy-choice",
+                ));
+            }
+            if joined.contains("获得法典") {
+                return Some(Recognition::page(
+                    68,
+                    None,
+                    pixels,
+                    "获得法典界面",
+                    "tw-ocr-codex-choice",
+                ));
+            }
+        }
+        // Communication retry / network error banner check
+        let center_area = Rect {
+            x: 340,
+            y: 280,
+            w: 600,
+            h: 160,
+        };
+        if let Some(lines) =
+            crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryTitle, center_area)
+        {
+            let joined: String = lines
+                .iter()
+                .map(|line| crate::item_ocr::normalize(&line.text))
+                .collect();
+            if joined.contains("通讯不稳定") || joined.contains("连线不稳定") {
+                return Some(
+                    Recognition::page(3, Some(4), pixels, "通讯不稳定重试", "tw-ocr-net-retry")
+                        .mark("networkRetry", json!(true)),
+                );
+            }
+        }
+        None
     }
 
     fn s5_boss(&self, pixels: Pixels<'_>) -> Option<Recognition> {
@@ -1684,7 +1938,13 @@ impl<'a> Recognizer<'a> {
         frame
     }
 
-    fn safety(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<Recognition> {
+    fn safety(
+        &self,
+        pixels: Pixels<'_>,
+        eval: &mut Eval<'_>,
+        config: &Config,
+        ocr: &dyn OcrProvider,
+    ) -> Option<Recognition> {
         if colors(pixels, [[1130, 671, 248, 144, 48, 32]], 0, 0) != Some(true)
             || eval.top_season_mark() != Some(1)
         {
@@ -1785,6 +2045,53 @@ impl<'a> Recognizer<'a> {
                 page("safety-meditation-disabled", false)
                     .mark("safetyMeditationDisabled", json!(true)),
             );
+        }
+        if config.locale.as_deref() == Some("zh-TW") && ocr.available() {
+            let read_norm = |area: Rect| -> Option<String> {
+                let lines =
+                    crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryTitle, area)?;
+                let joined: String = lines
+                    .iter()
+                    .map(|line| crate::item_ocr::normalize(&line.text))
+                    .collect();
+                (!joined.is_empty()).then_some(joined)
+            };
+            if read_norm(Rect {
+                x: 1120,
+                y: 644,
+                w: 145,
+                h: 52,
+            })
+            .is_some_and(|text| text.contains("离开"))
+            {
+                let meditation_off = read_norm(Rect {
+                    x: 980,
+                    y: 415,
+                    w: 145,
+                    h: 60,
+                })
+                .is_some_and(|text| text.contains("无法使用"));
+                let safety_service = meditation_off
+                    || read_norm(Rect {
+                        x: 980,
+                        y: 115,
+                        w: 160,
+                        h: 80,
+                    })
+                    .is_some_and(|text| text.contains("训练") || text.contains("无法使用"))
+                    || read_norm(Rect {
+                        x: 355,
+                        y: 525,
+                        w: 140,
+                        h: 75,
+                    })
+                    .is_some_and(|text| {
+                        text.contains("休息") || text.contains("免费") || text.contains("无法使用")
+                    });
+                if safety_service {
+                    return Some(page("tw-safety-exit-button", true));
+                }
+            }
         }
         None
     }

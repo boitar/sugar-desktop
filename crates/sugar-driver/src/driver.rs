@@ -11,6 +11,60 @@ use std::{
 use sugar_vision::RgbaFrame;
 
 pub type Point = [u16; 2];
+
+pub(crate) fn logical_size(physical: [u32; 2]) -> Option<[u32; 2]> {
+    match physical {
+        [1280, 720] | [1920, 1080] => Some([1280, 720]),
+        [720, 1280] | [1080, 1920] => Some([720, 1280]),
+        _ => None,
+    }
+}
+
+pub(crate) fn scale_point(point: Point, physical: [u32; 2]) -> Option<Point> {
+    let logical = logical_size(physical)?;
+    if u32::from(point[0]) >= logical[0] || u32::from(point[1]) >= logical[1] {
+        return None;
+    }
+    if physical == logical {
+        return Some(point);
+    }
+    let sx = ((u32::from(point[0]) * physical[0]) / logical[0]).min(physical[0] - 1) as u16;
+    let sy = ((u32::from(point[1]) * physical[1]) / logical[1]).min(physical[1] - 1) as u16;
+    Some([sx, sy])
+}
+
+/// Nearest-neighbor resample preserves exact `FFFFFF±0` UI mask pixels when
+/// downscaling 1920×1080 / 1080×1920 emulator displays to 1280×720 / 720×1280.
+pub(crate) fn downsample_rgba_nearest(
+    rgba: Vec<u8>,
+    physical: [u32; 2],
+) -> Option<(Vec<u8>, [u32; 2])> {
+    let logical = logical_size(physical)?;
+    let expected = (physical[0] as usize)
+        .checked_mul(physical[1] as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected {
+        return None;
+    }
+    if physical == logical {
+        return Some((rgba, logical));
+    }
+    let (pw, ph) = (physical[0] as usize, physical[1] as usize);
+    let (lw, lh) = (logical[0] as usize, logical[1] as usize);
+    let mut out = vec![0u8; lw * lh * 4];
+    for y in 0..lh {
+        let sy = (y * ph) / lh;
+        let src_row = sy * pw * 4;
+        let dst_row = y * lw * 4;
+        for x in 0..lw {
+            let sx = (x * pw) / lw;
+            let src = src_row + sx * 4;
+            let dst = dst_row + x * 4;
+            out[dst..dst + 4].copy_from_slice(&rgba[src..src + 4]);
+        }
+    }
+    Some((out, logical))
+}
 pub type DriverResult<T> = Result<T, DriverError>;
 pub type Operation<'a, T> = Pin<Box<dyn Future<Output = DriverResult<T>> + Send + 'a>>;
 
@@ -344,5 +398,27 @@ mod tests {
                 Err(expected)
             );
         }
+    }
+
+    #[test]
+    fn resolution_scaling_supports_1080p_nearest_and_1_5x_points() {
+        assert_eq!(logical_size([1280, 720]), Some([1280, 720]));
+        assert_eq!(logical_size([720, 1280]), Some([720, 1280]));
+        assert_eq!(logical_size([1920, 1080]), Some([1280, 720]));
+        assert_eq!(logical_size([1080, 1920]), Some([720, 1280]));
+        assert_eq!(logical_size([1600, 900]), None);
+
+        assert_eq!(scale_point([640, 360], [1280, 720]), Some([640, 360]));
+        assert_eq!(scale_point([640, 360], [1920, 1080]), Some([960, 540]));
+        assert_eq!(scale_point([360, 640], [1080, 1920]), Some([540, 960]));
+        assert_eq!(scale_point([1280, 0], [1920, 1080]), None);
+
+        let mut rgba = vec![0u8; 1920 * 1080 * 4];
+        let idx = (540 * 1920 + 960) * 4;
+        rgba[idx..idx + 4].copy_from_slice(&[255, 255, 255, 255]);
+        let (down, logical) = downsample_rgba_nearest(rgba, [1920, 1080]).unwrap();
+        assert_eq!(logical, [1280, 720]);
+        let out_idx = (360 * 1280 + 640) * 4;
+        assert_eq!(&down[out_idx..out_idx + 4], &[255, 255, 255, 255]);
     }
 }

@@ -34,6 +34,11 @@ use crate::{
 };
 
 pub const CN_GAME_PACKAGE: &str = "com.tencent.czn";
+pub const TW_GAME_PACKAGE: &str = "com.smilegate.chaoszero.stove.google";
+
+pub fn is_supported_game_package(package: &str) -> bool {
+    matches!(package, CN_GAME_PACKAGE | TW_GAME_PACKAGE)
+}
 // Covers independent preflight, stop, foreground recheck, launch and verification.
 pub const HOST_RECOVERY_TIMEOUT: Duration = Duration::from_secs(25);
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(75);
@@ -1458,7 +1463,7 @@ impl<D: DeviceDriver> Actor<D> {
                         timing.foreground_end_us = Some(clock.at(Instant::now()));
                     }
                     match foreground {
-                        Ok(Some(package)) if package == CN_GAME_PACKAGE => {}
+                        Ok(Some(package)) if is_supported_game_package(&package) => {}
                         Ok(Some(_)) => return Err(InputRejection::ForeignForeground),
                         Ok(None) => return Err(InputRejection::ForegroundUnavailable),
                         Err(error) => return Err(InputRejection::ForegroundProbe(error)),

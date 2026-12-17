@@ -404,13 +404,19 @@ impl Recognizer<'_> {
         out.common.extra_reward.existing_card_text = text.crystal.is_none()
             && !text.mentions_premium_currency
             && out.dialog_ocr_lines.iter().any(|line| {
-                let line: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
-                line.contains("验证卡")
+                let line: String = line
+                    .chars()
+                    .filter(|ch| !ch.is_whitespace())
+                    .map(crate::item_ocr::simplified_char)
+                    .collect();
+                let is_tw_cert = line.contains("认证卡牌");
+                (line.contains("验证卡") || is_tw_cert)
                     && ["消耗", "使用"].iter().any(|word| line.contains(word))
                     && !line.contains("不使用")
-                    && !["不足", "购买", "兑换"]
+                    && !["不足", "购买"]
                         .iter()
                         .any(|word| line.contains(word))
+                    && (is_tw_cert || !line.contains("兑换"))
             });
         out.common.modal.safe_cancel = text.cancel;
         out.common.modal.ocr_confirm = text.confirm;
@@ -711,7 +717,8 @@ impl Recognizer<'_> {
         if !observation.known || observation.incomplete {
             return out;
         }
-        out.entry = self.entry_evidence(image, config, result);
+        out.entry =
+            self.entry_evidence_with_ocr(image, config, result, context.and_then(|c| c.ocr));
         let read = |rect, ratio| {
             fixed_number(
                 pixels,
@@ -736,7 +743,8 @@ impl Recognizer<'_> {
             // During the transition the title and 最佳 badge can fade separately.
             // Recheck the same full pattern only on an identified result page.
             None if observation.page_id == PageId::ExplorationResult.raw()
-                && self.rule_mask(pixels, "resultNormalBestLive", 200, false) =>
+                && (self.rule_mask(pixels, "resultNormalBestLive", 200, false)
+                    || self.rule_mask(pixels, "resultNormalBestTW", 200, false)) =>
             {
                 ResultOutcome::Normal
             }
@@ -878,7 +886,11 @@ impl Recognizer<'_> {
                     eval.probe("判据_治疗室可咨询", &[]).map(|v| v == 1);
             }
             Some(PageId::CheckpointNotice) => {
-                common.final_checkpoint_exit = final_checkpoint_exit(pixels);
+                common.final_checkpoint_exit = final_checkpoint_exit(pixels)
+                    || (config.locale.as_deref() == Some("zh-TW")
+                        && context
+                            .and_then(|c| c.ocr)
+                            .is_some_and(|provider| final_checkpoint_exit_tw(pixels, provider)));
                 common.checkpoint = match self.rule_checkpoint(pixels, &mut eval) {
                     Some(value) if (1..=5).contains(&value) => {
                         CheckpointObservation::Reached(value as u8)
@@ -996,13 +1008,52 @@ impl Recognizer<'_> {
             }
             Some(PageId::Safety) => {
                 let private = self.rule_assets().private();
+                let tw_ocr = (config.locale.as_deref() == Some("zh-TW"))
+                    .then(|| context.and_then(|c| c.ocr))
+                    .flatten()
+                    .filter(|provider| provider.available());
+                let read_tw = |area: Rect| -> Option<String> {
+                    let provider = tw_ocr?;
+                    let lines =
+                        crate::entry_ocr::lines(pixels, provider, crate::OcrSite::EntryTitle, area)?;
+                    let joined: String = lines
+                        .iter()
+                        .map(|line| crate::item_ocr::normalize(&line.text))
+                        .collect();
+                    (!joined.is_empty()).then_some(joined)
+                };
                 // 白色跳过的安全区可由普通规则认页，不一定带有专用禁用标记。
                 out.route.safety.meditation_disabled = flag("safetyMeditationDisabled")
-                    || crate::recognizer::meditation_disabled(pixels, 15);
+                    || crate::recognizer::meditation_disabled(pixels, 15)
+                    || read_tw(Rect {
+                        x: 980,
+                        y: 415,
+                        w: 145,
+                        h: 60,
+                    })
+                    .is_some_and(|text| text.contains("无法使用"));
                 out.route.safety.hp_at_or_below_half =
                     eval.numeric_probe("判据_HP", &[]).map(|p| p <= 0.5);
                 out.route.safety.rest_unavailable =
-                    rest_unavailable(pixels, &private.safety_rest_unavailable);
+                    match rest_unavailable(pixels, &private.safety_rest_unavailable) {
+                        Some(true) => Some(true),
+                        other => read_tw(Rect {
+                            x: 355,
+                            y: 525,
+                            w: 140,
+                            h: 75,
+                        })
+                        .and_then(|text| {
+                            if text.contains("无法使用") {
+                                Some(true)
+                            } else if text.contains("休息") || text.contains("免费") {
+                                Some(false)
+                            } else {
+                                None
+                            }
+                        })
+                        .or(other),
+                    };
                 // The shop sign can stay lit after meditation. Both proofs require
                 // the orange exit, unlike an unused safety area with a white skip.
                 let after_meditation = flag("safetyMeditationDisabled")
@@ -1012,7 +1063,14 @@ impl Recognizer<'_> {
                     after_meditation || out.route.safety.rest_unavailable == Some(true);
                 out.route.safety.exit_ready = (flag("safetyExitReady") || after_meditation)
                     && (!needs_unlock || safety_controls_ready(pixels));
-                out.route.safety.shop_present = self.rule_safety_shop(pixels);
+                out.route.safety.shop_present =
+                    self.rule_safety_shop(pixels).or_else(|| {
+                        let [x, y, w, h]: [i32; 4] =
+                            serde_json::from_value(private.safety_shop_title.get("rect")?.clone())
+                                .ok()?;
+                        let text = read_tw(Rect { x, y, w, h });
+                        Some(text.is_some_and(|t| t.contains("德朗")))
+                    });
                 out.route.safety.meditation_credits = read(shop_credit_rect(pixels), false);
                 out.route.safety.gold = gold_state(pixels, &json!(private.safety_gold_flash), None);
             }
@@ -1280,6 +1338,31 @@ fn result_button(pixels: Pixels<'_>) -> ResultButton {
     ResultButton::Obscured
 }
 
+fn final_checkpoint_exit_tw(pixels: Pixels<'_>, provider: &dyn crate::OcrProvider) -> bool {
+    [690, 857].into_iter().all(|x| {
+        pixels
+            .absolute(x, 659)
+            .is_some_and(|[r, g, b]| r.max(g).max(b) < 100)
+    }) && crate::entry_ocr::lines(
+        pixels,
+        provider,
+        crate::OcrSite::EntryTitle,
+        Rect {
+            x: 1120,
+            y: 644,
+            w: 145,
+            h: 52,
+        },
+    )
+    .is_some_and(|lines| {
+        lines
+            .iter()
+            .map(|line| crate::item_ocr::normalize(&line.text))
+            .collect::<String>()
+            .contains("离开")
+    })
+}
+
 fn shop_free_remaining(pixels: Pixels<'_>, provider: &dyn crate::OcrProvider) -> Option<u8> {
     let text = crate::entry_ocr::line(
         pixels,
@@ -1292,7 +1375,12 @@ fn shop_free_remaining(pixels: Pixels<'_>, provider: &dyn crate::OcrProvider) ->
             h: 37,
         },
     )?;
-    text.strip_prefix("剩余次数:")?
+    let simplified: String = text
+        .chars()
+        .map(crate::item_ocr::simplified_char)
+        .collect();
+    simplified
+        .strip_prefix("剩余次数:")?
         .strip_suffix('次')?
         .parse()
         .ok()

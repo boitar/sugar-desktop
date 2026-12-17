@@ -266,8 +266,8 @@ impl PowerDetector {
                         }
                         (layout && ready[index])
                             .then(|| {
-                                if offer && locale == "zh-CN" {
-                                    self.offer_title(pixels, area, items)
+                                if offer && matches!(locale, "zh-CN" | "zh-TW") {
+                                    self.offer_title(pixels, area, items, locale)
                                 } else {
                                     items.memory(pixels, area)
                                 }
@@ -410,7 +410,7 @@ impl PowerDetector {
                             self.mask_mark(reader, pixels, config, family, locale)
                         };
                         if let Some(name) = &evidence.mask.mark_name
-                            && locale == "zh-CN"
+                            && matches!(locale, "zh-CN" | "zh-TW")
                         {
                             evidence.mask.mark_receipt_supported = if items.is_some() {
                                 [true; 2]
@@ -426,7 +426,7 @@ impl PowerDetector {
                     _ => {}
                 }
             }
-            PageId::Notice if locale == "zh-CN" => {
+            PageId::Notice if matches!(locale, "zh-CN" | "zh-TW") => {
                 let slots = mark_slots(pixels, true);
                 if let Some(items) = items
                     && slots.is_none_or(|slots| slots == [None, None])
@@ -506,13 +506,14 @@ impl PowerDetector {
         pixels: Pixels<'_>,
         area: Rect,
         items: ItemReader<'_>,
+        locale: &str,
     ) -> Option<GoalName> {
-        self.memory_title(pixels, area, "zh-CN")
+        self.memory_title(pixels, area, locale)
             .or_else(|| items.memory(pixels, area))
             .or_else(|| {
                 let sample = memory_glyph(pixels, area, true)?;
                 let mut names = self.memory.iter().filter(|row| {
-                    row.locale == "zh-CN"
+                    (row.locale == locale || row.locale == "zh-CN")
                         && crate::similarity(&sample, &row.glyph, 0.80, 0.09) >= 0.88
                 });
                 let first = &names.next()?.name;

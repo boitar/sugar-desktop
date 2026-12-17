@@ -144,23 +144,37 @@ fn memory_title(
     let words: BTreeSet<_> = lines
         .iter()
         .filter(|line| within(line, 185.0, 29.0).is_some())
-        .map(|line| engraving_text(&line.text))
+        .map(|line| {
+            let simplified: String = line
+                .text
+                .chars()
+                .map(crate::item_ocr::simplified_char)
+                .collect();
+            engraving_text(&simplified)
+        })
         .collect();
-    let mut names = [
-        "丧失",
-        "强制",
-        "压抑",
-        "王国",
-        "金色",
-        "渴望",
-        "女子",
-        "贪婪",
-        "万花筒",
-        "埋怨",
-        "约定",
-    ]
-    .into_iter()
-    .filter(|name| words.contains(&engraving_text(&format!("记忆：{name}"))));
+    let pairs: &[(&str, &str)] = &[
+        ("丧失", "丧失"),
+        ("强制", "强制"),
+        ("强迫", "强制"),
+        ("压抑", "压抑"),
+        ("王国", "王国"),
+        ("金色", "金色"),
+        ("金光", "金色"),
+        ("渴望", "渴望"),
+        ("女子", "女子"),
+        ("贪婪", "贪婪"),
+        ("万花筒", "万花筒"),
+        ("埋怨", "埋怨"),
+        ("怨怼", "埋怨"),
+        ("约定", "约定"),
+    ];
+    let mut names = pairs
+        .iter()
+        .filter(|(visible, _)| words.contains(&engraving_text(&format!("记忆：{visible}"))))
+        .map(|(_, canon)| *canon)
+        .collect::<BTreeSet<_>>()
+        .into_iter();
     let name = names.next()?;
     names.next().is_none().then(|| name.into())
 }

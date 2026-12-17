@@ -29,10 +29,23 @@ fn destiny_title(
     };
     let names = reference.data.get("命运项矩阵")?.as_array()?;
     let text = crate::entry_ocr::line(pixels, provider, site, rect(x - 64, 379, 128, 32))?;
+    let norm = crate::item_ocr::normalize(&text);
+    if let Some(Asset::OpeningDestinies(destinies)) = assets.entries.get("destiny_opening.json") {
+        for (canon, info) in destinies {
+            if canon == &text
+                || crate::item_ocr::normalize(canon) == norm
+                || (!info.name_tw.is_empty()
+                    && (info.name_tw == text
+                        || crate::item_ocr::normalize(&info.name_tw) == norm))
+            {
+                return Some(DestinyName::from(canon.as_str()));
+            }
+        }
+    }
     names
         .iter()
         .filter_map(destiny_entry_name)
-        .find(|&name| name == text)
+        .find(|&name| name == text || crate::item_ocr::normalize(name) == norm)
         .map(DestinyName::from)
 }
 
@@ -255,7 +268,7 @@ impl Recognizer<'_> {
         let subtype = result.frame.subtype.unwrap_or_default();
         let pixels = self.rule_pixels(image, result);
         let assets = self.rule_assets();
-        let locale = Some("zh-CN");
+        let locale = config.locale.as_deref().or(Some("zh-CN"));
         let private = assets.private();
 
         use PageId::*;

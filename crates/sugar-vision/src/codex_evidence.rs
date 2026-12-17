@@ -105,7 +105,8 @@ impl Recognizer<'_> {
             }
             Some(CodexSlot) => {
                 out.selected_slot = selected_slot(pixels);
-                let empty = self.rule_mask(pixels, "empty", 220, true);
+                let empty = self.rule_mask(pixels, "empty", 220, true)
+                    || self.rule_mask(pixels, "emptyTW", 220, true);
                 out.slot_empty = Some(empty);
                 out.slot_enter_ready = enter_ready(pixels);
                 if !empty {
@@ -118,7 +119,8 @@ impl Recognizer<'_> {
                     element: synthesis_element(
                         pixels,
                         entry,
-                        self.rule_mask(pixels, "none", 140, true),
+                        self.rule_mask(pixels, "none", 140, true)
+                            || self.rule_mask(pixels, "noneTW", 140, true),
                         ocr,
                     ),
                 };
@@ -228,7 +230,7 @@ impl Recognizer<'_> {
             }
             Some(SeasonList) => {
                 out.season_fingerprint = season_fingerprint(pixels);
-                out.season_pt = season_pt(pixels, entry);
+                out.season_pt = season_pt(pixels, entry, ocr);
                 if !settings.season_exclusions.is_empty() {
                     out.season_affixes =
                         season_affixes(pixels, entry, entry_ocr::for_site(ocr, OcrSite::AffixTag));
@@ -392,19 +394,46 @@ fn map_name(
     map_id(entry, word(pixels, area, &entry.map_models, false)?)
 }
 
+fn canonical_map_name(name: &str) -> String {
+    let simplified: String = name.chars().map(crate::item_ocr::simplified_char).collect();
+    match simplified.as_str() {
+        "蓝壶" => "蓝罐".to_owned(),
+        "双星之影" => "双星的暗影".to_owned(),
+        "雾之城市" => "雾之都市".to_owned(),
+        "审判之沼" => "裁决之沼".to_owned(),
+        "第0研究所" => "第零研究所".to_owned(),
+        "燃烧的生命" => "无间烬土".to_owned(),
+        "虚像剧场" => "幻象剧场".to_owned(),
+        "天上防护墙" => "天幕".to_owned(),
+        _ => simplified,
+    }
+}
+
 fn map_id(entry: &Entry, name: &str) -> Option<u8> {
+    let canonical = canonical_map_name(name);
     entry
         .maps
         .iter()
-        .position(|row| row["name"].as_str() == Some(name))
+        .position(|row| {
+            row["name"].as_str() == Some(name) || row["name"].as_str() == Some(canonical.as_str())
+        })
         .and_then(|index| u8::try_from(index + 1).ok())
 }
 
 fn element_id(entry: &Entry, text: &str) -> Option<u8> {
+    let simplified: String = text.chars().map(crate::item_ocr::simplified_char).collect();
+    let canonical = match simplified.as_str() {
+        "禁忌催化剂" => "奇美拉之子",
+        "业火种子" => "业火的种子",
+        "回荡在银河中的歌声" => "回荡在银河中的歌声",
+        "破碎之光与利爪" => "破碎之光与利爪",
+        "雪上凝结的约定" => "凝结于雪上的约定",
+        other => other,
+    };
     entry
         .elements
         .iter()
-        .position(|name| name.as_str() == Some(text))
+        .position(|name| name.as_str() == Some(text) || name.as_str() == Some(canonical))
         .and_then(|i| u8::try_from(i).ok())
 }
 
@@ -829,12 +858,16 @@ fn god_modal<'a>(lines: impl IntoIterator<Item = &'a OcrLine>) -> bool {
         .into_iter()
         .flat_map(|line| line.text.chars())
         .filter(|ch| ('\u{3400}'..='\u{9fff}').contains(ch))
+        .map(crate::item_ocr::simplified_char)
         .collect::<String>();
-    const EXPECTED: &str = "无法获得该法典的存储数据确定要获得法典吗";
-    if !text.contains(EXPECTED) {
+    const EXPECTED_LIST: &[&str] = &[
+        "无法获得该法典的存储数据确定要获得法典吗",
+        "该法典为无法获得存档资料的法典是否要获得法典",
+    ];
+    let Some(matched) = EXPECTED_LIST.iter().find(|expected| text.contains(*expected)) else {
         return false;
-    }
-    text = text.replacen(EXPECTED, "", 1);
+    };
+    text = text.replacen(matched, "", 1);
     for label in ["获得法典", "取消", "确认", "确定"] {
         text = text.replace(label, "");
     }
@@ -887,24 +920,37 @@ fn season_affixes(
     let mask = |x, y| orange_tag(crop, x, y);
     let mut evidence = AffixEvidence::default();
     let mut regions = Vec::new();
-    let bands = contiguous((0..201).filter(|y| (13..17).any(|x| mask(x, *y))));
+    // CN tags open `[` at x=13..17 and close `]` at x=66..71; Global zh-TW uses
+    // full-width `【...】` opening at x=22..27 and closing around x=75..85.
+    let cn_hits = (0..201).filter(|y| (13..17).any(|x| mask(x, *y))).count();
+    let tw_hits = (0..201).filter(|y| (22..28).any(|x| mask(x, *y))).count();
+    let use_tw_layout = cn_hits < 12 && tw_hits >= 12;
+    let (open_lo, open_hi) = if use_tw_layout { (22, 28) } else { (13, 17) };
+    let bands = contiguous((0..201).filter(|y| (open_lo..open_hi).any(|x| mask(x, *y))));
     for (top, bottom) in bands {
         let height = bottom - top;
-        if height < 4 || (top..bottom).any(|y| (0..13).any(|x| mask(x, y))) {
+        if height < 4 || (top..bottom).any(|y| (0..open_lo).any(|x| mask(x, y))) {
             continue;
         }
-        let long_bracket = (13..17)
-            .map(|x| (top..bottom).filter(|y| mask(x, *y)).count())
-            .max()?;
+        let open_col = (open_lo..open_hi)
+            .max_by_key(|&x| (top..bottom).filter(|y| mask(x, *y)).count())?;
+        let long_bracket = (top..bottom).filter(|y| mask(open_col, *y)).count();
         if long_bracket < height - 2 {
             continue;
         }
         regions.push((top, bottom));
-        let complete = (16..=17).contains(&height)
-            && (top..bottom)
+        let close_col = if use_tw_layout {
+            (open_col + 36..=(open_col + 66).min(120))
+                .rev()
+                .find(|&x| (top..bottom).filter(|y| mask(x, *y)).count() >= height.saturating_sub(4))
+        } else {
+            ((top..bottom)
                 .filter(|y| (66..71).any(|x| mask(x, *y)))
                 .count()
-                >= 13;
+                >= 13)
+                .then_some(66)
+        };
+        let complete = (15..=18).contains(&height) && close_col.is_some();
         if !complete {
             evidence.unread_rows += 1;
             evidence.unread_full_rows += usize::from(top < 201 - 17);
@@ -916,13 +962,32 @@ fn season_affixes(
                 evidence.unread_full_rows += usize::from(top < 201 - 17);
                 continue;
             }
-            let digit_ink = (top..bottom).any(|y| (54..66).any(|x| mask(x, y)));
+            let (tag_area, digit_ink) = if use_tw_layout {
+                let close = close_col.expect("checked complete");
+                let text_left = open_col + 4;
+                let text_right = close.saturating_sub(3);
+                let has_digit = close >= open_col + 50
+                    && (top..bottom)
+                        .any(|y| (open_col + 42..=text_right).any(|x| mask(x, y)));
+                (
+                    rect(
+                        900 + text_left as i32,
+                        344 + top as i32,
+                        (text_right.saturating_sub(text_left)) as i32 + 1,
+                        height as i32 + 2,
+                    ),
+                    has_digit,
+                )
+            } else {
+                let digit_ink = (top..bottom).any(|y| (54..66).any(|x| mask(x, y)));
+                (rect(919, 344 + top as i32, 47, height as i32 + 2), digit_ink)
+            };
             entry_ocr::read_affix(
                 &mut evidence,
                 pixels,
                 entry,
                 provider,
-                rect(919, 344 + top as i32, 47, height as i32 + 2),
+                tag_area,
                 digit_ink,
             );
             continue;
@@ -949,8 +1014,10 @@ fn season_affixes(
             evidence.unread_tiers.extend(family);
         }
     }
+    let scan_right = if use_tw_layout { 30 } else { 35 };
     let unmatched = contiguous((0..201).filter(|y| {
-        !regions.iter().any(|(lo, hi)| (*lo..*hi).contains(y)) && (0..35).any(|x| mask(x, *y))
+        !regions.iter().any(|(lo, hi)| (*lo..*hi).contains(y))
+            && (0..scan_right).any(|x| mask(x, *y))
     }))
     .into_iter()
     .filter(|(lo, hi)| hi - lo >= 4)
@@ -989,7 +1056,40 @@ fn best_match<'a>(
     .then_some(*value)
 }
 
-fn season_pt(pixels: Pixels<'_>, entry: &Entry) -> Option<u16> {
+fn season_pt(pixels: Pixels<'_>, entry: &Entry, ocr: Option<&dyn OcrProvider>) -> Option<u16> {
+    if let Some(value) = season_pt_glyph(pixels, entry) {
+        return Some(value);
+    }
+    let provider = entry_ocr::for_site(ocr, OcrSite::EntryTitle)?;
+    let lines = entry_ocr::lines(pixels, provider, OcrSite::EntryTitle, rect(898, 272, 224, 34))?;
+    let joined: String = lines
+        .iter()
+        .map(|line| {
+            entry_ocr::normalize(&line.text)
+                .chars()
+                .map(crate::item_ocr::simplified_char)
+                .collect::<String>()
+        })
+        .collect();
+    let lower = joined.to_ascii_lowercase();
+    let before_pt = lower.strip_suffix("pt").or_else(|| {
+        lower
+            .find("pt")
+            .map(|idx| &lower[..idx])
+    })?;
+    let digits: String = before_pt
+        .chars()
+        .rev()
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    let value: u16 = digits.parse().ok()?;
+    ((100..=200).contains(&value) && value % 10 == 0).then_some(value)
+}
+
+fn season_pt_glyph(pixels: Pixels<'_>, entry: &Entry) -> Option<u16> {
     let area = rect_json(&entry.season_pt.first()?["rect"])?;
     let sample = Glyph::sample(pixels, area, |rgb| {
         let [r, g, b] = rgb.map(i16::from);

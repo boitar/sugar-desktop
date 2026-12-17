@@ -13,8 +13,8 @@ use crate::driver::{
 
 const RAW_FORMAT: &str = "adb raw screencap header or format";
 const PNG_FORMAT: &str = "adb PNG screencap";
-const CAPTURE_SIZE: &str = "adb screencap requires 1280×720 or 720×1280";
-const MAX_READ_BYTES: u64 = (FRAME_BYTES as u64) * 2;
+const CAPTURE_SIZE: &str = "adb screencap requires 1280×720, 720×1280, 1920×1080 or 1080×1920";
+const MAX_READ_BYTES: u64 = (FRAME_BYTES as u64) * 3;
 const SHELL_READY: &str = "__SUGAR_ADB_READY__";
 const SHELL_OK: &str = "__SUGAR_ADB_OK__";
 const SHELL_FAILED: &str = "__SUGAR_ADB_FAILED__";
@@ -128,15 +128,15 @@ impl AdbDriver {
         let raw = self
             .read(&["exec-out", "screencap"], MAX_READ_BYTES)
             .await
-            .and_then(decode_raw);
-        let frame = match raw {
-            Ok(frame) => frame,
+            .and_then(decode_raw_with_physical);
+        let (frame, physical) = match raw {
+            Ok(pair) => pair,
             Err(_) => match self
                 .read(&["exec-out", "screencap", "-p"], MAX_READ_BYTES)
                 .await
-                .and_then(decode_png)
+                .and_then(decode_png_with_physical)
             {
-                Ok(frame) => frame,
+                Ok(pair) => pair,
                 Err(error) => {
                     self.capture_size = None;
                     self.verified = false;
@@ -144,7 +144,7 @@ impl AdbDriver {
                 }
             },
         };
-        self.capture_size = Some(frame.source_size());
+        self.capture_size = Some(physical);
         Ok(frame)
     }
 
@@ -191,15 +191,10 @@ impl AdbDriver {
         }
     }
 
-    fn require_point(&self, point: Point) -> DriverResult<()> {
-        if self
-            .capture_size
-            .is_some_and(|size| u32::from(point[0]) < size[0] && u32::from(point[1]) < size[1])
-        {
-            Ok(())
-        } else {
-            Err(DriverError::NotSent(InputFailure::Rejected))
-        }
+    fn scale_point(&self, point: Point) -> DriverResult<Point> {
+        self.capture_size
+            .and_then(|physical| crate::driver::scale_point(point, physical))
+            .ok_or(DriverError::NotSent(InputFailure::Rejected))
     }
 
     async fn input_session(&mut self) -> DriverResult<InputSession> {
@@ -213,7 +208,7 @@ impl AdbDriver {
 
     async fn perform_tap(&mut self, point: Point, delivery: &Delivery) -> DriverResult<()> {
         self.allow_input()?;
-        self.require_point(point)?;
+        let point = self.scale_point(point)?;
         let [x, y] = point;
         let mut session = self.input_session().await?;
         if !delivery.try_mark_sent() {
@@ -242,19 +237,19 @@ impl AdbDriver {
 
     async fn perform_swipe(&mut self, gesture: Swipe<'_>, delivery: &Delivery) -> DriverResult<()> {
         self.allow_input()?;
-        let points = waypoints(gesture)?;
-        for &point in &points {
-            self.require_point(point)?;
-        }
+        let points: Vec<Point> = waypoints(gesture)?
+            .into_iter()
+            .map(|point| self.scale_point(point))
+            .collect::<DriverResult<Vec<_>>>()?;
 
         let mut session = self.input_session().await?;
         if !delivery.try_mark_sent() {
             return Err(DriverError::NotSent(InputFailure::Deadline));
         }
-        let [x, y] = gesture.from;
-        self.active_contact = Some(gesture.from);
+        let [x, y] = points[0];
+        self.active_contact = Some(points[0]);
         if points.len() == 2 && gesture.end_hold.is_zero() {
-            let [end_x, end_y] = gesture.to;
+            let [end_x, end_y] = points[1];
             let duration = gesture.duration.as_millis();
             session
                 .action(&format!(
@@ -479,14 +474,14 @@ fn waypoints(gesture: Swipe<'_>) -> DriverResult<Vec<Point>> {
 }
 
 fn require_size(width: u32, height: u32) -> DriverResult<()> {
-    if matches!((width, height), (1280, 720) | (720, 1280)) {
+    if crate::driver::logical_size([width, height]).is_some() {
         Ok(())
     } else {
         Err(DriverError::InvalidFrame(CAPTURE_SIZE))
     }
 }
 
-fn decode_raw(mut raw: Vec<u8>) -> DriverResult<RgbaFrame> {
+fn decode_raw_with_physical(mut raw: Vec<u8>) -> DriverResult<(RgbaFrame, [u32; 2])> {
     let header = raw
         .first_chunk::<12>()
         .ok_or(DriverError::InvalidFrame(RAW_FORMAT))?;
@@ -545,10 +540,19 @@ fn decode_raw(mut raw: Vec<u8>) -> DriverResult<RgbaFrame> {
         }
         _ => unreachable!("format checked"),
     };
-    RgbaFrame::from_capture(rgba, width, height).map_err(|_| DriverError::InvalidFrame(RAW_FORMAT))
+    let (rgba, logical) = crate::driver::downsample_rgba_nearest(rgba, [width, height])
+        .ok_or(DriverError::InvalidFrame(RAW_FORMAT))?;
+    let frame = RgbaFrame::from_capture(rgba, logical[0], logical[1])
+        .map_err(|_| DriverError::InvalidFrame(RAW_FORMAT))?;
+    Ok((frame, [width, height]))
 }
 
-fn decode_png(encoded: Vec<u8>) -> DriverResult<RgbaFrame> {
+#[cfg(test)]
+fn decode_raw(raw: Vec<u8>) -> DriverResult<RgbaFrame> {
+    decode_raw_with_physical(raw).map(|(frame, _)| frame)
+}
+
+fn decode_png_with_physical(encoded: Vec<u8>) -> DriverResult<(RgbaFrame, [u32; 2])> {
     let png = |bytes| image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
     let (width, height) = png(encoded.as_slice())
         .into_dimensions()
@@ -557,8 +561,17 @@ fn decode_png(encoded: Vec<u8>) -> DriverResult<RgbaFrame> {
     let decoded = png(encoded.as_slice())
         .decode()
         .map_err(|_| DriverError::InvalidFrame(PNG_FORMAT))?;
-    RgbaFrame::from_capture(decoded.into_rgba8().into_raw(), width, height)
-        .map_err(|_| DriverError::InvalidFrame(PNG_FORMAT))
+    let (rgba, logical) =
+        crate::driver::downsample_rgba_nearest(decoded.into_rgba8().into_raw(), [width, height])
+            .ok_or(DriverError::InvalidFrame(PNG_FORMAT))?;
+    let frame = RgbaFrame::from_capture(rgba, logical[0], logical[1])
+        .map_err(|_| DriverError::InvalidFrame(PNG_FORMAT))?;
+    Ok((frame, [width, height]))
+}
+
+#[cfg(test)]
+fn decode_png(encoded: Vec<u8>) -> DriverResult<RgbaFrame> {
+    decode_png_with_physical(encoded).map(|(frame, _)| frame)
 }
 
 #[derive(Debug, PartialEq, Eq)]

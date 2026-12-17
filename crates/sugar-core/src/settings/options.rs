@@ -13,12 +13,14 @@ macro_rules! choice {
     };
 }
 
-// Keep the old settings field readable. All saved profiles use the national client.
+// Supports both Global Traditional Chinese (zh-TW) and Mainland Simplified Chinese (zh-CN).
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Locale {
-    #[default]
-    #[serde(rename = "zh-CN", alias = "zh-TW")]
+    #[serde(rename = "zh-CN")]
     Simplified,
+    #[default]
+    #[serde(rename = "zh-TW")]
+    Traditional,
 }
 choice!(
     OpeningEvent,
@@ -134,7 +136,10 @@ impl DesireType {
 }
 impl Locale {
     pub fn code(self) -> &'static str {
-        "zh-CN"
+        match self {
+            Self::Simplified => "zh-CN",
+            Self::Traditional => "zh-TW",
+        }
     }
 }
 
@@ -224,7 +229,7 @@ impl Default for RunSettings {
             collection_missing_only: true,
             collection_targets: vec![CollectionTarget::Events, CollectionTarget::Equipment],
             allow_god_codex: false,
-            recognition_locale: Locale::Simplified,
+            recognition_locale: Locale::Traditional,
             shop_evidence_gear: true,
             shop_evidence_cards: true,
             evidence_rounds: None,
@@ -805,16 +810,16 @@ pub(crate) fn desire_type(name: &str) -> Option<DesireType> {
 }
 
 #[test]
-fn old_locale_is_normalized_without_resetting_the_profile() {
+fn locale_round_trips_without_resetting_the_profile() {
     let saved: RunSettings = serde_json::from_value(json!({
         "recognitionLocale": "zh-TW",
         "meditationMinimum": 321
     }))
     .unwrap();
-    assert_eq!(saved.recognition_locale.code(), "zh-CN");
+    assert_eq!(saved.recognition_locale.code(), "zh-TW");
     assert_eq!(saved.meditation_minimum, 321);
     assert_eq!(
         serde_json::to_value(saved).unwrap()["recognitionLocale"],
-        "zh-CN"
+        "zh-TW"
     );
 }

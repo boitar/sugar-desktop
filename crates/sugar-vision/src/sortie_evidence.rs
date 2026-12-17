@@ -145,7 +145,11 @@ struct Label {
 
 impl Label {
     fn read(line: OcrLine, pixels: Pixels<'_>) -> Self {
-        let text = entry_ocr::normalize(&line.text).replace(['。', '?', '!', '，', ','], "");
+        let text: String = entry_ocr::normalize(&line.text)
+            .replace(['。', '?', '!', '，', ','], "")
+            .chars()
+            .map(crate::item_ocr::simplified_char)
+            .collect();
         let (point, active) = line
             .rect
             .and_then(|rect| control(pixels, rect))
@@ -160,7 +164,11 @@ impl Label {
     fn level(&self) -> Option<u8> {
         let upper = self.text.to_ascii_uppercase();
         let label = upper.strip_prefix("出击:").unwrap_or(&upper);
-        let label = label.strip_suffix("[硬核]").unwrap_or(label);
+        let label = label
+            .strip_suffix("[硬核]")
+            .or_else(|| label.strip_suffix("[极限]"))
+            .or_else(|| label.strip_suffix("【极限】"))
+            .unwrap_or(label);
         let digits = label
             .strip_prefix("LV.")
             .or_else(|| label.strip_prefix("LV"))?;
@@ -215,8 +223,8 @@ fn control(pixels: Pixels<'_>, [l, t, r, b]: [f64; 4]) -> Option<(LogicalPoint, 
         return None;
     }
     // A bare level label can be selected from a list. Primary actions require
-    // a coloured surface or dark lettering on a bright, enabled surface.
-    let active = color * 5 >= count || (bright * 2 > count && ink * 25 > count);
+    // a coloured surface or dark/coloured lettering on a bright, enabled surface.
+    let active = color * 5 >= count || (bright * 2 > count && (ink + color) * 25 > count);
     Some((LogicalPoint::new(x as u16, y as u16), active))
 }
 
@@ -302,20 +310,25 @@ fn classify(
         "理性兑换奖励",
         "额外消耗",
         "消耗以太",
+        "消耗埃忒耳",
         "水晶",
         "购买以太",
+        "购买埃忒耳",
         "理性继续",
         "兑换奖励",
         "购买理性",
     ]) || (any(&["消耗", "兑换", "购买", "支付", "补充"])
-        && any(&["出击", "理性", "以太", "水晶"]))
+        && any(&["出击", "理性", "以太", "埃忒耳", "水晶"]))
     {
         view.panel = Payment;
         return;
     }
-    if any(&["会合的主战员", "出击可能会难以进行"])
-        || (joined.contains("请选择主战员")
-            && (page == PageId::Formation || joined.contains("出击")))
+    if any(&[
+        "会合的主战员",
+        "会合的战斗员",
+        "出击可能会难以进行",
+    ]) || ((joined.contains("请选择主战员") || joined.contains("请选择战斗员"))
+        && (page == PageId::Formation || joined.contains("出击")))
     {
         view.panel = ChooseMember;
         return;
@@ -325,7 +338,9 @@ fn classify(
         "不足无法进入",
         "变数列表",
         "查看出击记录",
+        "查看出击纪录",
         "硬核模式说明",
+        "极限模式说明",
         "出击的详细结果",
     ]) {
         view.panel = Unavailable;
@@ -335,8 +350,8 @@ fn classify(
         return;
     }
     if !matches!(page, PageId::Confirmation | PageId::NetworkDialog)
-        && has("探险结果")
-        && has("出击记录")
+        && (has("探险结果") || has("探索结果"))
+        && (has("出击记录") || has("出击纪录"))
     {
         view.panel = match (has("完成"), has("失败")) {
             (true, false) => Won,
@@ -345,7 +360,7 @@ fn classify(
         };
         if view.panel != ResultUnread {
             view.button = button(&["下一步"]).or_else(|| {
-                let LogicalPoint([rx, ry]) = unique(&["出击记录"])?.point?;
+                let LogicalPoint([rx, ry]) = unique(&["出击记录", "出击纪录"])?.point?;
                 button(&["确认"])
                     .filter(|p| rx < 640 && p.0[0] > 640 && ry >= 500 && p.0[1].abs_diff(ry) <= 30)
             });
@@ -362,14 +377,17 @@ fn classify(
     {
         view.level = Some(*first);
     }
-    if joined.contains("此前进行的出击") {
+    if joined.contains("此前进行的出击") || joined.contains("有进行中的出击资讯") {
         view.panel = Resume;
-        if joined.contains("出击信息仍然保留") && joined.contains("是否继续") {
+        if (joined.contains("出击信息仍然保留") && joined.contains("是否继续"))
+            || (joined.contains("有进行中的出击资讯") && joined.contains("是否要继续进行"))
+        {
             view.button = button(&["继续", "确认"]);
         }
         return;
     }
-    if joined.contains("是否以该难度进入") && (joined.contains("出击") || has("危险变数"))
+    if (joined.contains("是否以该难度进入") || joined.contains("要以该难度进入吗"))
+        && (joined.contains("出击") || has("危险变数") || has("模拟出击") || has("免费出击"))
     {
         if has("模拟出击") || has("免费出击") {
             view.panel = Simulation;
@@ -429,26 +447,46 @@ fn classify(
             return;
         }
     }
-    let carousel = has("出击") && has("战术优化") && has("出击记录") && has("进入");
+    let carousel = (has("出击") || has("卡厄思解析室") || has("次元奇异点"))
+        && (has("战术优化") || has("战术最佳化"))
+        && (has("出击记录") || has("出击纪录"))
+        && has("进入");
     let lobby = carousel
         || (has("出击准备")
             && (any(&[
                 "出击记录",
+                "出击纪录",
                 "甄别主战员",
+                "筛选战斗员",
                 "出击排名",
+                "极限排名",
                 "卡厄思解析室",
                 "次元奇点",
+                "次元奇异点",
                 "战术优化",
+                "战术最佳化",
             ]) || (has("出击") && !levels.is_empty())));
-    let formation = (has("进入") || joined.contains("进入10以太") || joined.contains("进入30以太"))
-        && (any(&["危险变数", "危险变量", "硬核模式"])
-            || (has("可获得战利品") && has("无法获取存储数据")))
-        && (has("出击") || has("出击准备") || has("硬核"));
+    let formation = (has("进入")
+        || joined.contains("进入10以太")
+        || joined.contains("进入30以太")
+        || joined.contains("进入10埃忒耳")
+        || joined.contains("进入30埃忒耳"))
+        && (any(&["危险变数", "危险变量", "硬核模式", "极限模式"])
+            || (has("可获得战利品")
+                && (has("无法获取存储数据") || has("无法获得存档资料"))))
+        && (has("出击") || has("出击准备") || has("硬核") || has("极限"));
     let selection = levels.len() >= 2 && any(&["难度选择", "选择难度"]) && joined.contains("出击");
     if !lobby && !formation && !selection {
         return;
     }
-    if any(&["30以太", "以太30", "以太不足"]) {
+    if any(&[
+        "30以太",
+        "以太30",
+        "以太不足",
+        "30埃忒耳",
+        "埃忒耳30",
+        "埃忒耳不足",
+    ]) {
         view.panel = Payment;
         return;
     }
@@ -457,6 +495,7 @@ fn classify(
         if !has("确认")
             && !has("取消")
             && !joined.contains("以太")
+            && !joined.contains("埃忒耳")
             && let [(level, row)] = levels.as_slice()
             && let Some(LogicalPoint([x, y])) = row.point
             && (570..=710).contains(&x)
@@ -491,17 +530,18 @@ fn classify(
     view.button = match view.panel {
         Lobby => button(&["出击准备"]),
         Formation => {
-            let enter = button(&["进入", "进入10以太"]);
+            let enter = button(&["进入", "进入10以太", "进入10埃忒耳"]);
             if let Some(LogicalPoint([x, y])) = enter
                 && x >= 825
                 && y >= 510
                 && labels
                     .iter()
-                    .filter(|label| label.text.contains("以太"))
+                    .filter(|label| label.text.contains("以太") || label.text.contains("埃忒耳"))
                     .count()
                     == 1
                 && (has("进入10以太")
-                    || unique(&["10以太", "以太10"])
+                    || has("进入10埃忒耳")
+                    || unique(&["10以太", "以太10", "10埃忒耳", "埃忒耳10"])
                         .and_then(|label| label.point)
                         .is_some_and(|p| {
                             p.0[1].abs_diff(y) <= 26

@@ -41,12 +41,17 @@ pub(super) struct EventTextFrame<'a> {
 
 impl EventOcrCatalog {
     pub(crate) fn new(assets: &Assets) -> Self {
+        let raw_reflections: BTreeMap<String, (String, String)> = serde_json::from_str(
+            include_str!(concat!(env!("OUT_DIR"), "/s4-reflections.json")),
+        )
+        .expect("checked S4 title index");
+        let mut reflections = BTreeMap::new();
+        for (title, val) in raw_reflections {
+            reflections.insert(normalized_chinese(&title), val.clone());
+            reflections.entry(title).or_insert(val);
+        }
         let mut out = Self {
-            reflections: serde_json::from_str(include_str!(concat!(
-                env!("OUT_DIR"),
-                "/s4-reflections.json"
-            )))
-            .expect("checked S4 title index"),
+            reflections,
             ..Self::default()
         };
         let (Some(Asset::Events(catalog)), Some(Asset::Objects(objects))) = (
@@ -66,6 +71,25 @@ impl EventOcrCatalog {
                     .entry(normalized_chinese(title))
                     .or_default()
                     .push(index);
+            }
+        }
+        if let Some(aliases) = catalog
+            .title_calibration
+            .get("aliases")
+            .and_then(Value::as_object)
+        {
+            for (alias, canonical) in aliases {
+                let Some(canonical) = canonical.as_str() else {
+                    continue;
+                };
+                if let Some(indices) = out.by_title.get(&normalized_chinese(canonical)).cloned() {
+                    let entry = out.by_title.entry(normalized_chinese(alias)).or_default();
+                    for idx in indices {
+                        if !entry.contains(&idx) {
+                            entry.push(idx);
+                        }
+                    }
+                }
             }
         }
         for row in entries.values() {
@@ -118,7 +142,7 @@ impl EventOcrCatalog {
         if let Some(records) = coverage["collectionOnly"]["eventOptionFingerprints"].as_object() {
             for record in records
                 .values()
-                .filter(|row| uses_locale(row, Some("zh-CN")))
+                .filter(|row| uses_locale(row, Some("zh-CN")) || uses_locale(row, Some("zh-TW")))
             {
                 for binding in record["bindings"].as_array().into_iter().flatten() {
                     if let Some((text, binding)) = indexed(binding) {
@@ -165,7 +189,7 @@ impl EventOcrCatalog {
             if let Some(records) = coverage[key].as_object() {
                 for record in records
                     .values()
-                    .filter(|row| uses_locale(row, Some("zh-CN")))
+                    .filter(|row| uses_locale(row, Some("zh-CN")) || uses_locale(row, Some("zh-TW")))
                 {
                     for binding in record["bindings"].as_array().into_iter().flatten() {
                         register(binding);
@@ -211,7 +235,7 @@ impl EventOcrCatalog {
             .events
             .iter()
             .enumerate()
-            .filter(|(_, row)| uses_locale(row, Some("zh-CN")))
+            .filter(|(_, row)| uses_locale(row, Some("zh-CN")) || uses_locale(row, Some("zh-TW")))
         {
             let Some((id, policy)) = row["id"].as_str().zip(row["policy"].as_str()) else {
                 continue;
@@ -640,7 +664,7 @@ impl EventOcrCatalog {
         // Preserve the older per-stage anchor/benefit table if it was the only
         // screen-order source. The full-board branch already uses panel centers.
         let mut legacy = objects.events.iter().filter(|row| {
-            uses_locale(row, Some("zh-CN"))
+            (uses_locale(row, Some("zh-CN")) || uses_locale(row, Some("zh-TW")))
                 && row["id"]
                     .as_str()
                     .zip(row["policy"].as_str())
@@ -665,8 +689,15 @@ impl EventOcrCatalog {
                 super::board_binding(
                     &objects.collection_coverage["eventOptionFingerprints"],
                     &glyphs,
-                    Some("zh-CN"),
+                    Some("zh-TW"),
                 )
+                .or_else(|| {
+                    super::board_binding(
+                        &objects.collection_coverage["eventOptionFingerprints"],
+                        &glyphs,
+                        Some("zh-CN"),
+                    )
+                })
                 .is_some()
             });
         if let Some(row) =
@@ -938,7 +969,10 @@ fn reflected_kind(panels: &[Option<PanelText>]) -> Option<DesireKind> {
 fn reflection_tail(random: &PanelText, leave: &PanelText) -> bool {
     !random.conflicting
         && !leave.conflicting
-        && matches!(random.label.as_str(), "被欲望裹挟" | "被欲望里挟")
+        && matches!(
+            random.label.as_str(),
+            "被欲望裹挟" | "被欲望里挟" | "被欲望摆布"
+        )
         && random.body == "随机获得1张欲望卡牌"
         && leave.label == "打起精神"
         && leave.body == "事件结束"
@@ -1213,7 +1247,7 @@ fn exact_board(objects: &Objects, full: &[Option<Glyph>]) -> Option<ChoiceBindin
         .collect::<Option<Vec<_>>>()?;
     let digest = format!("{:x}", Output::<Sha256>::from(event_digest(glyphs)));
     let row = &objects.collection_coverage["eventOptionFingerprints"][&digest];
-    if !uses_locale(row, Some("zh-CN")) {
+    if !uses_locale(row, Some("zh-CN")) && !uses_locale(row, Some("zh-TW")) {
         return None;
     }
     let [binding] = row["bindings"].as_array()?.as_slice() else {

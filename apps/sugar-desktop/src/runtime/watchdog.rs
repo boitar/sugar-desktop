@@ -5,7 +5,7 @@ use std::{
 
 use sugar_core::Recovery;
 use sugar_driver::{AdbDriver, TimedDriver};
-use sugar_runner::{CN_GAME_PACKAGE, RecoveryFuture};
+use sugar_runner::{CN_GAME_PACKAGE, RecoveryFuture, TW_GAME_PACKAGE, is_supported_game_package};
 use tokio::{process::Command, sync::oneshot};
 
 use super::{io::EventSink, model::RuntimeEvent};
@@ -129,7 +129,7 @@ async fn restart_checked(
     events: &EventSink,
     closed: oneshot::Sender<()>,
 ) -> Result<(), String> {
-    let (activity, plan) = phase(
+    let (package, activity, plan) = phase(
         events,
         "preflight",
         "核对前台和游戏入口",
@@ -145,7 +145,7 @@ async fn restart_checked(
             "stop",
             "停止游戏",
             STOP_TIMEOUT,
-            device.shell(&["am", "force-stop", CN_GAME_PACKAGE]),
+            device.shell(&["am", "force-stop", package]),
         )
         .await;
         // Keep proof of a completed stop even if the launch future is cancelled.
@@ -163,7 +163,7 @@ async fn restart_checked(
             "checkAfterStop",
             label,
             REFRESH_TIMEOUT,
-            wait_for_desktop(device),
+            wait_for_desktop(device, package),
         )
         .await?;
         // A lost stop reply can also be resolved by the verified game -> home transition.
@@ -188,7 +188,7 @@ async fn restart_checked(
             "复查游戏是否已回到前台",
             VERIFY_START_TIMEOUT,
             async {
-                while device.foreground().await?.as_deref() != Some(CN_GAME_PACKAGE) {
+                while device.foreground().await?.as_deref() != Some(package) {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
                 Ok(())
@@ -199,10 +199,10 @@ async fn restart_checked(
     Ok(())
 }
 
-async fn prepare_restart(
+async fn resolve_game_launcher(
     device: &mut impl RecoveryDevice,
-) -> Result<(String, RestartPlan), String> {
-    let foreground = device.foreground().await?.ok_or("无法确认当前前台应用")?;
+    package: &'static str,
+) -> Result<Option<String>, String> {
     let resolved = device
         .shell(&[
             "cmd",
@@ -213,21 +213,46 @@ async fn prepare_restart(
             "android.intent.action.MAIN",
             "-c",
             "android.intent.category.LAUNCHER",
-            CN_GAME_PACKAGE,
+            package,
         ])
         .await?;
-    let activity = launcher(CN_GAME_PACKAGE, &resolved).ok_or("无法核实国服启动入口")?;
-    let plan = verify_foreground(device, &foreground).await?;
-    Ok((activity.to_owned(), plan))
+    Ok(launcher(package, &resolved).map(str::to_owned))
 }
 
-async fn wait_for_desktop(device: &mut impl RecoveryDevice) -> Result<(), String> {
+async fn prepare_restart(
+    device: &mut impl RecoveryDevice,
+) -> Result<(&'static str, String, RestartPlan), String> {
+    let foreground = device.foreground().await?.ok_or("无法确认当前前台应用")?;
+    let candidates: [&'static str; 2] = if foreground == CN_GAME_PACKAGE {
+        [CN_GAME_PACKAGE, TW_GAME_PACKAGE]
+    } else {
+        [TW_GAME_PACKAGE, CN_GAME_PACKAGE]
+    };
+    let mut found = None;
+    for candidate in candidates {
+        if let Ok(Some(activity)) = resolve_game_launcher(device, candidate).await {
+            found = Some((candidate, activity));
+            break;
+        }
+    }
+    let (package, activity) = found.ok_or("无法核实游戏启动入口（国际服/国服）")?;
+    let plan = verify_foreground(device, &foreground).await?;
+    Ok((package, activity, plan))
+}
+
+async fn wait_for_desktop(
+    device: &mut impl RecoveryDevice,
+    package: &str,
+) -> Result<(), String> {
     loop {
         match device.foreground().await?.as_deref() {
             // Android can report the old window or a null focus during teardown.
-            None | Some(CN_GAME_PACKAGE) => tokio::time::sleep(Duration::from_millis(150)).await,
-            Some(package) => {
-                return match verify_foreground(device, package).await? {
+            None => tokio::time::sleep(Duration::from_millis(150)).await,
+            Some(current) if current == package || is_supported_game_package(current) => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Some(other) => {
+                return match verify_foreground(device, other).await? {
                     RestartPlan::OpenGame => Ok(()),
                     RestartPlan::RestartGame => Err("游戏仍在前台".into()),
                 };
@@ -275,7 +300,7 @@ enum RestartPlan {
 }
 
 fn plan_restart(foreground: &str, home: Option<&str>) -> Option<RestartPlan> {
-    if foreground == CN_GAME_PACKAGE {
+    if is_supported_game_package(foreground) {
         Some(RestartPlan::RestartGame)
     } else if !matches!(foreground, "android" | "com.android.systemui") && home == Some(foreground)
     {
@@ -389,8 +414,8 @@ mod tests {
             None
         );
         assert_eq!(
-            plan_restart("com.smilegate.chaoszero.stove.google", None),
-            None
+            plan_restart(TW_GAME_PACKAGE, None),
+            Some(RestartPlan::RestartGame)
         );
     }
 

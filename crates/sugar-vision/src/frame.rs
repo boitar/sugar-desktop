@@ -227,6 +227,9 @@ impl<'a> Pixels<'a> {
     }
 
     pub fn mask(self, points: &[MaskPoint], cut: u8, dx: i32, dy: i32, strict: bool) -> bool {
+        if points.is_empty() {
+            return false;
+        }
         let mut misses = 0;
         let mut sampled = 0;
         let limit = if strict { 0 } else { points.len() * 3 / 100 };

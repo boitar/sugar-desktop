@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sugar_vision::{FRAME_BYTES, RgbaFrame};
+use sugar_vision::RgbaFrame;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
@@ -329,10 +329,12 @@ impl<B: Backend> Worker<B> {
     fn capture(&mut self) -> DriverResult<RgbaFrame> {
         self.last_capture = None;
         let size = checked_dimensions(self.backend.dimensions()?)?;
-        let mut buffer = vec![0; FRAME_BYTES];
+        let mut buffer = vec![0; size[0] as usize * size[1] as usize * 4];
         self.backend.capture(size, &mut buffer)?;
         normalize_pixels(&mut buffer, size[0] as usize, self.format);
-        let frame = RgbaFrame::from_capture(buffer, size[0], size[1])
+        let (rgba, logical) = crate::driver::downsample_rgba_nearest(buffer, size)
+            .ok_or(DriverError::InvalidFrame("MuMu RGBA frame"))?;
+        let frame = RgbaFrame::from_capture(rgba, logical[0], logical[1])
             .map_err(|_| DriverError::InvalidFrame("MuMu RGBA frame"))?;
         self.last_capture = Some(size);
         Ok(frame)
@@ -379,12 +381,14 @@ impl<B: Backend> Worker<B> {
             }
             Input::Release => unreachable!("handled release"),
         };
-        if points
-            .iter()
-            .any(|&[x, y]| u32::from(x) >= actual[0] || u32::from(y) >= actual[1])
-            || Instant::now()
-                .checked_add(duration.saturating_add(hold))
-                .is_none()
+        let points: Vec<Point> = points
+            .into_iter()
+            .map(|point| crate::driver::scale_point(point, actual))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(DriverError::NotSent(InputFailure::Rejected))?;
+        if Instant::now()
+            .checked_add(duration.saturating_add(hold))
+            .is_none()
         {
             return Err(DriverError::NotSent(InputFailure::Rejected));
         }
@@ -472,7 +476,7 @@ fn wait_until(target: Instant, delivery: &Delivery) -> bool {
 }
 
 fn checked_dimensions([width, height]: [u32; 2]) -> DriverResult<[u32; 2]> {
-    if matches!((width, height), (1280, 720) | (720, 1280)) {
+    if crate::driver::logical_size([width, height]).is_some() {
         Ok([width, height])
     } else {
         Err(DriverError::InvalidFrame("unsupported MuMu resolution"))

@@ -492,7 +492,7 @@ fn equipment_labels(assets: &Assets) -> BTreeMap<String, String> {
     let mut labels = BTreeMap::new();
     if let Some(Asset::Objects(objects)) = assets.entries.get("object_data.json") {
         for row in &objects.equipment {
-            if row["locale"] == "zh-CN"
+            if matches!(row["locale"].as_str(), Some("zh-CN" | "zh-TW"))
                 && let Some((key, label)) = row["name"].as_str().zip(row["displayName"].as_str())
             {
                 labels.insert(key.to_owned(), label.to_owned());

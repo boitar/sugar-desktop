@@ -41,7 +41,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
                     '夠' => '够',
                     '盡' => '尽',
                     '鑽' => '钻',
-                    other => other,
+                    other => crate::item_ocr::simplified_char(other),
                 })
                 .collect()
         })
@@ -149,7 +149,11 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
     });
     let free_equipment_refine_confirm = cancel.and_then(|left| {
         if crystal
-            || normalized_body != "确定要提炼该装备吗提炼时将换算成信用点"
+            || !matches!(
+                normalized_body.as_str(),
+                "确定要提炼该装备吗提炼时将换算成信用点"
+                    | "确定要提炼该装备提炼时将换算成信用点数"
+            )
             || left.0[0] >= 640
         {
             return None;
@@ -157,7 +161,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         let mut buttons = lines
             .iter()
             .zip(&texts)
-            .filter(|(_, text)| text.as_str() == "以信用点接收")
+            .filter(|(_, text)| matches!(text.as_str(), "以信用点接收" | "以信用点数接收"))
             .filter_map(|(line, _)| footer_point(line))
             .filter(|right| {
                 (760..=940).contains(&right.0[0])
@@ -178,7 +182,11 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         Some((ModalMeaning::FreeEquipmentRefine, point))
     } else {
         aligned_footer.and_then(|point| {
-            if normalized_body == "即使未选择卡牌也会消耗加工机会是否继续" {
+            if matches!(
+                normalized_body.as_str(),
+                "即使未选择卡牌也会消耗加工机会是否继续"
+                    | "即使未选择卡牌仍会消耗加工机会是否要继续"
+            ) {
                 return Some((ModalMeaning::MemorySkip, point));
             }
             let body: String = lines
@@ -188,22 +196,28 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
                 .flat_map(|(_, text)| text.chars())
                 .filter(|ch| !matches!(ch, '.' | '。' | ',' | '，'))
                 .collect();
-            if body.strip_suffix("模糊的记忆").unwrap_or(&body)
-                == "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
-            {
+            if matches!(
+                body.strip_suffix("模糊的记忆").unwrap_or(&body),
+                "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
+                    | "选择奖励时模糊的记忆将超过上限模糊的记忆超过上限时部分存档资料将发生变异"
+            ) {
                 return Some((ModalMeaning::RewardMemoryLimit, point));
             }
-            if normalized_body
+            let stripped_hide = normalized_body
                 .strip_suffix("下次登录前不再显示")
-                .unwrap_or(&normalized_body)
-                == "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
-            {
+                .or_else(|| normalized_body.strip_suffix("下次登入前不再显示"))
+                .unwrap_or(&normalized_body);
+            if matches!(
+                stripped_hide,
+                "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
+                    | "尚有可获得的额外战利品不使用战利品认证卡牌直接继续吗"
+            ) {
                 return Some((ModalMeaning::SettlementSkipValidation, point));
             }
             if !risky
                 && matches!(
                     normalized_body.as_str(),
-                    "是否要刷新商品" | "是否要更新商品"
+                    "是否要刷新商品" | "是否要更新商品" | "确定要更新商品吗"
                 )
             {
                 return Some((ModalMeaning::FreeShopRefresh, point));
@@ -212,6 +226,15 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
                 && !dialog_body.contains("信用点")
                 && normalized_body == "跳过后将无法获得奖励确定要跳过吗"
             {
+                return Some((ModalMeaning::FreeCardSkip, point));
+            }
+            if matches!(
+                normalized_body.as_str(),
+                "【跳过】后使用的信用点数将不予退还要继续吗"
+                    | "【跳过】后使用的信用点将不予退还要继续吗"
+                    | "跳过后使用的信用点数将不予退还要继续吗"
+                    | "跳过后使用的信用点将不予退还要继续吗"
+            ) {
                 return Some((ModalMeaning::FreeCardSkip, point));
             }
             None
@@ -255,12 +278,14 @@ fn in_dialog_body(line: &OcrLine) -> bool {
 }
 
 fn is_dice_charge_text(text: &str) -> bool {
-    const CHARGE: &str = "时之发条充能";
-    text.match_indices(CHARGE).any(|(start, _)| {
-        text[start + CHARGE.len()..]
-            .chars()
-            .next()
-            .is_none_or(|next| !('\u{3400}'..='\u{9fff}').contains(&next))
+    const CHARGES: &[&str] = &["时之发条充能", "时间的发条充能", "时间的发条补充"];
+    CHARGES.iter().any(|charge| {
+        text.match_indices(charge).any(|(start, _)| {
+            text[start + charge.len()..]
+                .chars()
+                .next()
+                .is_none_or(|next| !('\u{3400}'..='\u{9fff}').contains(&next))
+        })
     }) || [
         "沙漏不足",
         "沙漏不够",
@@ -275,7 +300,7 @@ fn is_dice_charge_text(text: &str) -> bool {
 
 fn has_premium_currency(text: &str) -> bool {
     let text = text.replace("水晶球", "");
-    ["水晶", "晶石", "晶钻"]
+    ["水晶", "晶石", "晶钻", "埃忒耳"]
         .iter()
         .any(|word| text.contains(word))
 }
@@ -286,6 +311,7 @@ fn has_unverified_cost(text: &str) -> bool {
         "信用点",
         "金币",
         "验证卡",
+        "认证卡牌",
         "货币",
         "付费",
         "收费",
@@ -552,6 +578,19 @@ mod tests {
         lines.truncate(4);
         lines[1] = line("确定要更新商品吗？", None);
         assert_eq!(confirm_as(&lines, ModalMeaning::FreeCardSkip), None);
+        let tw_training_skip = [
+            line(
+                "【跳過】後，使用的信用點數將不予退還。",
+                Some([167., 137., 586., 164.]),
+            ),
+            line("要繼續嗎？", Some([312., 165., 428., 193.])),
+            line("取消", Some([145., 292., 204., 326.])),
+            line("確認", Some([553., 292., 612., 326.])),
+        ];
+        assert_eq!(
+            confirm_as(&tw_training_skip, ModalMeaning::FreeCardSkip),
+            Some(LogicalPoint::new(853, 455))
+        );
     }
 
     #[test]

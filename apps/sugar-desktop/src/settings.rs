@@ -451,7 +451,11 @@ fn coverage<'a>(events: &'a Events, objects: &'a Objects) -> BTreeMap<&'a str, &
             };
             let allows = row["locales"]
                 .as_array()
-                .is_none_or(|locales| locales.iter().any(|entry| entry == "zh-CN"));
+                .is_none_or(|locales| {
+                    locales
+                        .iter()
+                        .any(|entry| entry == "zh-CN" || entry == "zh-TW")
+                });
             if allows && let Some(id) = bindings[0]["event"].as_str() {
                 matched.insert(id);
             }
@@ -463,7 +467,12 @@ fn coverage<'a>(events: &'a Events, objects: &'a Objects) -> BTreeMap<&'a str, &
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|row| row["locale"].as_str().unwrap_or("zh-CN") == "zh-CN")
+        .filter(|row| {
+            matches!(
+                row["locale"].as_str().unwrap_or("zh-CN"),
+                "zh-CN" | "zh-TW"
+            )
+        })
         .filter_map(|row| row["name"].as_str())
         .collect();
     events
@@ -497,12 +506,16 @@ mod tests {
     fn assets() -> &'static Assets {
         static ASSETS: OnceLock<Assets> = OnceLock::new();
         ASSETS.get_or_init(|| {
-            let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            if let Some(archive) = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .ancestors()
                 .map(|dir| dir.join(".baseline/ascript/res/runtime-data.zip"))
                 .find(|candidate| candidate.is_file())
-                .expect("frozen assets location");
-            Assets::load_pinned(archive).expect("frozen assets")
+            {
+                return Assets::load_pinned(archive).expect("frozen assets");
+            }
+            let archive = std::env::var_os("SUGAR_REPLAY_RUNTIME")
+                .expect("frozen assets location or SUGAR_REPLAY_RUNTIME");
+            Assets::load_runtime(archive).expect("runtime assets")
         })
     }
 

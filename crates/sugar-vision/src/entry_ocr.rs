@@ -62,10 +62,35 @@ pub(crate) fn affix_tag(
     let split = text
         .find(|ch: char| ch.is_ascii_digit())
         .unwrap_or(text.len());
-    let (name, tier) = text.split_at(split);
-    let mut matches = AffixFamily::ALL
-        .into_iter()
-        .filter(|family| labels[family.name()]["name"].as_str() == Some(name));
+    let (raw_name, tier) = text.split_at(split);
+    let simplified: String = raw_name
+        .chars()
+        .map(crate::item_ocr::simplified_char)
+        .collect();
+    let canonical_name = match simplified.as_str() {
+        "菁英" => "精英",
+        "疾患" => "疾病",
+        "坏死" => "坏疽",
+        "松懈" | "大意" => "疏忽",
+        other => other,
+    };
+    let mut matches = AffixFamily::ALL.into_iter().filter(|family| {
+        let entry = &labels[family.name()];
+        let primary = entry["name"].as_str();
+        primary == Some(raw_name)
+            || primary == Some(simplified.as_str())
+            || primary == Some(canonical_name)
+            || entry["aliases"].as_array().is_some_and(|aliases| {
+                aliases.iter().filter_map(Value::as_str).any(|alias| {
+                    alias == raw_name
+                        || alias
+                            .chars()
+                            .map(crate::item_ocr::simplified_char)
+                            .collect::<String>()
+                            == simplified
+                })
+            })
+    });
     let family = matches
         .next()
         .filter(|_| matches.next().is_none())
@@ -149,6 +174,34 @@ mod tests {
                 assert_eq!(affix_tag(name, &labels, false), Err(Some(family)));
             }
         }
+        assert_eq!(
+            affix_tag("【鬆懈1】", &labels, true),
+            Ok(VisibleAffix {
+                family: AffixFamily::Careless,
+                tier: 1
+            })
+        );
+        assert_eq!(
+            affix_tag("【菁英4】", &labels, true),
+            Ok(VisibleAffix {
+                family: AffixFamily::Elite,
+                tier: 4
+            })
+        );
+        assert_eq!(
+            affix_tag("【疾患2】", &labels, true),
+            Ok(VisibleAffix {
+                family: AffixFamily::Disease,
+                tier: 2
+            })
+        );
+        assert_eq!(
+            affix_tag("【損失3】", &labels, true),
+            Ok(VisibleAffix {
+                family: AffixFamily::Loss,
+                tier: 3
+            })
+        );
         assert_eq!(normalize(" ［ 疾 病 ２ ］ "), "[疾病2]");
         for text in [
             "",

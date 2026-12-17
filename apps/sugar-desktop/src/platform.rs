@@ -61,6 +61,30 @@ impl OcrHashes {
             runtime: "c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39".into(),
         }
     }
+
+    fn portable_ppocr_v5() -> Self {
+        // Upstream PaddlePaddle PP-OCRv5 Mobile (18,383 symbols, full Traditional + Simplified Chinese).
+        Self {
+            detector: "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d".into(),
+            recognizer: "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092".into(),
+            dictionary: "d1979e9f794c464c0d2e0b70a7fe14dd978e9dc644c0e71f14158cdf8342af1b".into(),
+            runtime: "c0926f3b9a7f166e13630f600d78c155562d808936ca3c3a9e0449c755ec7e39".into(),
+        }
+    }
+
+    fn portable_for_directory(directory: &Path) -> Self {
+        if fs::metadata(directory.join(RECOGNIZER_FILE))
+            .is_ok_and(|meta| meta.len() == 16_534_782)
+        {
+            Self::portable_ppocr_v5()
+        } else {
+            Self::portable_default()
+        }
+    }
+
+    fn is_known_portable(&self) -> bool {
+        *self == Self::portable_default() || *self == Self::portable_ppocr_v5()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -269,7 +293,7 @@ impl PlatformStore {
             .all(|name| directory.join(name).is_file())
         {
             prefs.ocr_directory = Some(directory.clone());
-            prefs.ocr_hashes = OcrHashes::portable_default();
+            prefs.ocr_hashes = OcrHashes::portable_for_directory(directory);
         }
         Ok(prefs)
     }
@@ -279,7 +303,7 @@ impl PlatformStore {
         // Saving unrelated settings should keep a detected bundle relocatable.
         if prefs.ocr_directory.is_some()
             && prefs.ocr_directory == self.portable_ocr
-            && prefs.ocr_hashes == OcrHashes::portable_default()
+            && prefs.ocr_hashes.is_known_portable()
         {
             prefs.ocr_directory = None;
             prefs.ocr_hashes = OcrHashes::default();

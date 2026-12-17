@@ -28,11 +28,11 @@ static TEXT: LazyLock<TextAsset> = LazyLock::new(|| {
 });
 static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").expect("fixed markup"));
 static DISPLAY_STACK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"([0-9]+)\([0-9]+\)(层)|([光暗]之刻印)\([0-9]+\)")
+    Regex::new(r"([0-9]+)\([0-9]+\)(层)|([光暗]之刻印|黑暗刻印)\([0-9]+\)")
         .expect("fixed mark preview stack")
 });
 static RECEIPT_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:赋予(?:消耗[0-9]*|保留|迅捷)|费用增加[0-9]+))+")
+    Regex::new(r"^(?:(?:赋予(?:(?:消耗|消灭)[0-9]*|保留|迅捷|快速)|费用(?:增加|减少)[0-9]+))+")
         .expect("fixed mask receipt prefixes")
 });
 static PARAMETERS: LazyLock<Regex> = LazyLock::new(|| {
@@ -53,7 +53,7 @@ pub(crate) struct ItemCatalog {
     memory: BTreeMap<String, BTreeSet<GoalName>>,
     gear_effect: BTreeMap<String, BTreeSet<String>>,
     mask_body: Vec<(Regex, GoalName)>,
-    mask_marks: Vec<(MarkFamily, GoalName, String)>,
+    mask_marks: Vec<(MarkFamily, GoalName, Regex, Regex)>,
 }
 
 fn register<T: Ord>(rows: &mut BTreeMap<String, BTreeSet<T>>, visible: &str, value: T) {
@@ -66,9 +66,6 @@ fn register<T: Ord>(rows: &mut BTreeMap<String, BTreeSet<T>>, visible: &str, val
 impl ItemCatalog {
     pub(crate) fn new(assets: &Assets) -> Self {
         let mut result = Self::default();
-        for name in TEXT.cards.iter().map(String::as_str) {
-            register(&mut result.card, name, name.into());
-        }
         if let Some(Asset::Reference(reference)) = assets.entries.get("reference.json")
             && let Some(cards) = reference.data["卡厄思中立卡名"].as_array()
         {
@@ -115,7 +112,7 @@ impl ItemCatalog {
             for name in data
                 .card_names
                 .iter()
-                .filter(|row| cn(row))
+                .filter(|row| cn(row) && row["locale"].as_str() != Some("zh-TW"))
                 .filter_map(|row| row["name"].as_str())
             {
                 register(&mut result.desire, name, name.into());
@@ -129,19 +126,23 @@ impl ItemCatalog {
                     .and_then(Value::as_str)
                     .map_or_else(|| name.to_owned(), str::to_owned)
             };
-            for row in objects.equipment.iter().filter(|row| cn(row)) {
+            for row in objects
+                .equipment
+                .iter()
+                .filter(|row| cn(row) && row["locale"].as_str() != Some("zh-TW"))
+            {
                 if let Some((name, slot)) = row["name"]
                     .as_str()
                     .zip(row["slot"].as_str().and_then(gear_slot))
                 {
-                    register(
-                        &mut result.gear,
-                        name,
-                        GearName {
-                            name: canonical(name).into(),
-                            slot,
-                        },
-                    );
+                    let gear = GearName {
+                        name: canonical(name).into(),
+                        slot,
+                    };
+                    register(&mut result.gear, name, gear.clone());
+                    if let Some(display) = row["displayName"].as_str() {
+                        register(&mut result.gear, display, gear);
+                    }
                 }
             }
             if let Some(Asset::Controls(rows)) = assets.entries.get("controls.json") {
@@ -177,18 +178,92 @@ impl ItemCatalog {
                 }
             }
             for (visible, key) in &objects.aliases {
-                if let Some(key) = key.as_str()
-                    && let Some(canonical) = one(&result.gear, &normalize(key)).cloned()
-                {
-                    register(&mut result.gear, visible, canonical);
+                if let Some(key) = key.as_str() {
+                    if let Some(canonical) = one(&result.gear, &normalize(key)).cloned() {
+                        register(&mut result.gear, visible, canonical);
+                    }
+                    if let Some(canonical) = one(&result.card, &normalize(key)).cloned() {
+                        register(&mut result.card, visible, canonical);
+                    } else if !visible.is_empty() && visible != key {
+                        // Also allow TW neutral card alias -> canonical CN goal name.
+                        let norm_key = normalize(key);
+                        if result.desire.contains_key(&norm_key) {
+                            register(&mut result.desire, visible, key.into());
+                        }
+                    }
+                    if let Some(canonical) = one(&result.desire, &normalize(key)).cloned() {
+                        register(&mut result.desire, visible, canonical);
+                    }
                 }
             }
+            // Register remaining zh-TW equipment rows without colliding with already-resolved canonical entries.
+            for row in objects
+                .equipment
+                .iter()
+                .filter(|row| row["locale"].as_str() == Some("zh-TW"))
+            {
+                if let Some((name, slot)) = row["name"]
+                    .as_str()
+                    .zip(row["slot"].as_str().and_then(gear_slot))
+                {
+                    let canon_name = canonical(name);
+                    let gear = one(&result.gear, &normalize(&canon_name))
+                        .cloned()
+                        .unwrap_or(GearName {
+                            name: canon_name.into(),
+                            slot,
+                        });
+                    if !result.gear.contains_key(&normalize(name)) {
+                        register(&mut result.gear, name, gear.clone());
+                    }
+                    if let Some(display) = row["displayName"].as_str()
+                        && !result.gear.contains_key(&normalize(display))
+                    {
+                        register(&mut result.gear, display, gear);
+                    }
+                }
+            }
+            // Register both CN and Global zh-TW S5 memory titles -> canonical memory name.
             for name in objects
                 .memories
                 .iter()
                 .filter_map(|row| row["name"].as_str())
             {
                 register(&mut result.memory, &format!("记忆:{name}"), name.into());
+            }
+            for (tw, canon) in [
+                ("壓抑", "压抑"),
+                ("渴望", "渴望"),
+                ("王國", "王国"),
+                ("金光", "金色"),
+                ("怨懟", "埋怨"),
+                ("女子", "女子"),
+                ("貪婪", "贪婪"),
+                ("萬花筒", "万花筒"),
+                ("喪失", "丧失"),
+                ("強迫", "强制"),
+                ("約定", "约定"),
+            ] {
+                register(&mut result.memory, &format!("記憶:{tw}"), canon.into());
+            }
+        }
+        if let Some(Asset::Desire(data)) = assets.entries.get("desire_data.json") {
+            for name in data
+                .card_names
+                .iter()
+                .filter(|row| row["locale"].as_str() == Some("zh-TW"))
+                .filter_map(|row| row["name"].as_str())
+            {
+                if !result.desire.contains_key(&normalize(name)) {
+                    register(&mut result.desire, name, name.into());
+                }
+            }
+        }
+        // Register extra card titles from the compiled text catalog only when no canonical
+        // entry or alias already owns the normalized key (prevents TW-vs-CN set collisions).
+        for name in TEXT.cards.iter().map(String::as_str) {
+            if !result.card.contains_key(&normalize(name)) {
+                register(&mut result.card, name, name.into());
             }
         }
         for (id, text) in &TEXT.gear_effects {
@@ -251,7 +326,7 @@ impl<'a> ItemReader<'a> {
         provider: Option<&'a dyn OcrProvider>,
         locale: Option<&str>,
     ) -> Option<Self> {
-        (matches!(locale, Some("zh-CN") | None)).then_some(())?;
+        (matches!(locale, Some("zh-CN" | "zh-TW") | None)).then_some(())?;
         let provider = entry_ocr::for_site(provider, OcrSite::ItemTitle)?;
         Some(Self { catalog, provider })
     }
@@ -276,7 +351,7 @@ impl<'a> ItemReader<'a> {
             h: 40,
         };
         entry_ocr::lines(pixels, self.provider, OcrSite::EquipmentRefineButton, area)
-            .is_some_and(|lines| matches!(lines.as_slice(), [line] if line.text.trim() == "提炼"))
+            .is_some_and(|lines| matches!(lines.as_slice(), [line] if normalize(&line.text) == "提炼"))
     }
 
     pub(crate) fn card_or_desire(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
@@ -306,7 +381,7 @@ impl<'a> ItemReader<'a> {
                 w: 198,
                 h: 35,
             },
-            "已继承" | "已继承。" => Rect {
+            "已继承" | "已继承。" | "继承完成" | "继承完成。" => Rect {
                 x: 529,
                 y: 278,
                 w: 260,
@@ -586,7 +661,7 @@ impl<'a> ItemReader<'a> {
                 h: 37,
             },
         )?;
-        if heading != "获得面具卡牌" {
+        if !matches!(heading.as_str(), "获得面具卡牌" | "获得人格面具卡牌") {
             return None;
         }
         // The larger receipt card wraps above y=460. Use the same native-size
@@ -620,7 +695,7 @@ impl<'a> ItemReader<'a> {
             return None;
         }
         let found = self.lookup_mask_mark(&text, family, receipt);
-        if !receipt || found.is_some() || !text.contains("回合内") {
+        if !receipt || found.is_some() || !mask_prose(&text).contains("回合内") {
             return found;
         }
         // A mark icon can swallow the leading duration on the final two lines.
@@ -654,18 +729,15 @@ impl<'a> ItemReader<'a> {
             .catalog
             .mask_marks
             .iter()
-            .filter(|(kind, _, pattern)| {
+            .filter(|(kind, _, full, tail)| {
                 family.is_none_or(|family| *kind == family)
                     && if receipt {
-                        let terminal = RECEIPT_PREFIX.replace(pattern, "");
-                        !terminal.is_empty() && text.ends_with(terminal.as_ref())
-                            || pattern == "每有1层暗之刻印即可赋予全体敌人痛苦1"
-                                && text.ends_with("每有1层暗之刻印即可赋予全体敌痛苦1")
+                        tail.is_match(&text)
                     } else {
-                        text == *pattern
+                        full.is_match(&text)
                     }
             })
-            .map(|(_, name, _)| name.clone())
+            .map(|(_, name, _, _)| name.clone())
             .collect::<BTreeSet<_>>();
         unique(&names).cloned()
     }
@@ -727,22 +799,53 @@ fn mask_prose(text: &str) -> String {
         )
 }
 
-fn mask_mark_catalog() -> Vec<(MarkFamily, GoalName, String)> {
+fn compile_mask_mark_regexes(raw: &str) -> (Regex, Regex) {
+    let cleaned = TAGS.replace_all(raw, "");
+    let mut body = String::new();
+    let mut end = 0;
+    for parameter in PARAMETERS.find_iter(&cleaned) {
+        body.push_str(&regex::escape(&mask_prose(&cleaned[end..parameter.start()])));
+        body.push_str(match parameter.as_str() {
+            "#result_damage_0#" | "#result_coeff_ev_0#" => "[0-9]{1,4}%?",
+            digits if digits.starts_with("#n_") => "[0-9]{0,2}",
+            _ => "[0-9]{1,4}",
+        });
+        end = parameter.end();
+    }
+    body.push_str(&regex::escape(&mask_prose(&cleaned[end..])));
+    let full = Regex::new(&format!(
+        "^(?:(?:赋予(?:(?:消耗|消灭)[0-9]*|保留|迅捷|快速)|费用(?:增加|减少)[0-9]+))*{body}$"
+    ))
+    .expect("escaped mask mark template");
+    let stripped = RECEIPT_PREFIX.replace(&body, "");
+    let tail_pat = if stripped.is_empty() {
+        body.as_str()
+    } else {
+        stripped.as_ref()
+    };
+    let tail = Regex::new(&format!("{tail_pat}$")).expect("escaped mask mark receipt suffix");
+    (full, tail)
+}
+
+fn mask_mark_catalog() -> Vec<(MarkFamily, GoalName, Regex, Regex)> {
     TEXT.mask_marks
         .iter()
-        .map(|(family, name, text)| (mark_family(family), name.as_str().into(), mask_prose(text)))
+        .map(|(family, name, text)| {
+            let (full, tail) = compile_mask_mark_regexes(text);
+            (mark_family(family), name.as_str().into(), full, tail)
+        })
         .collect()
 }
 
 fn cn(row: &Value) -> bool {
     if let Some(locales) = row["locales"].as_array().filter(|rows| !rows.is_empty()) {
-        locales
-            .iter()
-            .any(|locale| locale.is_null() || matches!(locale.as_str(), Some("zh-CN" | "common")))
+        locales.iter().any(|locale| {
+            locale.is_null() || matches!(locale.as_str(), Some("zh-CN" | "zh-TW" | "common"))
+        })
     } else {
         row["locale"]
             .as_str()
-            .is_none_or(|locale| matches!(locale, "zh-CN" | "common"))
+            .is_none_or(|locale| matches!(locale, "zh-CN" | "zh-TW" | "common"))
     }
 }
 
@@ -750,7 +853,7 @@ fn gear_slot(slot: &str) -> Option<GearSlot> {
     match slot {
         "武器" => Some(GearSlot::Weapon),
         "防具" => Some(GearSlot::Armor),
-        "饰品" => Some(GearSlot::Accessory),
+        "饰品" | "飾品" => Some(GearSlot::Accessory),
         _ => None,
     }
 }
@@ -897,7 +1000,7 @@ fn effect_badge(word: &str) -> bool {
         .map(|suffix| suffix.trim_start_matches(['/', '1']));
     matches!(
         suffix.unwrap_or(&word),
-        "" | "安息" | "弹药" | "消耗" | "消耗2" | "消耗5"
+        "" | "安息" | "弹药" | "消耗" | "消耗2" | "消耗5" | "消灭" | "消灭2" | "消灭5"
     )
 }
 
@@ -941,8 +1044,9 @@ mod tests {
         let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
         let pixels = frame.view(Rotation::Normal, None);
         let effect = "回合内自身攻击卡牌伤害总量提升30%";
+        let (full_re, tail_re) = compile_mask_mark_regexes(&format!("1{effect}"));
         let catalog = ItemCatalog {
-            mask_marks: vec![(MarkFamily::Dark, "自身增伤".into(), format!("1{effect}"))],
+            mask_marks: vec![(MarkFamily::Dark, "自身增伤".into(), full_re, tail_re)],
             ..Default::default()
         };
         for (first, second, family, accepted) in [
@@ -1380,21 +1484,29 @@ mod tests {
             catalog: &catalog,
             provider: &stub,
         };
-        let prefixed: BTreeSet<_> = catalog
+        let prefixed: BTreeSet<_> = TEXT
             .mask_marks
             .iter()
-            .filter_map(|(family, name, pattern)| {
-                let terminal = RECEIPT_PREFIX.replace(pattern, "");
-                (terminal != pattern.as_str()).then_some((*family, name, terminal))
+            .filter_map(|(family, name, raw)| {
+                let stripped = TAGS.replace_all(raw, "");
+                let filled = PARAMETERS.replace_all(&stripped, "1");
+                let pattern = mask_prose(&filled);
+                let terminal = RECEIPT_PREFIX.replace(&pattern, "");
+                (terminal != pattern.as_str()).then_some((
+                    mark_family(family),
+                    name.as_str(),
+                    terminal.into_owned(),
+                ))
             })
             .map(|(family, name, terminal)| {
                 assert_eq!(
                     reader
                         .lookup_mask_mark(&format!("面具效果{terminal}"), Some(family), true)
-                        .as_ref(),
+                        .as_ref()
+                        .map(GoalName::as_str),
                     Some(name)
                 );
-                name.as_str()
+                name
             })
             .collect();
         assert!(prefixed.len() >= 14, "{prefixed:?}");
@@ -1448,7 +1560,7 @@ mod tests {
         )]));
         let mut catalog = ItemCatalog::default();
         register(&mut catalog.card, "乱和", "乱和".into());
-        assert!(ItemReader::new(&catalog, Some(&provider), Some("zh-TW")).is_none());
+        assert!(ItemReader::new(&catalog, Some(&provider), Some("zh-TW")).is_some());
         let reader = ItemReader::new(&catalog, Some(&provider), Some("zh-CN")).unwrap();
         let blank = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
         assert!(

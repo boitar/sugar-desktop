@@ -59,6 +59,47 @@ pub(crate) fn ocr_difficulty_rows(
     result
 }
 
+fn detect_storage_ocr(pixels: Pixels<'_>, ocr: Option<&dyn OcrProvider>) -> Option<bool> {
+    let provider = entry_ocr::for_site(ocr, OcrSite::EntryTitle)?;
+    let lines = entry_ocr::lines(
+        pixels,
+        provider,
+        OcrSite::EntryTitle,
+        Rect {
+            x: 890,
+            y: 562,
+            w: 375,
+            h: 48,
+        },
+    )?;
+    let joined: String = lines
+        .iter()
+        .map(|line| crate::item_ocr::normalize(&line.text))
+        .collect();
+    if [
+        "无法获得存档资料",
+        "无法获取存档资料",
+        "无法获得存储数据",
+        "无法获取存储数据",
+    ]
+    .iter()
+    .any(|phrase| joined.contains(phrase))
+    {
+        return Some(false);
+    }
+    if [
+        "存档资料储存上限",
+        "存档资料保存上限",
+        "存储数据保存上限",
+    ]
+    .iter()
+    .any(|phrase| joined.contains(phrase))
+    {
+        return Some(true);
+    }
+    None
+}
+
 fn difficulty_index(text: &str) -> Option<usize> {
     const LABELS: [&str; 11] = [
         "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI",
@@ -185,6 +226,16 @@ impl Recognizer<'_> {
         config: &Config,
         result: &Recognition,
     ) -> EntryEvidence {
+        self.entry_evidence_with_ocr(image, config, result, None)
+    }
+
+    pub fn entry_evidence_with_ocr(
+        &self,
+        image: &RgbaFrame,
+        config: &Config,
+        result: &Recognition,
+        ocr: Option<&dyn OcrProvider>,
+    ) -> EntryEvidence {
         let mut out = EntryEvidence::default();
         let observation = &result.frame;
         if !observation.known
@@ -244,7 +295,14 @@ impl Recognizer<'_> {
                     .get("teamEntryReady")
                     .and_then(Value::as_bool)
                     == Some(true);
-                out.team_storage = self.entry_detector().detect_storage(pixels);
+                out.team_storage = self
+                    .entry_detector()
+                    .detect_storage(pixels)
+                    .or_else(|| {
+                        self.rule_mask(pixels, "teamStorageWhiteTW", 200, false)
+                            .then_some(true)
+                    })
+                    .or_else(|| detect_storage_ocr(pixels, ocr));
             }
             Some(PageId::NightmarePrompt) => {
                 out.nightmare_checked = match eval.probe("判据_噩梦模式不再显示", &[]) {

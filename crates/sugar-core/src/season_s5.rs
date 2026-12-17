@@ -16,8 +16,12 @@ pub enum BossId {
 impl BossId {
     pub fn from_catalog(name: &str) -> Option<Self> {
         match name {
-            "nb_en_00734" | "裁决之炽天使" => Some(Self::JudgmentSeraph),
-            "nb_en_00735" | "瓦尔特洛缇" => Some(Self::Valteloti),
+            "nb_en_00734" | "裁决之炽天使" | "審判的使者" | "审判的使者" => {
+                Some(Self::JudgmentSeraph)
+            }
+            "nb_en_00735" | "瓦尔特洛缇" | "瓦爾特勞特" | "瓦尔特劳特" => {
+                Some(Self::Valteloti)
+            }
             _ => None,
         }
     }

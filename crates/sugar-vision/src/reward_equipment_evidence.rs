@@ -1277,7 +1277,11 @@ fn engraving_name<'a>(assets: &'a Assets, id: &str, wanted: &[GoalName]) -> Opti
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|row| row["effectId"] == id && uses_locale(row, Some("zh-CN"), "common")),
+                .filter(|row| {
+                    row["effectId"] == id
+                        && (uses_locale(row, Some("zh-CN"), "common")
+                            || uses_locale(row, Some("zh-TW"), "common"))
+                }),
         )
         .filter_map(|row| row["name"].as_str())
         .collect::<BTreeSet<_>>();
@@ -1346,7 +1350,13 @@ pub fn equipment_refresh(
     };
     let targets: Vec<_> = rows
         .iter()
-        .filter(|line| line.text.contains("刷新"))
+        .filter(|line| {
+            let norm = crate::item_ocr::normalize(&line.text);
+            norm.contains("刷新")
+                || norm.contains("重新整理")
+                || norm.contains("重新生成")
+                || norm.contains("更新")
+        })
         .collect();
     if targets.is_empty() {
         return FreeEquipmentRefresh::Unavailable;

@@ -46,6 +46,17 @@ impl RecoveryDevice for Device {
                 "resolve-activity",
                 ..,
                 "android.intent.category.LAUNCHER",
+                TW_GAME_PACKAGE,
+            ] => {
+                sleep(Duration::from_millis(self.resolve_ms)).await;
+                Ok("No activity found".into())
+            }
+            [
+                "cmd",
+                "package",
+                "resolve-activity",
+                ..,
+                "android.intent.category.LAUNCHER",
                 GAME,
             ] => {
                 sleep(Duration::from_millis(self.resolve_ms)).await;

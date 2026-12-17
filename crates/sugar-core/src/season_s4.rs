@@ -43,9 +43,9 @@ pub enum DesireKind {
 impl DesireKind {
     pub fn from_catalog(name: &str) -> Option<Self> {
         match name {
-            "探寻" => Some(Self::Explore),
+            "探寻" | "探尋" | "探索" => Some(Self::Explore),
             "控制" => Some(Self::Control),
-            "占有" => Some(Self::Possession),
+            "占有" | "佔有" | "拥有" | "擁有" => Some(Self::Possession),
             "生存" => Some(Self::Survival),
             _ => None,
         }

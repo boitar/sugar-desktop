@@ -203,14 +203,28 @@ pub(crate) fn codex_storage_ocr(
 }
 
 pub(crate) fn storage_label(text: &str) -> StorageClass {
-    let text = text.trim_start_matches(['·', '•', '・', '.', '-']);
+    let normalized: String = text
+        .trim_start_matches(['·', '•', '・', '.', '-'])
+        .chars()
+        .map(crate::item_ocr::simplified_char)
+        .collect();
+    let text = normalized.as_str();
     if matches!(
         text,
-        "无法获取存储数据" | "无法获得存储数据" | "无法获得该法典的存储数据"
+        "无法获取存储数据"
+            | "无法获得存储数据"
+            | "无法获得该法典的存储数据"
+            | "无法获得存档资料"
+            | "无法获取存档资料"
+            | "无法获得该法典的存档资料"
+            | "该法典为无法获得存档资料的法典"
     ) {
         return StorageClass::GodNoStorage;
     }
-    let amount = text.strip_prefix("存储数据保存上限");
+    let amount = text
+        .strip_prefix("存储数据保存上限")
+        .or_else(|| text.strip_prefix("存档资料储存上限"))
+        .or_else(|| text.strip_prefix("存档资料保存上限"));
     if amount.is_some_and(|amount| {
         let amount = amount.to_ascii_lowercase();
         amount.strip_suffix("pt").is_some_and(|digits| {
@@ -275,13 +289,23 @@ struct TagRow {
     top: usize,
     bottom: usize,
     complete: bool,
+    open_col: usize,
+    close_col: Option<usize>,
+    tw_layout: bool,
 }
 
 fn codex_affix_rows(crop: Crop<'_>) -> Option<(Vec<TagRow>, usize, bool)> {
     let mask = |x, y| orange_tag(crop, x, y);
     let mut rows = Vec::new();
-    let opening = 9;
-    let active = (0..255).filter(|y| (opening..opening + 4).any(|x| mask(x, *y as usize)));
+    let cn_hits = (0..255)
+        .filter(|y| (9..13).any(|x| mask(x, *y as usize)))
+        .count();
+    let tw_hits = (0..255)
+        .filter(|y| (16..24).any(|x| mask(x, *y as usize)))
+        .count();
+    let tw_layout = cn_hits < 10 && tw_hits >= 10;
+    let (opening, open_hi) = if tw_layout { (16, 24) } else { (9, 13) };
+    let active = (0..255).filter(|y| (opening..open_hi).any(|x| mask(x, *y as usize)));
     for (top, bottom) in chunks(active, 1) {
         let top = top as usize;
         let bottom = bottom as usize + 1;
@@ -289,29 +313,40 @@ fn codex_affix_rows(crop: Crop<'_>) -> Option<(Vec<TagRow>, usize, bool)> {
         if height < 4 || (top..bottom).any(|y| (0..opening).any(|x| mask(x, y))) {
             continue;
         }
-        let bracket = (opening..opening + 4)
-            .map(|x| (top..bottom).filter(|y| mask(x, *y)).count())
-            .max()?;
+        let open_col = (opening..open_hi)
+            .max_by_key(|&x| (top..bottom).filter(|y| mask(x, *y)).count())?;
+        let bracket = (top..bottom).filter(|y| mask(open_col, *y)).count();
         if bracket < height - 2 {
             continue;
         }
-        let complete = (14..=15).contains(&height)
-            && (top..bottom)
+        let close_col = if tw_layout {
+            (open_col + 34..=(open_col + 64).min(110))
+                .rev()
+                .find(|&x| (top..bottom).filter(|y| mask(x, *y)).count() >= height.saturating_sub(3))
+        } else {
+            ((top..bottom)
                 .filter(|y| (AFFIX_END..AFFIX_END + 5).any(|x| mask(x, *y)))
                 .count()
-                >= 12;
+                >= 12)
+                .then_some(AFFIX_END)
+        };
+        let complete = (13..=16).contains(&height) && close_col.is_some();
         rows.push(TagRow {
             top,
             bottom,
             complete,
+            open_col,
+            close_col,
+            tw_layout,
         });
     }
     rows.sort_by_key(|r| r.top);
+    let scan_right = if tw_layout { 26 } else { 35 };
     let unmatched = (0..255).filter(|y| {
         !rows
             .iter()
             .any(|r| (r.top..r.bottom).contains(&(*y as usize)))
-            && (0..35).any(|x| mask(x, *y as usize))
+            && (0..scan_right).any(|x| mask(x, *y as usize))
     });
     let unread = chunks(unmatched, 1)
         .iter()
@@ -333,6 +368,7 @@ pub fn codex_affixes(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Option<Va
         top,
         bottom,
         complete,
+        ..
     } in rows
     {
         if !complete {
@@ -340,19 +376,23 @@ pub fn codex_affixes(pixels: Pixels<'_>, entry: &Entry, index: i32) -> Option<Va
             full += usize::from(top < 255 - 17);
             continue;
         }
-        let models = &entry.codex_affixes["models"]["zh-CN"];
+        let models = &entry.codex_affixes["models"]["zh-TW"];
+        let fallback_models = &entry.codex_affixes["models"]["zh-CN"];
         let name_bits = Glyph::from_mask(AFFIX_TIER - AFFIX_NAME, bottom - top, |x, y| {
             mask(x + AFFIX_NAME, y + top)
         });
         let tier_bits = Glyph::from_mask(AFFIX_END - AFFIX_TIER, bottom - top, |x, y| {
             mask(x + AFFIX_TIER, y + top)
         });
-        let family = label(&name_bits, &models["families"], "family", 0.76);
+        let family = label(&name_bits, &models["families"], "family", 0.76)
+            .or_else(|| label(&name_bits, &fallback_models["families"], "family", 0.76));
         let model = family
             .as_ref()
             .and_then(Value::as_str)
             .map(|name| &entry.codex_affixes["labels"][name]);
-        let tier = label(&tier_bits, &models["tiers"], "tier", 0.88).and_then(|tier| tier.as_u64());
+        let tier = label(&tier_bits, &models["tiers"], "tier", 0.88)
+            .or_else(|| label(&tier_bits, &fallback_models["tiers"], "tier", 0.88))
+            .and_then(|tier| tier.as_u64());
         if let (Some(model), Some(tier)) = (model, tier)
             && let (Some(first), Some(count)) = (model["first"].as_u64(), model["count"].as_u64())
             && (1..=count).contains(&tier)
@@ -397,15 +437,36 @@ pub(crate) fn codex_affixes_ocr(
             evidence.unread_full_rows += usize::from(row.top < 255 - 17);
             continue;
         }
-        let start = AFFIX_NAME as i32;
-        let region = Rect {
-            x: area.x + start,
-            y: area.y + row.top as i32 - 1,
-            w: AFFIX_END as i32 - start,
-            h: (row.bottom - row.top) as i32 + 2,
+        let (region, digit_ink) = if row.tw_layout {
+            let close = row.close_col.unwrap_or(row.open_col + 46);
+            let text_left = row.open_col + 4;
+            let text_right = close.saturating_sub(3);
+            let has_digit = close >= row.open_col + 44
+                && (row.top..row.bottom)
+                    .any(|y| (row.open_col + 36..=text_right).any(|x| orange_tag(crop, x, y)));
+            (
+                Rect {
+                    x: area.x + text_left as i32,
+                    y: area.y + row.top as i32 - 1,
+                    w: (text_right.saturating_sub(text_left)) as i32 + 1,
+                    h: (row.bottom - row.top) as i32 + 2,
+                },
+                has_digit,
+            )
+        } else {
+            let start = AFFIX_NAME as i32;
+            let digit_ink = (row.top..row.bottom)
+                .any(|y| (AFFIX_TIER..AFFIX_END).any(|x| orange_tag(crop, x, y)));
+            (
+                Rect {
+                    x: area.x + start,
+                    y: area.y + row.top as i32 - 1,
+                    w: AFFIX_END as i32 - start,
+                    h: (row.bottom - row.top) as i32 + 2,
+                },
+                digit_ink,
+            )
         };
-        let digit_ink =
-            (row.top..row.bottom).any(|y| (AFFIX_TIER..AFFIX_END).any(|x| orange_tag(crop, x, y)));
         entry_ocr::read_affix(&mut evidence, pixels, entry, provider, region, digit_ink);
     }
     evidence.bottom_clear = !evidence.visible.is_empty() && bottom_clear;
