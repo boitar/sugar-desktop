@@ -159,6 +159,13 @@ impl CombatState {
                 }
                 return Some(self.manual("只处理本场战斗，弹窗与奖励由你操作"));
             }
+            // Mid-battle modal/reward interrupts (FlashEffect, Notice, etc.) pause combat
+            // outside the battle controller; do not charge their duration against the
+            // battle's transition/auto-stall timers upon return.
+            if !matches!(ctx.frame.page, PageId::Unknown | PageId::Loading) {
+                self.unread_since = None;
+                self.auto_idle_since = None;
+            }
             return None;
         }
         let finished = self.active();
@@ -376,6 +383,7 @@ impl CombatState {
             at: ctx.now_ms,
             sequence: ctx.frame.sequence,
         };
+        let had_settled = self.settled.is_some();
         let since = match self.settled {
             Some(prev) if prev.stable_with(&sample) => prev.at,
             _ => {
@@ -383,6 +391,14 @@ impl CombatState {
                 self.ego = EgoEvidence::default();
                 self.end_ready_since = None;
                 self.selected_slot = None;
+                if !had_settled {
+                    // On the first frame back from an interrupt or long animation,
+                    // seed the sample and wait for a second frame rather than pausing
+                    // immediately before a readable board can clear unread_since.
+                    self.unread_since.get_or_insert((TRANSITION_MS, ctx.now_ms));
+                    self.describe("观察战场", "等两帧操作区一致");
+                    return RuleDecision::Idle;
+                }
                 return self.waiting(ctx, cfg, "等两帧操作区一致", TRANSITION_MS);
             }
         };

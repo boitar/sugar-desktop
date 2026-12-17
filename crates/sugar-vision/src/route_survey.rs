@@ -193,9 +193,14 @@ fn centers(pixels: Pixels<'_>) -> Option<Vec<i32>> {
 
 fn start_pin(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
     let light = |x, y| {
-        pixels
-            .absolute(x, y)
-            .is_some_and(|[r, g, b]| g >= 245 && b >= 245 && r >= 170)
+        pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+            (g >= 245 && b >= 245 && r >= 170)
+                || (g >= 205
+                    && b >= 205
+                    && r >= 150
+                    && g.saturating_sub(r) >= 20
+                    && b.saturating_sub(r) >= 20)
+        })
     };
     light(x, y - 24)
         && ((y - 37)..(y - 34))
@@ -591,5 +596,30 @@ mod tests {
                     .all(|&(column, _)| column < 6)
             );
         }
+    }
+
+    #[test]
+    fn dimmed_cyan_start_pin_on_core_floor_is_still_recognized() {
+        let mut bytes = vec![0; FRAME_BYTES];
+        let (x, y) = (178, 581);
+        paint(&mut bytes, x, y - 24, [180, 216, 215]);
+        for yy in (y - 37)..(y - 34) {
+            for xx in (x - 4)..=(x + 3) {
+                paint(&mut bytes, xx, yy, [185, 223, 222]);
+            }
+        }
+        let frame = RgbaFrame::new(bytes).unwrap();
+        assert!(start_pin(frame.view(Rotation::Normal, None), x, y));
+
+        // Plain grey pixels of similar luma without cyan tint must not match.
+        let mut grey = vec![0; FRAME_BYTES];
+        paint(&mut grey, x, y - 24, [215, 215, 215]);
+        for yy in (y - 37)..(y - 34) {
+            for xx in (x - 4)..=(x + 3) {
+                paint(&mut grey, xx, yy, [215, 215, 215]);
+            }
+        }
+        let grey_frame = RgbaFrame::new(grey).unwrap();
+        assert!(!start_pin(grey_frame.view(Rotation::Normal, None), x, y));
     }
 }

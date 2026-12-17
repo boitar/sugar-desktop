@@ -239,7 +239,9 @@ impl Recognizer<'_> {
         ocr: Option<&dyn OcrProvider>,
     ) -> CardsEvidence {
         let card_ocr = ocr.filter(|_| {
-            config.season == Some(1) || result.frame.page_id == PageId::OpeningDestiny.raw()
+            config.season == Some(1)
+                || result.frame.page_id == PageId::OpeningDestiny.raw()
+                || result.frame.page_id == PageId::Removal.raw()
         });
         self.card_reward_with_items(
             image,
@@ -362,7 +364,12 @@ impl Recognizer<'_> {
                 }
             }
             FlashList | Removal => {
-                out.deck = deck(pixels, private, page, None);
+                out.deck = deck(
+                    pixels,
+                    private,
+                    page,
+                    (page == Removal).then_some(ocr).flatten(),
+                );
                 out.confirm_ready = flash::confirm(pixels);
                 out.flash_exit_visible =
                     (page == FlashList).then(|| exit_visible(pixels)).flatten();
@@ -659,7 +666,7 @@ fn deck(
     ocr: Option<&dyn OcrProvider>,
 ) -> Option<DeckEvidence> {
     let removal_required = if page == PageId::Removal {
-        Some(removal_count(pixels, private)?)
+        Some(removal_count(pixels, private, ocr)?)
     } else {
         None
     };
@@ -716,9 +723,11 @@ fn deck(
                         column: u8::try_from(column).ok()? + 1,
                         preset: true,
                     };
-                    let title = ocr.filter(|_| presets.len() < 8).and_then(|ocr| {
-                        taboo_title(pixels, ocr, rect(x - 141, y + 10, 139, 23), false)
-                    });
+                    let title = ocr
+                        .filter(|_| page == PageId::CopyList && presets.len() < 8)
+                        .and_then(|ocr| {
+                            taboo_title(pixels, ocr, rect(x - 141, y + 10, 139, 23), false)
+                        });
                     presets.push(DeckCard {
                         id,
                         pin: LogicalPoint::new(u16::try_from(x).ok()?, u16::try_from(y).ok()?),
@@ -833,7 +842,11 @@ fn selected(pixels: Pixels<'_>, x: i32, y: i32, preset: bool) -> Option<bool> {
     columns(x + 3..x + 9)
 }
 
-fn removal_count(pixels: Pixels<'_>, private: &PrivateScenes) -> Option<u8> {
+fn removal_count(
+    pixels: Pixels<'_>,
+    private: &PrivateScenes,
+    ocr: Option<&dyn OcrProvider>,
+) -> Option<u8> {
     let mut matches = [false; 2];
     for (index, key) in [(0, "countOne"), (1, "countTwo")] {
         let Some(rows) = private.removal_patterns.get(key).and_then(Value::as_array) else {
@@ -866,9 +879,72 @@ fn removal_count(pixels: Pixels<'_>, private: &PrivateScenes) -> Option<u8> {
         }
     }
     match matches {
-        [true, false] => Some(1),
-        [false, true] => Some(2),
-        _ => None,
+        [true, false] => return Some(1),
+        [false, true] => return Some(2),
+        _ => {}
+    }
+    // Global zh-TW header ("請選擇1張欲移除的卡牌。") removes the space between the red
+    // digit and "張" and renders thinner strokes, missing the 3% CN bitmap template.
+    if let Some(provider) = crate::entry_ocr::for_site(ocr, crate::OcrSite::EntryTitle)
+        && let Some(lines) = crate::entry_ocr::lines(
+            pixels,
+            provider,
+            crate::OcrSite::EntryTitle,
+            rect(118, 14, 260, 42),
+        )
+    {
+        let text: String = lines
+            .iter()
+            .map(|line| crate::item_ocr::normalize(&line.text))
+            .collect();
+        let has_one = text.contains("1张") || text.contains("选择1");
+        let has_two = text.contains("2张") || text.contains("选择2");
+        match (has_one, has_two) {
+            (true, false) => return Some(1),
+            (false, true) => return Some(2),
+            _ => {}
+        }
+    }
+    // Pixel-only fallback for isolated red count digit before "張" / "张".
+    let is_red = |x: i32, y: i32| {
+        pixels
+            .absolute(x, y)
+            .is_some_and(|[r, g, b]| r > 180 && g < 160 && b < 190 && r.saturating_sub(g) >= 90)
+    };
+    let col_has_red = |x: i32| (24..=46).any(|y| is_red(x, y));
+    let start_x = (195..=214).find(|&x| col_has_red(x))?;
+    let mut end_x = start_x;
+    while end_x < 220 && col_has_red(end_x + 1) {
+        end_x += 1;
+    }
+    // Require a visible gap before the following red unit glyph ("張" / "张").
+    let has_gap = (end_x + 1..=end_x + 2).all(|x| !col_has_red(x));
+    let has_unit = (end_x + 2..=end_x + 20).any(col_has_red);
+    if !has_gap || !has_unit {
+        return None;
+    }
+    let mut min_y = i32::MAX;
+    let mut max_y = i32::MIN;
+    for y in 24..=46 {
+        if (start_x..=end_x).any(|x| is_red(x, y)) {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    let height = max_y - min_y + 1;
+    if height < 10 {
+        return None;
+    }
+    let width = end_x - start_x + 1;
+    let bottom_width = (start_x..=end_x)
+        .filter(|&x| ((max_y - 2).max(min_y)..=max_y).any(|y| is_red(x, y)))
+        .count();
+    if width <= 7 && bottom_width <= 4 {
+        Some(1)
+    } else if width >= 8 && bottom_width >= 6 {
+        Some(2)
+    } else {
+        None
     }
 }
 
@@ -1121,4 +1197,82 @@ pub(crate) fn taboo_title(
         });
     let (key, _) = matched.next()?;
     matched.next().is_none().then(|| GoalName::from(key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{FRAME_BYTES, OcrLine, Rotation, StubOcr, WIDTH};
+    use std::collections::BTreeMap;
+
+    fn paint(bytes: &mut [u8], x: i32, y: i32, rgb: [u8; 3]) {
+        let i = ((y * WIDTH + x) * 4) as usize;
+        bytes[i..i + 3].copy_from_slice(&rgb);
+    }
+
+    fn empty_private() -> PrivateScenes {
+        serde_json::from_str(
+            r#"{"clinicAnchors":[],"clinicTitle":[],"removalPatterns":{},"disputedProbes":{},"clinicCurrency":[],"flashEffectCaption":{},"divineCaptionPoints":[],"clinicWarning":[],"clinicCostRows":[],"conversionCaptionPoints":[],"maskFlow":{},"gearEngravingFlow":{},"clinicCurrencyCloud":[],"safetyShopTitle":{},"safetyRestUnavailable":{},"safetyGoldFlash":{},"equipmentSlots":{},"teamStorage":{},"diceFlow":{},"eventSelection":{},"s5ChildEvent":{},"safetyExitText":null}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn tw_removal_count_reads_thin_red_digits_and_ocr_header() {
+        let private = empty_private();
+        let red = [253, 88, 120];
+        // Thin TW "1" at x=205..208 followed by gap and "張" at x=214.
+        let mut one = vec![0; FRAME_BYTES];
+        for y in 28..=43 {
+            paint(&mut one, 208, y, red);
+        }
+        paint(&mut one, 207, 28, red);
+        paint(&mut one, 206, 29, red);
+        paint(&mut one, 205, 29, red);
+        for y in 26..=43 {
+            paint(&mut one, 214, y, red);
+        }
+        let one_frame = RgbaFrame::new(one).unwrap();
+        assert_eq!(
+            removal_count(one_frame.view(Rotation::Normal, None), &private, None),
+            Some(1)
+        );
+
+        // TW "2" at x=203..211 with wide bottom bar followed by gap and "張" at x=216.
+        let mut two = vec![0; FRAME_BYTES];
+        for x in 204..=210 {
+            paint(&mut two, x, 28, red);
+        }
+        for y in 29..=41 {
+            paint(&mut two, 211 - (y - 29) * 8 / 13, y, red);
+        }
+        for x in 203..=211 {
+            paint(&mut two, x, 42, red);
+            paint(&mut two, x, 43, red);
+        }
+        for y in 26..=43 {
+            paint(&mut two, 216, y, red);
+        }
+        let two_frame = RgbaFrame::new(two).unwrap();
+        assert_eq!(
+            removal_count(two_frame.view(Rotation::Normal, None), &private, None),
+            Some(2)
+        );
+
+        // OCR header fallback ("請選擇2張欲移除的卡牌。") works even on a blank frame.
+        let blank = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert(
+            crate::OcrSite::EntryTitle,
+            OcrResult::Text(vec![OcrLine {
+                text: "請選擇2張欲移除的卡牌。".into(),
+                rect: None,
+            }]),
+        );
+        let ocr = StubOcr(map);
+        assert_eq!(
+            removal_count(blank.view(Rotation::Normal, None), &private, Some(&ocr)),
+            Some(2)
+        );
+    }
 }

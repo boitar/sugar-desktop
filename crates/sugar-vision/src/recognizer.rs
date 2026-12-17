@@ -1480,7 +1480,7 @@ impl<'a> Recognizer<'a> {
             return frame;
         }
         if config.season == Some(5)
-            && let Some(frame) = self.s5_boss(pixels)
+            && let Some(frame) = self.s5_boss(pixels, config, ocr)
         {
             return frame;
         }
@@ -1810,7 +1810,9 @@ impl<'a> Recognizer<'a> {
                     "tw-ocr-card-detail",
                 ));
             }
-            if joined.contains("复制卡牌") {
+            if joined.contains("复制卡牌")
+                || (joined.contains("复制") && joined.contains("卡牌"))
+            {
                 if [(665, 650), (965, 650), (665, 690), (965, 690)]
                     .into_iter()
                     .filter(|&(x, y)| rgb_is(pixels, x, y, rgb_orange))
@@ -1825,13 +1827,19 @@ impl<'a> Recognizer<'a> {
                         "tw-ocr-copy-preview",
                     ));
                 }
-                return Some(Recognition::page(
-                    34,
-                    Some(1),
-                    pixels,
-                    "复制卡牌界面",
-                    "tw-ocr-copy-choice",
-                ));
+                // TW boss/reward copy card choice ("請選擇欲複製的卡牌。") always shows
+                // the white bottom-right Skip button; guard with it so completion notices
+                // mentioning "複製卡牌" never alias here.
+                let skip_button = mask_array([[1123, 660, 1], [1123, 676, 1]]);
+                if joined.contains("复制卡牌") || pixels.mask(&skip_button, 205, 0, 0, true) {
+                    return Some(Recognition::page(
+                        34,
+                        Some(1),
+                        pixels,
+                        "复制卡牌界面",
+                        "tw-ocr-copy-choice",
+                    ));
+                }
             }
             if joined.contains("获得法典") {
                 return Some(Recognition::page(
@@ -1943,33 +1951,12 @@ impl<'a> Recognizer<'a> {
         None
     }
 
-    fn s5_boss(&self, pixels: Pixels<'_>) -> Option<Recognition> {
-        let points = [self.points("S5_BOSS_CHOICE"), self.points("S5_BOSS_CARDS")].concat();
-        if !layout(pixels, &points, &[]) {
-            return None;
-        }
-        let ids = ["nb_en_00734", "nb_en_00735"];
-        let candidates = [460, 820].map(|center| {
-            let title = mask_array([
-                [63, 502, 1],
-                [-34, 503, 1],
-                [36, 509, 1],
-                [-66, 511, 1],
-                [61, 516, 1],
-                [-5, 511, 0],
-            ]);
-            let inverse = title.map(|p| MaskPoint { on: !p.on, ..p });
-            let matched = [title, inverse].map(|points| {
-                [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
-                    .into_iter()
-                    .any(|(dx, dy)| pixels.mask(&points, 205, center + dx, dy, true))
-            });
-            match matched {
-                [true, false] => Some(ids[0]),
-                [false, true] => Some(ids[1]),
-                _ => None,
-            }
-        });
+    fn s5_boss(
+        &self,
+        pixels: Pixels<'_>,
+        config: &Config,
+        ocr: &dyn OcrProvider,
+    ) -> Option<Recognition> {
         let mut ready = colors(
             pixels,
             [[1067, 659, 246, 144, 48, 24], [1170, 685, 241, 129, 44, 24]],
@@ -1989,37 +1976,151 @@ impl<'a> Recognizer<'a> {
         {
             ready = None;
         }
+        let points = [self.points("S5_BOSS_CHOICE"), self.points("S5_BOSS_CARDS")].concat();
+        let layout_hit = layout(pixels, &points, &[]);
+        let ocr_hit = if layout_hit {
+            false
+        } else {
+            // When local patterns.json omits S5_BOSS_* masks or on Global zh-TW
+            // ("請選擇在記憶的盡頭遭遇的BOSS。"), pre-filter with the bottom-right
+            // confirm button + bottom divider star, then verify the prompt text via OCR.
+            let divider_star = rgb_is(pixels, 640, 617, |rgb| {
+                rgb.into_iter().min().unwrap() >= 200
+            });
+            ready.is_some()
+                && divider_star
+                && ocr.available()
+                && crate::entry_ocr::lines(
+                    pixels,
+                    ocr,
+                    crate::OcrSite::EntryTitle,
+                    Rect {
+                        x: 410,
+                        y: 648,
+                        w: 460,
+                        h: 44,
+                    },
+                )
+                .is_some_and(|lines| {
+                    let prompt = lines
+                        .iter()
+                        .map(|line| crate::item_ocr::normalize(&line.text))
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    prompt.contains("记忆的尽头")
+                        || prompt.contains("记忆尽头")
+                        || prompt.contains("遭遇的boss")
+                        || prompt.contains("遭遇的首领")
+                        || prompt.contains("遭遇的头目")
+                })
+        };
+        if !layout_hit && !ocr_hit {
+            return None;
+        }
+        let ids = ["nb_en_00734", "nb_en_00735"];
+        let prefer_ocr = !layout_hit || config.locale.as_deref() == Some("zh-TW");
+        let candidates = [460, 820].map(|center| {
+            let read_ocr = || {
+                if !ocr.available() {
+                    return None;
+                }
+                let lines = crate::entry_ocr::lines(
+                    pixels,
+                    ocr,
+                    crate::OcrSite::EntryTitle,
+                    Rect {
+                        x: center - 105,
+                        y: 492,
+                        w: 210,
+                        h: 38,
+                    },
+                )?;
+                let name: String = lines
+                    .iter()
+                    .map(|line| crate::item_ocr::normalize(&line.text))
+                    .collect();
+                if name.contains("审判")
+                    || name.contains("使者")
+                    || name.contains("裁决")
+                    || name.contains("炽天使")
+                {
+                    Some(ids[0])
+                } else if name.contains("瓦尔特") || name.contains("劳特") || name.contains("洛缇") {
+                    Some(ids[1])
+                } else {
+                    None
+                }
+            };
+            if prefer_ocr {
+                if let Some(id) = read_ocr() {
+                    return Some(id);
+                }
+            }
+            let title = mask_array([
+                [63, 502, 1],
+                [-34, 503, 1],
+                [36, 509, 1],
+                [-66, 511, 1],
+                [61, 516, 1],
+                [-5, 511, 0],
+            ]);
+            let inverse = title.map(|p| MaskPoint { on: !p.on, ..p });
+            let matched = [title, inverse].map(|points| {
+                [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .any(|(dx, dy)| pixels.mask(&points, 205, center + dx, dy, true))
+            });
+            match matched {
+                [true, false] => Some(ids[0]),
+                [false, true] => Some(ids[1]),
+                _ if !prefer_ocr => read_ocr(),
+                _ => None,
+            }
+        });
         let selected = [323, 683]
             .into_iter()
             .enumerate()
             .filter_map(|(i, x)| {
                 // Both vertical borders turn pink. Require a whole edge on
                 // exactly one card, even when the other edge is obscured.
+                // Allow ±2px horizontal tolerance for 1080p->720p downscaling.
                 [x, x + 275]
                     .into_iter()
                     .any(|edge| {
-                        colors(
-                            pixels,
-                            [220, 324, 530].map(|y| [edge, y, 138, 51, 95, 28]),
-                            0,
-                            0,
-                        ) == Some(true)
+                        [0, -1, 1, -2, 2].into_iter().any(|dx| {
+                            colors(
+                                pixels,
+                                [220, 324, 530].map(|y| [edge + dx, y, 138, 51, 95, 28]),
+                                0,
+                                0,
+                            ) == Some(true)
+                        })
                     })
                     .then_some(i)
             })
             .collect::<Vec<_>>();
         Some(
-            Recognition::page(72, None, pixels, "记忆之末首领选择", "s5-boss-choice")
-                .mark("bossChoiceReady", json!(ready))
-                .mark("bossCandidates", json!(candidates))
-                .mark(
-                    "bossSelected",
-                    json!(if let [i] = selected.as_slice() {
-                        Some(i)
-                    } else {
-                        None
-                    }),
-                ),
+            Recognition::page(
+                72,
+                None,
+                pixels,
+                "记忆之末首领选择",
+                if layout_hit {
+                    "s5-boss-choice"
+                } else {
+                    "tw-ocr-s5-boss-choice"
+                },
+            )
+            .mark("bossChoiceReady", json!(ready))
+            .mark("bossCandidates", json!(candidates))
+            .mark(
+                "bossSelected",
+                json!(if let [i] = selected.as_slice() {
+                    Some(i)
+                } else {
+                    None
+                }),
+            ),
         )
     }
 

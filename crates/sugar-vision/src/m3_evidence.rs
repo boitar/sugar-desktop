@@ -610,6 +610,7 @@ impl Recognizer<'_> {
         let card_ocr = context.and_then(|view| {
             view.ocr.filter(|_| {
                 observation.page_id == PageId::OpeningDestiny.raw()
+                    || observation.page_id == PageId::Removal.raw()
                     || (items.is_some() && observation.page_id == PageId::TabooOffer.raw())
                     || view.config.cards.taboo.is_some()
                     || view.config.recipient.taboo.is_some()

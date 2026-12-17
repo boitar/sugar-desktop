@@ -1173,3 +1173,73 @@ fn a_choice_after_end_turn_does_not_prove_a_new_turn() {
     action(frame(&mut r, 1760, &o), BattleCardChoice);
     assert_eq!((r.combat.cards_played, r.combat.turns), (0, 0));
 }
+
+#[test]
+fn mid_battle_flash_and_long_animation_do_not_trigger_first_frame_takeover() {
+    let mut r = run(CombatConfig {
+        mode: TaskMode::Farm,
+        ..config(Strategy::Auto)
+    });
+    let hidden = board(None);
+    let ready = board(Some(true));
+    wait(warm(&mut r, &hidden));
+    for n in 3..=140 {
+        wait(frame(&mut r, n * 100, &hidden));
+    }
+    // Mid-battle FlashEffect interrupt clears pre-flash transition budget.
+    for n in 141..=160 {
+        let at = n * 100;
+        let step = r
+            .on_frame(
+                at,
+                FrameSnapshot::known(at + 1, PageId::FlashEffect),
+                &RoundObservation::default(),
+            )
+            .engine;
+        assert!(!matches!(step, EngineStep::HoldForUser(PauseReason::BattleTakeover)));
+    }
+    // Brief Battle transition + 17s epiphany animation (PageId::Unknown) pushing past 30s from start.
+    wait(frame(&mut r, 16_500, &hidden));
+    wait(frame(&mut r, 17_000, &hidden));
+    for n in 180..=350 {
+        let at = n * 100;
+        let step = r
+            .on_frame(at, FrameSnapshot::unknown(at + 1, None), &hidden)
+            .engine;
+        assert!(!matches!(step, EngineStep::HoldForUser(PauseReason::BattleTakeover)));
+    }
+    // Returning to Battle after 35.5s must not pause immediately on frame 1.
+    wait(frame(&mut r, 35_500, &hidden));
+    wait(frame(&mut r, 35_600, &ready));
+    let resumed = frame(&mut r, 35_750, &ready);
+    assert!(!matches!(
+        resumed,
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    ));
+}
+
+#[test]
+fn returning_from_unknown_to_ready_battle_does_not_pause_on_seed_frame() {
+    let mut r = run(config(Strategy::Auto));
+    let hidden = board(None);
+    let ready = board(Some(true));
+    wait(warm(&mut r, &hidden));
+    for n in 3..=295 {
+        wait(frame(&mut r, n * 100, &hidden));
+    }
+    for n in 296..=315 {
+        let at = n * 100;
+        let step = r
+            .on_frame(at, FrameSnapshot::unknown(at + 1, None), &hidden)
+            .engine;
+        assert!(!matches!(step, EngineStep::HoldForUser(PauseReason::BattleTakeover)));
+    }
+    // Even without a modal interrupt, returning to a readable battle after >30s
+    // must allow frame 2 to settle and clear unread_since.
+    wait(frame(&mut r, 31_600, &ready));
+    let resumed = frame(&mut r, 31_750, &ready);
+    assert!(!matches!(
+        resumed,
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    ));
+}
