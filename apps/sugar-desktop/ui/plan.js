@@ -1,3 +1,5 @@
+import { getLocale, tName, tText } from "./locale.js";
+
 const byId = (id) => document.getElementById(id);
 const rendered = new WeakMap();
 
@@ -30,15 +32,15 @@ function summarize(goals, live) {
 }
 
 export function renderGoals(goals = [], container, live = true) {
-  const key = JSON.stringify([goals, live]);
+  const key = JSON.stringify([goals, live, getLocale()]);
   if (rendered.get(container) === key) return;
   rendered.set(container, key);
   const rows = goals.map((g) => {
     const row = document.createElement("li");
     const tag = g.required ? "必达" : "优先";
-    const name = label(g.label, "goal-label");
-    if (g.owned && live) name.append(label(`已穿戴 · ${g.owned}`, "goal-owned"));
-    const type = label(g.category || "目标", "goal-category");
+    const name = label(tName(g.label), "goal-label");
+    if (g.owned && live) name.append(label(`已穿戴 · ${tName(g.owned)}`, "goal-owned"));
+    const type = label(tName(g.category || "目标"), "goal-category");
     const priority = label(tag, "goal-priority");
     if (g.required) priority.classList.add("required");
     const count = !live ? `× ${g.total}` : g.remaining == null ? "待核实"
@@ -64,7 +66,7 @@ export function renderGoals(goals = [], container, live = true) {
 }
 
 export function planTitle(plan) {
-  return [plan.season, plan.map].filter(Boolean).join(" · ");
+  return [plan.season, plan.map ? tName(plan.map) : null].filter(Boolean).join(" · ");
 }
 
 function stopText(view, prefs, live) {
@@ -110,7 +112,7 @@ export function bindPlan({ invoke, changePage, errorText }) {
     const goals = view?.goals || [];
     const key = JSON.stringify([live, plan, goals, view?.quotas, view?.qualifiedSaves, view?.qualifiedLimit,
       view?.consecutiveRounds, view?.consecutiveLimit, view?.continueAfterGoal, view?.saveCleared,
-      prefs?.stop_basis, prefs?.complete_rounds, error, config, battle?.sorties, battle?.wins]);
+      prefs?.stop_basis, prefs?.complete_rounds, error, config, battle?.sorties, battle?.wins, getLocale()]);
     if (priorKey === key) return;
     priorKey = key;
     byId("page-console").classList.toggle("is-planning", !live && !!plan);
@@ -150,15 +152,15 @@ export function bindPlan({ invoke, changePage, errorText }) {
       if (!live) update("decision-value", error || "正在读取运行参数…");
       return;
     }
-    update("plan-focus", plan.focus);
+    update("plan-focus", tText(plan.focus));
     update("plan-context", live ? planTitle(plan) : `目标角色 · ${plan.actor}`);
-    update("plan-next", plan.next);
-    update("plan-reason", plan.reason);
+    update("plan-next", tText(plan.next));
+    update("plan-reason", tText(plan.reason));
     const upgrades = byId("plan-upgrades");
     upgrades.hidden = !plan.upgrades.length;
     upgrades.replaceChildren(...plan.upgrades.map((upgrade) => {
       const row = document.createElement("li");
-      row.textContent = `${upgrade.slot} · 已有${upgrade.current}，可换${upgrade.target}`;
+      row.textContent = `${tName(upgrade.slot)} · 已有${tName(upgrade.current)}，可换${tName(upgrade.target)}`;
       return row;
     }));
     byId("plan-keep-row").hidden = live;

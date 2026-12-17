@@ -119,6 +119,9 @@ impl LocalSettings {
                 fields.insert("eventCoverage".into(), json!(coverage(events, objects)));
             }
         }
+        if let Some(Asset::TargetNames(names)) = assets.entries.get("target_names_tw.json") {
+            fields.insert("targetNamesTw".into(), json!(names));
+        }
         let (list, error) = match self.profiles_in(&catalog) {
             Ok(profiles) => (profile_list(&profiles), String::new()),
             Err(error) => (json!([]), format!("存档暂不可用：{error}")),
@@ -167,10 +170,42 @@ impl LocalSettings {
                 self.persist_active(&decode(&active, &catalog)?)?;
                 Ok(json!({"controls": controls}))
             }
+            "read_locale" => {
+                let active = self.active_in(&catalog)?;
+                let labels = match assets.entries.get("target_names_tw.json") {
+                    Some(Asset::TargetNames(names)) => json!(names),
+                    _ => json!({}),
+                };
+                Ok(json!({
+                    "locale": active.run().recognition_locale.code(),
+                    "targetNamesTw": labels,
+                }))
+            }
+            "set_locale" => {
+                let locale = required_text(&payload, "locale")?;
+                if !matches!(locale, "zh-CN" | "zh-TW") {
+                    return Err("不支持的游戏语言，仅支持 zh-CN 或 zh-TW".into());
+                }
+                let mut active = encode(&self.active_in(&catalog)?)?;
+                let options = active["runOptions"]
+                    .as_object_mut()
+                    .ok_or("运行参数缺少运行选项")?;
+                options.insert("recognitionLocale".into(), json!(locale));
+                let updated = decode(&active, &catalog)?;
+                self.persist_active(&updated)?;
+                Ok(json!({"locale": updated.run().recognition_locale.code()}))
+            }
             "save" | "save_script" => {
                 let mut payload = payload;
                 if action == "save_script" {
-                    RunControls::from(&self.active_in(&catalog)?).apply(&mut payload)?;
+                    let current = self.active_in(&catalog)?;
+                    RunControls::from(&current).apply(&mut payload)?;
+                    if let Some(options) = payload["runOptions"].as_object_mut() {
+                        options.insert(
+                            "recognitionLocale".into(),
+                            json!(current.run().recognition_locale.code()),
+                        );
+                    }
                 }
                 let active = decode(&payload, &catalog)?;
                 self.persist_active(&active)?;
@@ -189,10 +224,16 @@ impl LocalSettings {
             }
             "profile_load" => {
                 require_confirmation(&payload)?;
+                let current_locale = self.active_in(&catalog)?.run().recognition_locale;
                 let profiles = self.profiles_in(&catalog)?;
                 let profile = find(&profiles, profile_id(&payload)?)?;
-                self.persist_active(profile.settings())?;
-                Ok(json!({"message":"设置已载入", "settings": encode(profile.settings())?}))
+                let mut loaded = encode(profile.settings())?;
+                if let Some(options) = loaded["runOptions"].as_object_mut() {
+                    options.insert("recognitionLocale".into(), json!(current_locale.code()));
+                }
+                let loaded = decode(&loaded, &catalog)?;
+                self.persist_active(&loaded)?;
+                Ok(json!({"message":"设置已载入", "settings": encode(&loaded)?}))
             }
             "profile_import" | "profile_save" | "profile_delete" | "profile_rename" => {
                 let mut profiles = self.profiles_in(&catalog)?;
@@ -1160,6 +1201,94 @@ mod tests {
         assert_eq!(
             fs::read(folder.path().join("settings.json")).unwrap(),
             saved
+        );
+    }
+
+    #[test]
+    fn locale_switch_persists_across_script_saves_and_profile_loads() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = LocalSettings::new(folder.path().into());
+        let boot = store.bootstrap(assets()).unwrap();
+        assert_eq!(boot["runOptions"]["recognitionLocale"], "zh-TW");
+        if assets().entries.contains_key("target_names_tw.json") {
+            assert!(
+                boot["targetNamesTw"]
+                    .as_object()
+                    .is_some_and(|labels| labels.get("阿萨辛之牙") == Some(&json!("第二手段")))
+            );
+        }
+
+        let initial = store.action(assets(), "read_locale", Value::Null).unwrap();
+        assert_eq!(initial["locale"], "zh-TW");
+
+        // Switch to zh-CN and verify stale script draft cannot revert it.
+        let stale_tw_draft = edit(&store, 2);
+        assert_eq!(stale_tw_draft["runOptions"]["recognitionLocale"], "zh-TW");
+        store
+            .action(assets(), "set_locale", json!({"locale": "zh-CN"}))
+            .unwrap();
+        assert_eq!(
+            store.action(assets(), "read_locale", Value::Null).unwrap()["locale"],
+            "zh-CN"
+        );
+        let saved = store
+            .action(assets(), "save_script", stale_tw_draft)
+            .unwrap();
+        assert_eq!(saved["settings"]["runOptions"]["recognitionLocale"], "zh-CN");
+        assert_eq!(
+            store
+                .active(assets())
+                .unwrap()
+                .run()
+                .recognition_locale
+                .code(),
+            "zh-CN"
+        );
+
+        // Save a CN profile, switch active locale to zh-TW, load the CN profile,
+        // and confirm active locale remains zh-TW.
+        let profile = store
+            .action(
+                assets(),
+                "profile_save",
+                json!({"name": "CN方案", "useActiveSettings": true}),
+            )
+            .unwrap();
+        store
+            .action(assets(), "set_locale", json!({"locale": "zh-TW"}))
+            .unwrap();
+        let loaded = store
+            .action(
+                assets(),
+                "profile_load",
+                json!({"id": profile["selected"], "confirmed": true}),
+            )
+            .unwrap();
+        assert_eq!(loaded["settings"]["runOptions"]["recognitionLocale"], "zh-TW");
+        assert_eq!(
+            store
+                .active(assets())
+                .unwrap()
+                .run()
+                .recognition_locale
+                .code(),
+            "zh-TW"
+        );
+
+        // Reject invalid locale values without corrupting saved settings.
+        assert!(
+            store
+                .action(assets(), "set_locale", json!({"locale": "en-US"}))
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .active(assets())
+                .unwrap()
+                .run()
+                .recognition_locale
+                .code(),
+            "zh-TW"
         );
     }
 }

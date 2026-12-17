@@ -9,6 +9,44 @@ function notifyParent(type){
  if(window.parent!==window)window.parent.postMessage({type:type},window.location.origin);
 }
 var boot=await invoke('settings_boot'),values=boot.values,specs=boot.controls,memory=boot.modeChoices,active=Number(values.c22);
+var currentLocale=(boot.runOptions&&boot.runOptions.recognitionLocale)||'zh-TW';
+var twNames=boot.targetNamesTw||{};
+document.documentElement.lang=currentLocale;
+function isTw(){return currentLocale==='zh-TW'}
+function tName(text){
+ if(!isTw()||typeof text!=='string'||!text)return text;
+ var trimmed=text.trim();
+ return twNames[text]||twNames[trimmed]||text
+}
+function tDestinyName(id){
+ var row=boot.openingDestinies&&boot.openingDestinies[id];
+ return isTw()&&row&&row.nameTW?row.nameTW:tName(id)
+}
+function tDestinyEffect(id){
+ var row=boot.openingDestinies&&boot.openingDestinies[id];
+ return row?(isTw()&&row.effectTW?row.effectTW:row.effectCN):''
+}
+function tAffixName(row){
+ return isTw()&&boot.codexAffixesTW&&boot.codexAffixesTW[row[0]]?boot.codexAffixesTW[row[0]]:row[2]
+}
+function tMemoryLabel(raw){
+ if(typeof raw!=='string')return raw;
+ var s=raw.replace('记忆:效果依照预设构筑','').replace('，兼容旧设置','').replace(':','：');
+ if(!isTw())return s;
+ if(twNames[s])return twNames[s];
+ if(s.indexOf('记忆：')===0)return '記憶：'+tName(s.slice(3));
+ return tName(s)
+}
+function s3CatalogList(rule,key){
+ return isTw()&&rule.catalog[key+'TW']?rule.catalog[key+'TW']:rule.catalog[key]
+}
+function tBossLabel(rule,id){
+ return isTw()&&rule.finalBossesTW&&rule.finalBossesTW[id]?rule.finalBossesTW[id]:rule.finalBosses[id][0]
+}
+function tEventTitle(e){return isTw()?(e.displayNameTW||e.nameTW||e.displayName||e.name):(e.displayName||e.name)}
+function tEventStageLabel(s){return isTw()&&s.labelTW?s.labelTW:s.label}
+function tEventOptionText(o){return isTw()&&o.textTW?o.textTW:o.text}
+function tEventCategory(cat){return isTw()?(twNames[cat]||cat):cat}
 var autoSaveReady=false,saveTimer,saveInFlight;
 document.getElementById('settings-loading').hidden=true;
 if(Number(values.c29)===1)values.c29=0;
@@ -32,12 +70,13 @@ function field(id,title,options,pickerTitle,optionValues,binding){
  function isSelected(index){var value=current();return Array.isArray(value)?value.indexOf(valueAt(index))>=0:value===valueAt(index)}
  var s3Target=/^s3-(?:(?:gear|marks)-[0-2]|mask)$/.test(id);
  var neutralTarget=id==='c5'||id.indexOf('neutral-card-')===0;
- function display(text){return neutralTarget?text?.trim():text}
+ function display(text){return neutralTarget?tName(text?.trim()):text}
+ function labelForValue(val){var idx=optionValues?optionValues.indexOf(val):val;return idx>=0&&list[idx]!==undefined?display(list[idx]):display(val)}
  select.type='button';select.className='select';select.dataset.select=id;select.id=id;select.setAttribute('aria-haspopup','listbox');select.setAttribute('aria-expanded','false');var selected=list[optionValues?optionValues.indexOf(current()):current()];
  if(s3Target){
-  select.title=display(selected);select.textContent=display(current()||selected||'任意');
- }else if(binding&&Array.isArray(binding.value))select.textContent=binding.value.length?binding.value.map(display).join('、'):binding.empty;
- else select.textContent=id==='c21'&&selected===undefined?specs[20].options[current()].replace('，兼容旧设置',''):display(selected);
+  select.title=display(selected)||'';select.textContent=current()?tName(current()):(display(selected)||'任意');
+ }else if(binding&&Array.isArray(binding.value))select.textContent=binding.value.length?binding.value.map(labelForValue).join('、'):binding.empty;
+ else select.textContent=id==='c21'&&selected===undefined?tMemoryLabel(specs[20].options[current()]):display(selected);
  if(binding&&binding.disabled)select.disabled=true;
  select.addEventListener('click',function(){
   pickerSource=id;$('picker-title').textContent=pickerTitle||title;clear($('picker-list'));
@@ -85,15 +124,16 @@ function affixExclusionFields(key,title){
    levels.push(i);labels.push('≥'+i+('级排除')+' · '+affixLevelDescription(row[0],i))
   }
   line.className='affix-line';
-  line.appendChild(field(id,row[2],labels,null,levels,{
+  var affixLabel=tAffixName(row);
+  line.appendChild(field(id,affixLabel,labels,null,levels,{
    value:selected[row[0]],
    change:function(value){selected[row[0]]=value;refresh(id)}
   }));
   remove.id=id+'-remove';remove.className='btn';remove.type='button';remove.textContent='移除';
-  remove.setAttribute('aria-label','移除 '+row[2]);
+  remove.setAttribute('aria-label','移除 '+affixLabel);
   remove.onclick=function(){delete selected[row[0]];refresh()};
   line.appendChild(remove);
-  var level=selected[row[0]],effect=affixEffects[row[0]];
+  var level=selected[row[0]],effect=(isTw()?affixEffectsTW:affixEffects)[row[0]];
   if(effect){
    var detail=document.createElement('p');
    detail.className='affix-effect';
@@ -103,7 +143,7 @@ function affixExclusionFields(key,title){
   container.appendChild(line)
  });
  var addTitle='添加排除词条';
- container.appendChild(field(addId,addTitle,['选择词条'].concat(remaining.map(function(row){return row[2]})),
+ container.appendChild(field(addId,addTitle,['选择词条'].concat(remaining.map(tAffixName)),
   addTitle,[''].concat(remaining.map(function(row){return row[0]})),{
    value:'',disabled:!remaining.length,change:function(family){if(family){selected[family]=1;refresh(key+'-'+family)}}
   }));
@@ -126,8 +166,20 @@ var affixEffects={
  careless:['回合开始时，随机丢掉{n}张卡牌',[1]],
  anxiety:['无法在安全区休息',[]]
 };
+var affixEffectsTW={
+ tyrant:['在精英區域和BOSS區域中，怪物的攻擊力和HP增加{n}%',[10,20,30,40]],
+ elite:['新增{n}個精英區域',[2,4,6,8]],
+ disease:['最大HP減少{n}%',[20,30,40,50]],
+ loss:['在戰鬥中獲得的信用點數減少{n}%',[40,50,60,70]],
+ decay:['從第2回合起，回合開始時HP減少{n}%',[3,4,5]],
+ rage:['怪物每3回合獲得{n}士氣',[1,2]],
+ armor:['怪物每3回合獲得{n}不屈',[1,2]],
+ revenge:['每當怪物死亡時，其他怪物獲得士氣{n}',[1,2]],
+ careless:['每回合開始時，隨機丟棄{n}張卡牌',[1]],
+ anxiety:['在安全區域無法休息',[]]
+};
 function affixLevelDescription(family,level){
- var effect=affixEffects[family];
+ var effect=(isTw()?affixEffectsTW:affixEffects)[family];
  return effect?effect[0].replace('{n}',effect[1][level-1]):''
 }
 function destinyPriorityField(){
@@ -138,17 +190,17 @@ function destinyPriorityField(){
  wrap.appendChild(label);wrap.appendChild(button);return wrap
 }
 function renderRoute(){clear($('route-fields'));clear($('codex-fields'));var zero=active===1,map=boot.maps[Number(values.c40)-1];document.querySelectorAll('[data-mode]').forEach(function(b){b.setAttribute('aria-pressed',String(Number(b.dataset.mode)===active))});
- if(!zero){$('route-fields').appendChild(seasonAttributeRow(seasonAttribute().name));$('route-fields').appendChild(field('season-difficulty','赛季难度',['当前（默认）','难度 I','难度 II','难度 III','难度 IV','难度 V','难度 VI','难度 VII','难度 VIII','难度 IX','难度 X','难度 XI'],null,[-1,0,1,2,3,4,5,6,7,8,9,10]));
+ if(!zero){$('route-fields').appendChild(seasonAttributeRow(tName(seasonAttribute().name)));$('route-fields').appendChild(field('season-difficulty','赛季难度',['当前（默认）','难度 I','难度 II','难度 III','难度 IV','难度 V','难度 VI','难度 VII','难度 VIII','难度 IX','难度 X','难度 XI'],null,[-1,0,1,2,3,4,5,6,7,8,9,10]));
  }
  else{
   var target=Number(values.c40),slots=['法典 01','法典 02','法典 03','沿用当前槽位'];
-  var mapSelector=field('c40','目标地图',specs[39].options.slice(1,boot.maps.length+1),null,boot.maps.map(function(_,i){return i+1}));
+  var mapSelector=field('c40','目标地图',specs[39].options.slice(1,boot.maps.length+1).map(tName),null,boot.maps.map(function(_,i){return i+1}));
   var route=$('route-fields'),codex=$('codex-fields');
   route.appendChild(mapSelector);
   if(!target)$('c40').textContent='使用槽内地图';
-  if(target===10){$('c40').textContent='沿用上次地图（旧设置）';route.appendChild(field('remembered-map-element','赛季属性',['沿用上次属性'].concat(boot.elements),null,[-1].concat(boot.elements.map(function(_,i){return i}))))}
-  else if(map&&!map.season)route.appendChild(field('c42','赛季属性'));
-  else route.appendChild(seasonAttributeRow(seasonAttribute().name));
+  if(target===10){$('c40').textContent='沿用上次地图（旧设置）';route.appendChild(field('remembered-map-element','赛季属性',['沿用上次属性'].concat(boot.elements.map(tName)),null,[-1].concat(boot.elements.map(function(_,i){return i}))))}
+  else if(map&&!map.season)route.appendChild(field('c42','赛季属性',specs[41].options.map(tName)));
+  else route.appendChild(seasonAttributeRow(tName(seasonAttribute().name)));
   route.appendChild(field('c23','法典槽位',slots));
   var onlyLabel=document.createElement('label'),onlyInput=document.createElement('input'),onlyText=document.createElement('span');
   onlyLabel.className='check';onlyInput.type='checkbox';onlyInput.id='existing-codex-only';onlyInput.checked=!target;onlyText.textContent='仅使用已有法典';
@@ -161,7 +213,7 @@ function renderRoute(){clear($('route-fields'));clear($('codex-fields'));var zer
   onlyLabel.appendChild(onlyInput);onlyLabel.appendChild(onlyText);codex.appendChild(onlyLabel);
   if(target){
    var godLabel=document.createElement('label'),godInput=document.createElement('input'),godText=document.createElement('span');godLabel.className='check';godInput.type='checkbox';godInput.id='allow-god-codex';godInput.checked=runOptions.allowGodCodex===true;
-   godInput.addEventListener('change',function(){runOptions.allowGodCodex=this.checked;markChanged()});godText.textContent='只选神之介入（无 PT，无法获取存储数据）';godLabel.appendChild(godInput);godLabel.appendChild(godText);codex.appendChild(godLabel);codex.appendChild(field('c43','合成货币'));
+   godInput.addEventListener('change',function(){runOptions.allowGodCodex=this.checked;markChanged()});godText.textContent='只选神之介入（无 PT，无法获取存储数据）';godLabel.appendChild(godInput);godLabel.appendChild(godText);codex.appendChild(godLabel);codex.appendChild(field('c43','合成货币',specs[42].options.map(tName)));
   }
  }
  var openingChoices=['按原策略','固定第一项','只刷移除两张'],openingValues=['auto','first','remove-two'];
@@ -180,7 +232,7 @@ function renderRoute(){clear($('route-fields'));clear($('codex-fields'));var zer
   affixExclusionFields('codexAffixExclusions','法典排除词条'):
   affixExclusionFields('seasonAffixExclusions','赛季排除词条'));
  updateSummary()}
-function updateSummary(){var destiny=$('destiny-order');if(destiny)updateDestinySummary(destiny);var text=active===0?'赛季 · '+(seasonOptions.useCurrentDifficulty?'当前难度':'难度 '+(Number(values.c23)+1)):'卡厄思 · '+(Number(values.c40)===0?(Number(values.c23)===3?'当前槽位':'法典 0'+(Number(values.c23)+1)):specs[39].options[Number(values.c40)]);$('summary').textContent=text;markChanged()}
+function updateSummary(){var destiny=$('destiny-order');if(destiny)updateDestinySummary(destiny);var text=active===0?'赛季 · '+(seasonOptions.useCurrentDifficulty?'当前难度':'难度 '+(Number(values.c23)+1)):'卡厄思 · '+(Number(values.c40)===0?(Number(values.c23)===3?'当前槽位':'法典 0'+(Number(values.c23)+1)):tName(specs[39].options[Number(values.c40)]));$('summary').textContent=text;markChanged()}
 // Standalone tasks are desktop-only. Keep both chapter drafts in their DS1 slots.
 var entryTask='farm',selectTask=function(){};
 function drawEntry(task,locked){
@@ -231,7 +283,7 @@ function visibleDestinyOrder(available){
 }
 function updateDestinySummary(button){
  var order=visibleDestinyOrder(availableDestinies());
- button.textContent=order.length?order.join(' → '):('按原规则自动选');
+ button.textContent=order.length?order.map(tDestinyName).join(' → '):('按原规则自动选');
  button.title=button.textContent
 }
 function routeOrderButton(){return editingDestiny?$('destiny-order'):editingRouteStage?$('s3-stage-route-order'):editingRouteSeason===null?routeButton:$('season-route-order')}
@@ -336,15 +388,15 @@ function renderRouteOrder(){
  $('route-priority-title').textContent='选择顺序';
  $('route-auto').textContent='恢复自动';$('route-auto').disabled=!order.length;
  function showEffect(el,id){
-  var row=boot.openingDestinies[id],detail=document.createElement('small');
-  detail.className='destiny-effect';detail.textContent=row.effectCN;
+  var detail=document.createElement('small');
+  detail.className='destiny-effect';detail.textContent=tDestinyEffect(id);
   el.appendChild(detail)
  }
  keys.forEach(function(id){
   var button=document.createElement('button'),selected=order.includes(id);
   button.type='button';button.className='equipment-option';button.dataset.routeOption=String(id);
   button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));
-  button.textContent=(selected?'☑  ':'☐  ')+id;showEffect(button,id);
+  button.textContent=(selected?'☑  ':'☐  ')+tDestinyName(id);showEffect(button,id);
   button.addEventListener('click',function(){var next=order.slice(),index=next.indexOf(id);if(index<0)next.push(id);else next.splice(index,1);saveDestinyOrder(next)});
   $('route-available').appendChild(button)
  });
@@ -354,7 +406,7 @@ function renderRouteOrder(){
   $('route-priority').appendChild(empty)
  }
  order.forEach(function(id,index){
-  var row=document.createElement('div'),label=document.createElement('span'),name=id;
+  var row=document.createElement('div'),label=document.createElement('span'),name=tDestinyName(id);
   row.className='equipment-order';row.dataset.routeChosen=String(id);
   label.textContent=(index+1)+'. '+name;showEffect(label,id);row.appendChild(label);
   var actions=[['↑','上移',-1],['↓','下移',1],['×','移除',0]];
@@ -413,13 +465,13 @@ function openingSummary(){
  var names=values.c3?[primaryNeutralCard()].concat(neutralRows().map(function(row){return row.name})):[];
  var name=names.find(function(n){return boot.neutralCardMetadata?.[n]?.openingElements?.includes(element)});
  var prefix=attr.inherited?'按预设估计，进图后以实际法典为准。':'';
- return prefix+(name?'开局刷「'+name+'」，未出则重开。':'当前开局卡池没有可刷目标，不会为中立卡重开。')
+ return prefix+(name?'开局刷「'+tName(name)+'」，未出则重开。':'当前开局卡池没有可刷目标，不会为中立卡重开。')
 }
 function neutralCardLabel(name,label){
  var card=boot.neutralCardMetadata?.[name.trim()];
  if(!card)return label;
- var rarities={common:'普通',rare:'稀有',legend:'传说',unique:'唯一'};
- var rarity=card.rarity==='event'?['事件专属',rarities[card.gameRarity],card.maps?.length===1?card.maps[0]:'多地图'].filter(Boolean).join(' · '):rarities[card.rarity];
+ var rarities=isTw()?{common:'普通',rare:'稀有',legend:'傳說',unique:'唯一'}:{common:'普通',rare:'稀有',legend:'传说',unique:'唯一'};
+ var rarity=card.rarity==='event'?[isTw()?'事件專屬':'事件专属',rarities[card.gameRarity],card.maps?.length===1?tName(card.maps[0]):(isTw()?'多地圖':'多地图')].filter(Boolean).join(' · '):rarities[card.rarity];
  return rarity?label+'（'+rarity+'）':label
 }
 function renderNeutralGoals(){
@@ -619,7 +671,7 @@ function renderPowers(){
  clear($('season-fields'));clear($('season-rows'));clear($('season-strategy'));
  var rule=boot.seasonRegistry[attribute.season];
  $('season-strategy').closest('.panel').hidden=!rule&&![1,2].includes(attribute.element);
- $('season-fields').appendChild(seasonAttributeRow(attribute.inherited?boot.elements[rule.element]+'（预设）':attribute.name));
+ $('season-fields').appendChild(seasonAttributeRow(attribute.inherited?tName(boot.elements[rule.element])+'（预设）':tName(attribute.name)));
  $('season-strategy-title').textContent=rule?'S'+attribute.season+' 专属策略':[1,2].includes(attribute.element)?'S'+attribute.element+' 路线策略':'赛季策略';
  if(!rule){
   rememberSeasonTargets();values.c17=false;values.c20=false;
@@ -635,7 +687,7 @@ function renderPowers(){
  $('season-strategy').appendChild(s3?s3CustomPolicy(seasonRoute):seasonRoute);
  if(attribute.season===5){
   var bosses=rule.finalBosses,bossIds=Object.keys(bosses);
-  var labels=['自动选择'].concat(bossIds.map(function(id){return bosses[id][0]}));
+  var labels=['自动选择'].concat(bossIds.map(function(id){return tBossLabel(rule,id)}));
   $('season-strategy').appendChild(field('s5-final-boss','首领选择',labels,null,['auto'].concat(bossIds),{
    value:seasonOptions.s5Boss||'auto',change:function(value){seasonOptions.s5Boss=value}
   }));
@@ -653,7 +705,7 @@ function renderPowers(){
     var hint=document.createElement('p');hint.textContent='选好面具后可设置刻印。';panel.appendChild(hint)
    }
    fields.forEach(function(f){
-    var items=rule.catalog[f[2]];
+    var items=s3CatalogList(rule,f[2]);
     var column=document.createElement('div');column.className='s3-target-slot';
     column.appendChild(field(f[0],f[1],items.map(function(i){return i[1]}),f[1],items.map(function(i){return i[0]})));
     if(f[2]==='mask'&&!values.c20){row.appendChild(column);return}
@@ -668,13 +720,13 @@ function renderPowers(){
   var named=seasonOptions.desireCards,attributes=seasonOptions.desireTypes;
   var eligible=Object.keys(cards).filter(function(name){return !attributes.length||attributes.indexOf(cards[name])>=0});
   function toggle(list,value){return list.indexOf(value)>=0?list.filter(function(v){return v!==value}):list.concat(value)}
-  var typeHint=named.length?'随卡牌 · '+cards[named[0]]:'不指定';
-  rows.appendChild(field('desire-type','欲望属性',types,null,types,{value:attributes,empty:typeHint,change:function(type){
+  var typeHint=named.length?'随卡牌 · '+tName(cards[named[0]]):'不指定';
+  rows.appendChild(field('desire-type','欲望属性',types.map(tName),null,types,{value:attributes,empty:typeHint,change:function(type){
    seasonOptions.desireTypes=toggle(attributes,type);
    seasonOptions.desireCards=named.filter(function(name){return seasonOptions.desireTypes.indexOf(cards[name])>=0});
    if(seasonOptions.desireCards.length!==1)delete seasonOptions.desireInheritance
   }}));
-  rows.appendChild(field('desire-card','欲望卡名称',['任意卡牌'].concat(eligible),null,[''].concat(eligible),{value:named[0]||'',change:function(name){
+  rows.appendChild(field('desire-card','欲望卡名称',['任意卡牌'].concat(eligible.map(tName)),null,[''].concat(eligible),{value:named[0]||'',change:function(name){
    seasonOptions.desireCards=name?[name]:[];
    if(seasonOptions.desireCards.length!==1)delete seasonOptions.desireInheritance
   }}));
@@ -693,7 +745,7 @@ function renderPowers(){
     firstText.textContent='先拿指定欲望卡';firstLabel.appendChild(first);firstLabel.appendChild(firstText);rows.appendChild(firstLabel);
     first.addEventListener('change',function(){seasonOptions.desireBaseFirst=first.checked;markChanged()});
     seasonOptions.desireInheritance.forEach(function(value,index){
-     rows.appendChild(field('desire-donor-'+index,'继承属性 '+(index+1),types,null,types,{value:value,change:function(kind){
+     rows.appendChild(field('desire-donor-'+index,'继承属性 '+(index+1),types.map(tName),null,types,{value:value,change:function(kind){
       seasonOptions.desireInheritance[index]=kind
      }}))
     })
@@ -703,10 +755,10 @@ function renderPowers(){
   var indices=rule.indices.filter(function(i){
    return (rule.legacyOnly||[]).indexOf(i)===-1&&typeof specs[20].options[i]==='string'
   });
-  var labels=indices.map(function(i){return specs[20].options[i].replace('记忆:效果依照预设构筑','').replace(':','：')});
+  var labels=indices.map(function(i){return tMemoryLabel(specs[20].options[i])});
   if(values.c20&&indices.indexOf(seasonOptions.memory)===-1){
    indices.push(seasonOptions.memory);
-   labels.push(specs[20].options[seasonOptions.memory]||'已保存的旧版记忆（编号 '+seasonOptions.memory+'）')
+   labels.push(specs[20].options[seasonOptions.memory]?tMemoryLabel(specs[20].options[seasonOptions.memory]):'已保存的旧版记忆（编号 '+seasonOptions.memory+'）')
   }
   $('season-rows').appendChild(field('memory-target','卡牌记忆',['任意记忆'].concat(labels),null,[-1].concat(indices),{
    value:values.c20?seasonOptions.memory:-1,change:function(index){
@@ -718,9 +770,10 @@ function renderPowers(){
  }
  updateRows()
 }
-var editingEquipment=null,equipmentFilter='神话';
+var editingEquipment=null,equipmentFilter='神话',equipmentQuery='';
 function equipmentCatalog(slot){return specs[equipmentFields[slot].index].equipment}
-function equipmentName(slot,id){return equipmentCatalog(slot).items.find(function(item){return item.id===id}).name}
+function equipmentRawName(slot,id){return equipmentCatalog(slot).items.find(function(item){return item.id===id}).name}
+function equipmentName(slot,id){return tName(equipmentRawName(slot,id))}
 function refreshEquipmentSummaries(){Object.keys(equipmentFields).forEach(function(slot){var button=$(equipmentFields[slot].target),names=equipmentChoices[slot].map(function(id){return equipmentName(slot,id)});button.textContent=names.length?names.join(' → '):'选择装备';button.title=names.join(' → ')})}
 function saveEquipment(){
  var spec=equipmentFields[editingEquipment],catalog=equipmentCatalog(editingEquipment),chosen=equipmentChoices[editingEquipment];
@@ -729,31 +782,42 @@ function saveEquipment(){
  refreshEquipmentSummaries();updateRows();renderEquipment()
 }
 function openEquipment(slot){
- closePicker();editingEquipment=slot;var catalog=equipmentCatalog(slot),chosen=equipmentChoices[slot];
+ closePicker();editingEquipment=slot;equipmentQuery='';
+ var search=$('equipment-search');if(search){search.value='';search.placeholder=isTw()?'搜尋裝備（支援繁/簡名稱）':'搜索装备（支持繁/简名称）'}
+ var catalog=equipmentCatalog(slot),chosen=equipmentChoices[slot];
  equipmentFilter=chosen.length?catalog.items.find(function(item){return item.id===chosen[0]}).rarity:'神话';
  if(!catalog.items.some(function(item){return item.rarity===equipmentFilter}))equipmentFilter=catalog.items[0].rarity;
- $('equipment-title').textContent='选择'+equipmentFields[slot].title;$('equipment-editor').hidden=false;renderEquipment();$('equipment-close').focus()
+ $('equipment-title').textContent='选择'+tName(equipmentFields[slot].title);$('equipment-editor').hidden=false;renderEquipment();$('equipment-close').focus()
 }
 function closeEquipment(){if($('equipment-editor').hidden)return;var slot=editingEquipment;$('equipment-editor').hidden=true;editingEquipment=null;if(slot)$(equipmentFields[slot].target).focus()}
 function renderEquipment(){
  var slot=editingEquipment,catalog=equipmentCatalog(slot),chosen=equipmentChoices[slot];clear($('equipment-filters'));clear($('equipment-available'));clear($('equipment-priority'));
+ var query=equipmentQuery.trim().toLowerCase();
  ['神话','传说','稀有','待采集核对'].forEach(function(rarity){
   if(!catalog.items.some(function(item){return item.rarity===rarity}))return;
-  var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=rarity;button.dataset.rarity=rarity;button.setAttribute('aria-pressed',String(equipmentFilter===rarity));button.addEventListener('click',function(){if(editingEquipment!==slot)return;equipmentFilter=rarity;renderEquipment()});$('equipment-filters').appendChild(button)
+  var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=tName(rarity);button.dataset.rarity=rarity;button.setAttribute('aria-pressed',String(!query&&equipmentFilter===rarity));button.addEventListener('click',function(){if(editingEquipment!==slot)return;equipmentFilter=rarity;if(equipmentQuery){equipmentQuery='';if($('equipment-search'))$('equipment-search').value=''}renderEquipment()});$('equipment-filters').appendChild(button)
  });
  $('equipment-count').textContent='已选 '+chosen.length+' / 3';$('equipment-limit').textContent=chosen.length===3?'已达上限，可先移除再选择':'';
- catalog.items.filter(function(item){return item.rarity===equipmentFilter}).forEach(function(item){
-  var button=document.createElement('button'),selected=chosen.indexOf(item.id)!==-1;button.type='button';button.className='equipment-option';button.dataset.equipmentId=item.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+item.name;button.disabled=!selected&&chosen.length>=3;
+ var visibleItems=catalog.items.filter(function(item){
+  if(!query)return item.rarity===equipmentFilter;
+  var display=tName(item.name).toLowerCase(),raw=item.name.toLowerCase();
+  return display.indexOf(query)!==-1||raw.indexOf(query)!==-1
+ });
+ visibleItems.forEach(function(item){
+  var label=tName(item.name);
+  var button=document.createElement('button'),selected=chosen.indexOf(item.id)!==-1;button.type='button';button.className='equipment-option';button.dataset.equipmentId=item.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+label+(query?' · '+tName(item.rarity):'');button.disabled=!selected&&chosen.length>=3;
   button.addEventListener('click',function(){if(editingEquipment!==slot)return;var index=chosen.indexOf(item.id);if(index!==-1)chosen.splice(index,1);else if(chosen.length<3)chosen.push(item.id);else return;saveEquipment()});$('equipment-available').appendChild(button)
  });
+ if(!visibleItems.length){var none=document.createElement('p');none.textContent='未找到匹配的装备';$('equipment-available').appendChild(none)}
  if(!chosen.length){var empty=document.createElement('p');empty.textContent='尚未选择装备';$('equipment-priority').appendChild(empty)}
  chosen.forEach(function(id,index){
   var row=document.createElement('div');row.className='equipment-order';row.dataset.chosenId=id;var label=document.createElement('span');label.textContent=(index+1)+'. '+equipmentName(slot,id);row.appendChild(label);
   [['↑','上移',-1],['↓','下移',1],['×','移除',0]].forEach(function(action){var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=action[0];button.dataset.move=String(action[2]);button.setAttribute('aria-label',equipmentName(slot,id)+action[1]);button.disabled=action[2]===-1&&index===0||action[2]===1&&index===chosen.length-1;button.addEventListener('click',function(){if(editingEquipment!==slot)return;if(action[2]===0)chosen.splice(index,1);else{chosen.splice(index,1);chosen.splice(index+action[2],0,id)}saveEquipment()});row.appendChild(button)});$('equipment-priority').appendChild(row)
  })
 }
+if($('equipment-search'))$('equipment-search').addEventListener('input',function(){equipmentQuery=this.value;if(editingEquipment)renderEquipment()});
 $('equipment-close').addEventListener('click',closeEquipment);
-$('equipment-editor').addEventListener('keydown',function(event){if(event.key==='Escape'){event.preventDefault();closeEquipment()}else if(event.key==='Tab'){var buttons=Array.from(this.querySelectorAll('button:not(:disabled)')),index=buttons.indexOf(document.activeElement);event.preventDefault();buttons[(index+(event.shiftKey?-1:1)+buttons.length)%buttons.length].focus()}});
+$('equipment-editor').addEventListener('keydown',function(event){if(event.key==='Escape'){event.preventDefault();closeEquipment()}else if(event.key==='Tab'){var buttons=Array.from(this.querySelectorAll('button:not(:disabled),input:not(:disabled)')),index=buttons.indexOf(document.activeElement);event.preventDefault();buttons[(index+(event.shiftKey?-1:1)+buttons.length)%buttons.length].focus()}});
 refreshEquipmentSummaries();
 
 function eventOutcomeText(line){
@@ -764,7 +828,7 @@ function eventOutcomeText(line){
  if(/；opt[0-9]+=/.test(line)&&/重新闪光/.test(text))text+='（具体类别待核实）';
  return text
 }
-function eventEquipmentName(name){return (eventCatalog.equipmentLabels||{})[name]||name}
+function eventEquipmentName(name){return tName((eventCatalog.equipmentLabels||{})[name]||name)}
 function eventOptionDetails(option){
  var lines=option.outcomes.map(eventOutcomeText);
  if((option.equipmentNames||[]).length)lines.push('装备线路：'+option.equipmentNames.map(eventEquipmentName).join('、')+'（可能包含后续分支）');
@@ -805,12 +869,12 @@ function renderEvents(){
  if(categories.indexOf(eventCategory)<0)eventCategory='全部分类';
  var roots=candidates.filter(function(e){return eventCategory==='全部分类'||(eventCategory==='特定装备事件'?hasEquipment(e):e.category===eventCategory)});
  if(!eventRoot||!roots.some(function(e){return e.id===eventRoot}))eventRoot=roots.length?roots[0].id:null;
- $('event-fields').appendChild(field('event-category','分类',categories,'选择事件分类',categories));
+ $('event-fields').appendChild(field('event-category','分类',categories.map(tEventCategory),'选择事件分类',categories));
  if(!roots.length){$('event-note').textContent='暂无可选事件';clear($('event-available'));clear($('event-priority'));$('event-auto').disabled=true;return}
- $('event-fields').appendChild(field('event-name','事件',roots.map(function(e){return (e.displayName||e.name)+(e.map==='系统与共享事件'?'':' · '+e.map)+(eventCategory==='特定装备事件'?' · '+e.equipmentNames.map(eventEquipmentName).join(' / '):'')}),'选择起始事件',roots.map(function(e){return e.id})));
+ $('event-fields').appendChild(field('event-name','事件',roots.map(function(e){return tEventTitle(e)+(e.map==='系统与共享事件'?'':' · '+tName(e.map))+(eventCategory==='特定装备事件'?' · '+e.equipmentNames.map(eventEquipmentName).join(' / '):'')}),'选择起始事件',roots.map(function(e){return e.id})));
  var root=roots.find(function(e){return e.id===eventRoot});
  if(!eventEntry||!root.stages.some(function(e){return e.id===eventEntry}))eventEntry=root.stages[0].id;
- if(root.stages.length>1){var stage=field('event-stage','阶段',root.stages.map(function(e){return e.label}),'选择事件阶段',root.stages.map(function(e){return e.id}));stage.classList.add('wide');$('event-fields').appendChild(stage)}
+ if(root.stages.length>1){var stage=field('event-stage','阶段',root.stages.map(tEventStageLabel),'选择事件阶段',root.stages.map(function(e){return e.id}));stage.classList.add('wide');$('event-fields').appendChild(stage)}
  var entry=eventCatalog.events.find(function(e){return e.id===eventEntry}),chosen=eventPreferences[eventEntry]||[];
  var coverage=boot.eventCoverage,
      status=coverage&&coverage[entry.id],note;
@@ -821,13 +885,13 @@ function renderEvents(){
  $('event-note').textContent=(route?'':'地图未确定，显示全部事件。')+note+'各阶段独立排序；未出现或不可选时依次尝试，其余自动选择。';
  clear($('event-available'));clear($('event-priority'));$('event-auto').disabled=!chosen.length;
  entry.options.forEach(function(option){
-  var button=document.createElement('button'),selected=chosen.indexOf(option.id)!==-1;
-  button.type='button';button.className='equipment-option';button.dataset.eventOption=option.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+option.text;
+  var button=document.createElement('button'),selected=chosen.indexOf(option.id)!==-1,optText=tEventOptionText(option);
+  button.type='button';button.className='equipment-option';button.dataset.eventOption=option.id;button.setAttribute('role','checkbox');button.setAttribute('aria-checked',String(selected));button.textContent=(selected?'☑  ':'☐  ')+optText;
   button.addEventListener('click',function(){var next=chosen.slice(),index=next.indexOf(option.id);if(index<0)next.push(option.id);else next.splice(index,1);saveEvent(next)});$('event-available').appendChild(button)
  });
- if(!chosen.length){var empty=document.createElement('p');empty.textContent='自动选择：目标装备优先，其次按奖励优先级。';$('event-priority').appendChild(empty);if(eventCategory==='特定装备事件')entry.options.forEach(function(o){if(!(o.equipmentNames||[]).length)return;var detail=document.createElement('p');detail.textContent=o.text+' → '+o.equipmentNames.map(eventEquipmentName).join('、');$('event-priority').appendChild(detail)})}
- chosen.forEach(function(id,index){var option=entry.options.find(function(o){return o.id===id}),row=document.createElement('div'),label=document.createElement('span');row.className='equipment-order event-choice';row.dataset.eventChosen=id;label.textContent=(index+1)+'. '+option.text;row.appendChild(label);
-  [['↑','上移',-1],['↓','下移',1],['×','移除',0]].forEach(function(action){var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=action[0];button.dataset.move=String(action[2]);button.setAttribute('aria-label',option.text+action[1]);button.disabled=action[2]===-1&&index===0||action[2]===1&&index===chosen.length-1;button.addEventListener('click',function(){var next=chosen.slice();next.splice(index,1);if(action[2])next.splice(index+action[2],0,id);saveEvent(next)});row.appendChild(button)});var detail=document.createElement('p');detail.className='event-outcomes';detail.textContent=eventOptionDetails(option);row.appendChild(detail);$('event-priority').appendChild(row)
+ if(!chosen.length){var empty=document.createElement('p');empty.textContent='自动选择：目标装备优先，其次按奖励优先级。';$('event-priority').appendChild(empty);if(eventCategory==='特定装备事件')entry.options.forEach(function(o){if(!(o.equipmentNames||[]).length)return;var detail=document.createElement('p');detail.textContent=tEventOptionText(o)+' → '+o.equipmentNames.map(eventEquipmentName).join('、');$('event-priority').appendChild(detail)})}
+ chosen.forEach(function(id,index){var option=entry.options.find(function(o){return o.id===id}),row=document.createElement('div'),label=document.createElement('span'),optText=tEventOptionText(option);row.className='equipment-order event-choice';row.dataset.eventChosen=id;label.textContent=(index+1)+'. '+optText;row.appendChild(label);
+  [['↑','上移',-1],['↓','下移',1],['×','移除',0]].forEach(function(action){var button=document.createElement('button');button.type='button';button.className='btn';button.textContent=action[0];button.dataset.move=String(action[2]);button.setAttribute('aria-label',optText+action[1]);button.disabled=action[2]===-1&&index===0||action[2]===1&&index===chosen.length-1;button.addEventListener('click',function(){var next=chosen.slice();next.splice(index,1);if(action[2])next.splice(index+action[2],0,id);saveEvent(next)});row.appendChild(button)});var detail=document.createElement('p');detail.className='event-outcomes';detail.textContent=eventOptionDetails(option);row.appendChild(detail);$('event-priority').appendChild(row)
  })
 }
 function saveEvent(chosen){if(chosen.length)eventPreferences[eventEntry]=chosen;else delete eventPreferences[eventEntry];markChanged();renderEvents()}
@@ -930,7 +994,7 @@ function renderGoalSummary(){
  function markNames(marks,catalog){
   var counts=new Map();
   marks.forEach(function(name){if(name)counts.set(name,(counts.get(name)||0)+1)});
-  return Array.from(counts,function(pair){return (catalog?(catalog.find(function(i){return i[0]===pair[0]})||[null,pair[0]])[1]:pair[0])+(pair[1]>1?' ×'+pair[1]:'')}).join(' / ')
+  return Array.from(counts,function(pair){return (catalog?(catalog.find(function(i){return i[0]===pair[0]})||[null,tName(pair[0])])[1]:tName(pair[0]))+(pair[1]>1?' ×'+pair[1]:'')}).join(' / ')
  }
  function add(required,label){var li=document.createElement('li'),tag=document.createElement('span'),text=document.createElement('b');tag.textContent=required?'必须达成':'优先获取';text.textContent=label;li.appendChild(tag);li.appendChild(text);list.appendChild(li)}
  function addS3Marks(key,label,catalog){
@@ -941,24 +1005,25 @@ function renderGoalSummary(){
  }
  Object.keys(equipmentFields).forEach(function(slot){var f=equipmentFields[slot];if(values[f.enable]&&equipmentChoices[slot].length)add(Number(values[f.required])===1,equippedNames(slot))});
  if(values.c3){
-  add(Number(values.c4)===1,primaryNeutralCard()+' × '+(Number(values.c6)+1));
-  neutralRows().forEach(function(row){add(row.required,row.name+' × '+row.count)})
+  add(Number(values.c4)===1,tName(primaryNeutralCard())+' × '+(Number(values.c6)+1));
+  neutralRows().forEach(function(row){add(row.required,tName(row.name)+' × '+row.count)})
  }
  if(rule.targets.indexOf('engraving')>=0&&values.c17)addS3Marks('gear','装备刻印：');
  if(rule.targets.indexOf('mask')>=0){
   if(values.c20&&s3.mask){
-   add(seasonOptions.maskStrict,(rule.catalog.mask.find(function(i){return i[0]===s3.mask})||[null,s3.mask])[1]);
-   addS3Marks('marks','面具刻印：',rule.catalog.marks)
+   var maskList=s3CatalogList(rule,'mask'),marksList=s3CatalogList(rule,'marks');
+   add(seasonOptions.maskStrict,(maskList.find(function(i){return i[0]===s3.mask})||[null,tName(s3.mask)])[1]);
+   addS3Marks('marks','面具刻印：',marksList)
   }else if(!s3.mask&&s3.marks.some(Boolean)){
    var draft=document.createElement('li');draft.textContent='未选择面具，已保存的刻印暂未生效';list.appendChild(draft)
   }
  }
- if(rule.targets.indexOf('memory')>=0&&values.c20)add(Number(values.c19)===1,specs[20].options[Number(values.c21)].replace('记忆:效果依照预设构筑','').replace('，兼容旧设置',''));
+ if(rule.targets.indexOf('memory')>=0&&values.c20)add(Number(values.c19)===1,tMemoryLabel(specs[20].options[Number(values.c21)]));
  if(rule.targets.indexOf('desire')>=0){
   var base=seasonOptions.desireCards[0];
-  if(base&&seasonOptions.desireInheritance)add(false,base+' · '+markNames([rule.catalog.cards[base]].concat(seasonOptions.desireInheritance)));
-  else if(base)add(false,'欲望卡 · '+base);
-  else if(seasonOptions.desireTypes.length)add(false,'欲望卡 · 仅筛属性 · '+seasonOptions.desireTypes.join('／'));
+  if(base&&seasonOptions.desireInheritance)add(false,tName(base)+' · '+markNames([rule.catalog.cards[base]].concat(seasonOptions.desireInheritance)));
+  else if(base)add(false,'欲望卡 · '+tName(base));
+  else if(seasonOptions.desireTypes.length)add(false,'欲望卡 · 仅筛属性 · '+seasonOptions.desireTypes.map(tName).join('／'));
   else {var unset=document.createElement('li');unset.textContent='欲望卡 · 不指定';list.appendChild(unset)}
  }
  if(!list.children.length){var empty=document.createElement('li');empty.textContent='未启用刷取目标';list.appendChild(empty)}
@@ -1048,6 +1113,32 @@ renderRoute();renderPowers();updateRows();
 showPage('start');
 lastSaved=JSON.stringify(settingsSnapshot());renderGoalSummary();
 autoSaveReady=true;
+window.addEventListener('message',function(event){
+ if(event.origin!==window.location.origin||event.source!==window.parent)return;
+ if(event.data&&event.data.type==='sugar-locale-changed'&&(event.data.locale==='zh-CN'||event.data.locale==='zh-TW')){
+  var nextLocale=event.data.locale;
+  if(nextLocale===currentLocale)return;
+  var wasClean=JSON.stringify(settingsSnapshot())===lastSaved;
+  currentLocale=nextLocale;
+  runOptions.recognitionLocale=nextLocale;
+  document.documentElement.lang=nextLocale;
+  if(wasClean)lastSaved=JSON.stringify(settingsSnapshot());
+  closePicker();
+  var prevReady=autoSaveReady;autoSaveReady=false;
+  renderRoute();renderPowers();
+  if(neutralGoalPanel)renderNeutralGoals();
+  refreshEquipmentSummaries();
+  if(!$('equipment-editor').hidden&&editingEquipment){
+   var search=$('equipment-search');if(search)search.placeholder=isTw()?'搜尋裝備（支援繁/簡名稱）':'搜索装备（支持繁/简名称）';
+   $('equipment-title').textContent='选择'+tName(equipmentFields[editingEquipment].title);
+   renderEquipment();
+  }
+  if(!$('route-editor').hidden)renderRouteOrder();
+  renderEvents();
+  renderGoalSummary();
+  autoSaveReady=prevReady;
+ }
+});
 window.flushSugarSettings=flushAutoSave;
 window.hasPendingSugarSettings=()=>!!saveInFlight||JSON.stringify(settingsSnapshot())!==lastSaved;
 if(window.parent!==window&&window.parent.bindBattleEntry){

@@ -33,18 +33,24 @@
           <button type="button" data-page="resources" title="设置"><svg class="icon" aria-hidden="true" viewBox="0 0 16 16"><path d="M2 5.5V4.25A1.25 1.25 0 0 1 3.25 3H6l1.5 1.5h5.25A1.25 1.25 0 0 1 14 5.75v6A1.25 1.25 0 0 1 12.75 13h-9.5A1.25 1.25 0 0 1 2 11.75V5.5Z"/><path d="M5.25 9h5.5"/></svg><span>设置</span></button>
         </nav>
       </div>
-      <div class="top-controls">
-        <div class="connection-capsule" id="connection-capsule" hidden>
-          <i class="connection-light" aria-hidden="true"></i>
-          <span id="connection-label"></span>
-          <span id="mode-pill" hidden>只读验收</span>
-          <span id="disconnect-slot"></span>
+      <div class="top-right">
+        <div class="segmented locale-picker" id="locale-picker" role="radiogroup" aria-label="游戏语言与词条">
+          <label><input type="radio" name="app-locale" value="zh-CN"><span>简中</span></label>
+          <label><input type="radio" name="app-locale" value="zh-TW" checked><span>繁中</span></label>
         </div>
-        <div class="run-controls" role="group" aria-label="运行控制">
-          <button type="button" class="action primary" id="run-start" disabled hidden>开始运行</button>
-          <button type="button" class="action" id="run-pause" disabled hidden>暂停</button>
-          <button type="button" class="action primary" id="run-resume" disabled hidden>继续</button>
-          <button type="button" class="action quiet" id="run-stop" disabled hidden>停止</button>
+        <div class="top-controls">
+          <div class="connection-capsule" id="connection-capsule" hidden>
+            <i class="connection-light" aria-hidden="true"></i>
+            <span id="connection-label"></span>
+            <span id="mode-pill" hidden>只读验收</span>
+            <span id="disconnect-slot"></span>
+          </div>
+          <div class="run-controls" role="group" aria-label="运行控制">
+            <button type="button" class="action primary" id="run-start" disabled hidden>开始运行</button>
+            <button type="button" class="action" id="run-pause" disabled hidden>暂停</button>
+            <button type="button" class="action primary" id="run-resume" disabled hidden>继续</button>
+            <button type="button" class="action quiet" id="run-stop" disabled hidden>停止</button>
+          </div>
         </div>
       </div>
     </header>
@@ -338,6 +344,16 @@
             <div class="resource-row">
               <div class="resource-copy"><h3>本地 OCR</h3><p id="ocr-note" class="field-hint">等待检查本地模型</p></div>
               <span id="ocr-status" class="pill neutral"><i></i>纯视觉模式</span>
+            </div>
+            <div class="resource-row">
+              <div class="resource-copy">
+                <h3 id="locale-title">游戏客户端与词条语言</h3>
+                <p class="field-hint" id="locale-hint">同时切换游戏识别语言，以及界面中的装备、中立卡、地图、词条、事件等游戏用语。</p>
+              </div>
+              <div class="segmented resource-locale-picker" role="radiogroup" aria-labelledby="locale-title" aria-describedby="locale-hint">
+                <label><input type="radio" name="resource-locale" value="zh-CN"><span>国服简中</span></label>
+                <label><input type="radio" name="resource-locale" value="zh-TW" checked><span>国际服繁中</span></label>
+              </div>
             </div>
           </div>
         </section>

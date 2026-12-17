@@ -94,23 +94,19 @@ impl EventOcrCatalog {
         }
         for row in entries.values() {
             if let Some(options) = row["options"].as_array() {
-                out.labels.extend(
-                    options
-                        .iter()
-                        .filter_map(|row| row["text"].as_str())
-                        .map(option_label),
-                );
-                out.labels.extend(
-                    options
-                        .iter()
-                        .filter_map(|option| {
-                            cn_option_variant(option["id"].as_str()?, option["text"].as_str()?)
-                        })
-                        .map(str::to_owned),
-                );
+                for option in options {
+                    for text in option_texts(option) {
+                        out.labels.insert(option_label(text));
+                        if let Some(id) = option["id"].as_str()
+                            && let Some(variant) = cn_option_variant(id, text)
+                        {
+                            out.labels.insert(variant.to_owned());
+                        }
+                    }
+                }
             }
         }
-        let indexed = |binding: &Value| -> Option<_> {
+        let indexed_with = |binding: &Value, field: &str| -> Option<_> {
             let event = binding["event"].as_str()?;
             let entry = *entries.get(event)?;
             let declared = entry["options"].as_array()?;
@@ -119,7 +115,8 @@ impl EventOcrCatalog {
                 .iter()
                 .map(|id| {
                     let exact = declared.iter().find(|row| row["id"] == *id)?;
-                    let name = option_label(exact["text"].as_str()?);
+                    let raw = exact[field].as_str().or_else(|| exact["text"].as_str())?;
+                    let name = option_label(raw);
                     (!name.is_empty()).then_some(name)
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -138,6 +135,18 @@ impl EventOcrCatalog {
                 },
             ))
         };
+        let indexed_variants = |binding: &Value| -> Vec<(Vec<String>, ChoiceBinding)> {
+            let mut list = Vec::new();
+            if let Some(cn) = indexed_with(binding, "text") {
+                list.push(cn);
+            }
+            if let Some(tw) = indexed_with(binding, "textTW")
+                && list.first().is_none_or(|(cn_text, _)| cn_text != &tw.0)
+            {
+                list.push(tw);
+            }
+            list
+        };
         let coverage = &objects.collection_coverage;
         if let Some(records) = coverage["collectionOnly"]["eventOptionFingerprints"].as_object() {
             for record in records
@@ -145,7 +154,7 @@ impl EventOcrCatalog {
                 .filter(|row| uses_locale(row, Some("zh-CN")) || uses_locale(row, Some("zh-TW")))
             {
                 for binding in record["bindings"].as_array().into_iter().flatten() {
-                    if let Some((text, binding)) = indexed(binding) {
+                    for (text, binding) in indexed_variants(binding) {
                         out.collection_only.insert(binding.event.clone());
                         out.blocked.entry(text).or_default().insert(binding.event);
                     }
@@ -153,7 +162,7 @@ impl EventOcrCatalog {
             }
         }
         let mut register = |binding: &Value| {
-            if let Some((text, choice)) = indexed(binding) {
+            for (text, choice) in indexed_variants(binding) {
                 // Folded headings use the order index, not the title lookup.
                 // Keep the same verified aliases available to both paths.
                 for (i, (id, label)) in choice.options.iter().zip(&text).enumerate() {
@@ -222,13 +231,14 @@ impl EventOcrCatalog {
                 .iter()
                 .filter_map(|row| row["id"].as_str())
                 .collect();
-            if let Some((text, choice)) = indexed(&json!({"event": event, "options": ids}))
-                && !out
+            for (text, choice) in indexed_variants(&json!({"event": event, "options": ids})) {
+                if !out
                     .boards
                     .get(&text)
                     .is_some_and(|known| known.contains(&choice))
-            {
-                out.blocked.entry(text).or_default().insert(choice.event);
+                {
+                    out.blocked.entry(text).or_default().insert(choice.event);
+                }
             }
         }
         for (index, row) in objects
@@ -1048,10 +1058,15 @@ fn prefer_context(
     }
 }
 
+fn option_texts(option: &Value) -> impl Iterator<Item = &str> {
+    let cn = option["text"].as_str();
+    let tw = option["textTW"].as_str().filter(|tw| Some(*tw) != cn);
+    cn.into_iter().chain(tw)
+}
+
 fn similar_label(option: &Value, observed: &str) -> bool {
-    option["text"]
-        .as_str()
-        .is_some_and(|expected| single_difference(&option_label(expected), observed).is_some())
+    option_texts(option)
+        .any(|expected| single_difference(&option_label(expected), observed).is_some())
 }
 
 fn single_difference(expected: &str, observed: &str) -> Option<(char, char)> {
@@ -1090,9 +1105,7 @@ fn exit_body(body: &str) -> bool {
 }
 
 fn dialogue_without_body(option: &Value) -> bool {
-    option["text"]
-        .as_str()
-        .is_some_and(|label| exit_label(&option_label(label)))
+    option_texts(option).any(|label| exit_label(&option_label(label)))
         || option["outcomes"].as_array().is_some_and(Vec::is_empty)
             && option["conditions"].as_array().is_some_and(|conditions| {
                 conditions
@@ -1226,9 +1239,7 @@ fn messenger_binding(catalog: &Events, labels: &[String]) -> Option<ChoiceBindin
         .iter()
         .map(|label| {
             let mut exact = choices.iter().filter(|option| {
-                option["text"]
-                    .as_str()
-                    .is_some_and(|text| option_label(text) == *label)
+                option_texts(option).any(|text| option_label(text) == *label)
             });
             let id = exact.next()?["id"].as_str()?;
             exact.next().is_none().then(|| id.to_owned())
@@ -1302,7 +1313,7 @@ fn cn_option_variant(id: &str, label: &str) -> Option<&'static str> {
 }
 
 fn option_label_matches(option: &Value, observed: &str) -> bool {
-    option["text"].as_str().is_some_and(|expected| {
+    option_texts(option).any(|expected| {
         option_label(expected) == observed
             || option["id"]
                 .as_str()
@@ -1339,9 +1350,7 @@ fn gallery_appraisal_choice(
             options.len() == 3
                 && expected.iter().all(|label| {
                     options.iter().any(|option| {
-                        option["text"]
-                            .as_str()
-                            .is_some_and(|text| option_label(text) == *label)
+                        option_texts(option).any(|text| option_label(text) == *label)
                     })
                 })
         })

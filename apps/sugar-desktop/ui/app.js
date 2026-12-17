@@ -4,6 +4,7 @@ import { bindStatistics, showLastReview } from "./statistics.js";
 import { bindPlan, planTitle, renderGoals } from "./plan.js";
 import { bindBattle, clock } from "./battle.js";
 import { bindPreview } from "./battle-preview.js";
+import { getLocale, setLocaleState, tName, tText } from "./locale.js";
 
 const byId = (id) => document.getElementById(id);
 const tauri = window.__TAURI__;
@@ -241,15 +242,63 @@ function renderEventReview(review) {
     : "没有核实到安全退出项";
 }
 
+function syncLocaleControls(locale) {
+  document.documentElement.lang = locale;
+  for (const name of ["app-locale", "resource-locale"]) {
+    const input = document.querySelector(`input[name="${name}"][value="${locale}"]`);
+    if (input) input.checked = true;
+  }
+}
+
+async function loadLocale() {
+  try {
+    const data = await invoke("settings_action", { action: "read_locale", payload: null });
+    setLocaleState(data.locale, data.targetNamesTw);
+    syncLocaleControls(getLocale());
+    renderStatus(snapshot);
+    if (!byId("page-statistics").hidden) renderStatistics(true);
+  } catch {
+    // Settings resources may still be unconfigured; keep default locale.
+  }
+}
+
+async function switchLocale(nextLocale) {
+  if (nextLocale !== "zh-CN" && nextLocale !== "zh-TW") return;
+  const previous = getLocale();
+  try {
+    const result = await invoke("settings_action", {
+      action: "set_locale",
+      payload: { locale: nextLocale },
+    });
+    const applied = result?.locale || nextLocale;
+    setLocaleState(applied);
+    syncLocaleControls(applied);
+    const frame = byId("settings-frame");
+    if (frame?.contentWindow && frame.hasAttribute("src")) {
+      frame.contentWindow.postMessage({ type: "sugar-locale-changed", locale: applied }, window.location.origin);
+    }
+    renderStatus(snapshot);
+    if (!byId("page-profiles").hidden) void refreshProfiles();
+    if (!byId("page-statistics").hidden) renderStatistics(true);
+    const label = applied === "zh-TW" ? "国际服繁中（zh-TW）" : "国服简中（zh-CN）";
+    announce(connection
+      ? `已切换为${label}，界面词条已更新，下次开始运行或重新连接后识别生效。`
+      : `已切换为${label}，识别与界面词条已更新。`);
+  } catch (error) {
+    syncLocaleControls(previous);
+    announce(errorText(error), true);
+  }
+}
+
 function sceneRows(scene) {
   if (!scene) return [];
-  const read = (value) => value || "未看清";
+  const read = (value) => value ? tName(value) : "未看清";
   const flags = (value) => value == null ? "未看清" : value ? "可用" : "不可用";
   const indexed = (rows, name) =>
     rows.map((row, index) => [`第 ${index + 1} 项`, read(name(row))]);
   const affixes = (data) => {
     if (!data) return "词条未看清";
-    const tags = data.tags.map((tag) => `${tag.label || tag.family} ${tag.tier}`);
+    const tags = data.tags.map((tag) => `${tName(tag.label || tag.family)} ${tag.tier}`);
     if (data.unreadRows) tags.push(`${data.unreadRows} 行未读`);
     if (!data.bottomClear) tags.push("下方未看清");
     return tags.join(" · ") || "未见词条";
@@ -260,7 +309,7 @@ function sceneRows(scene) {
       const rows = [];
       if (scene.credits != null) rows.push(["信用点", String(scene.credits)]);
       for (const shelf of scene.shelves) {
-        const label = shelf.name || (shelf.category ? `${typeNames[shelf.category] || "商品"}名未看清` : "未看清");
+        const label = shelf.name ? tName(shelf.name) : (shelf.category ? `${typeNames[shelf.category] || "商品"}名未看清` : "未看清");
         const suffix = { Unaffordable: " · 信用点不足", Unavailable: " · 不可用" }[shelf.margin] || "";
         rows.push([`货架 ${shelf.position}`, label + suffix]);
       }
@@ -269,14 +318,14 @@ function sceneRows(scene) {
     }
     case "openingDestiny":
       return scene.slotsLeftToRight.map((slot, i) =>
-        [["左侧命运", "中间命运", "右侧命运"][i], slot.name || (slot.state === "empty" ? "空槽" : "名称未看清")]);
+        [["左侧命运", "中间命运", "右侧命运"][i], slot.name ? tName(slot.name) : (slot.state === "empty" ? "空槽" : "名称未看清")]);
     case "route": {
       const labels = { Battle: "战斗", Elite: "精英", Event: "事件", Safety: "安全区",
         Shop: "商店", BattleReward: "战斗奖励", EliteReward: "精英奖励", EventReward: "事件奖励" };
       const rows = scene.origin ? [["当前位置", `第 ${scene.origin.column} 列 · 第 ${scene.origin.row} 行`]] : [];
       if (scene.reachable.length) rows.push(["已核实可达", scene.reachable.map((node) =>
-        `第 ${node.row} 行 ${labels[node.kind] || "节点"}${node.seasonReward ? `（${node.seasonReward}）` : ""}`).join(" · ")]);
-      if (scene.routePick) rows.push(["当前选择", scene.routePick]);
+        `第 ${node.row} 行 ${labels[node.kind] || "节点"}${node.seasonReward ? `（${tName(node.seasonReward)}）` : ""}`).join(" · ")]);
+      if (scene.routePick) rows.push(["当前选择", tText(scene.routePick)]);
       return rows;
     }
     case "cardOffer":
@@ -284,13 +333,13 @@ function sceneRows(scene) {
     case "deck":
       return [["选中卡牌", read(scene.selected)], ["确认按钮", flags(scene.confirmReady)]];
     case "equipment":
-      return (scene.equipmentReason ? [['选择理由', scene.equipmentReason]] : []).concat(indexed(scene.items, (item) => item.name && item.engraving ? `${item.name} · ${item.engraving}` : item.name));
+      return (scene.equipmentReason ? [['选择理由', tText(scene.equipmentReason)]] : []).concat(indexed(scene.items, (item) => item.name && item.engraving ? `${tName(item.name)} · ${tName(item.engraving)}` : item.name));
     case "cardRecipient":
       return [["分配奖励", read(scene.name)], ["选中角色", scene.selected ? `第 ${scene.selected} 位` : "未看清"]];
     case "memory":
-      if (scene.workshopTitle) return [["当前记忆", scene.workshopTitle]];
+      if (scene.workshopTitle) return [["当前记忆", tName(scene.workshopTitle)]];
       return indexed(scene.candidates, (item) => item.title
-        ? [item.title, item.effect, item.refreshRemaining == null ? null : `剩 ${item.refreshRemaining} 次刷新`].filter(Boolean).join(" · ")
+        ? [tName(item.title), item.effect, item.refreshRemaining == null ? null : `剩 ${item.refreshRemaining} 次刷新`].filter(Boolean).join(" · ")
         : null);
     case "maskBodyNotice":
       return [["面具通知", read(scene.bodyRead)], ["到账核对", scene.maskCredited ? "已计入目标" : "未新增计数"]];
@@ -304,10 +353,10 @@ function sceneRows(scene) {
         rows.push([actor || "目标角色", owner]);
         rows.push(["左右选项", scene.otherVisibleCandidates.map((card) => read(card.name)).join(" / ")]);
       } else {
-        if (scene.equippedBody) rows.push(["已穿戴", scene.equippedBody]);
+        if (scene.equippedBody) rows.push(["已穿戴", tName(scene.equippedBody)]);
         rows.push([scene.maskPart === "engraving" || scene.equippedBody ? "当前刻印" : "面具本体", read(scene.name)]);
       }
-      rows.push(["目标", scene.targetRemaining === 0 ? "已齐" : read(scene.targetNames?.join("、"))],
+      rows.push(["目标", scene.targetRemaining === 0 ? "已齐" : read(scene.targetNames?.map(tName).join("、"))],
         ["剩余刷新", scene.refreshRemaining == null ? flags(scene.refreshAvailable) : `${scene.refreshRemaining} 次`]);
       return rows;
     }
@@ -906,10 +955,17 @@ async function savePreferences() {
   } else {
     await loadRunControls();
   }
+  await loadLocale();
   await refreshPlan();
   announce(connection
     ? "已保存。停止条件和高级运行参数下次开始生效，资源和连接设置重新连接后生效。"
     : "已保存并检查本地配置。");
+}
+
+for (const input of document.querySelectorAll('input[name="app-locale"], input[name="resource-locale"]')) {
+  input.addEventListener("change", () => {
+    if (input.checked) void switchLocale(input.value);
+  });
 }
 
 document.querySelectorAll(".navigation [data-page]").forEach((button) =>
@@ -979,6 +1035,7 @@ for (const id of ["advanced-run-settings", "advanced-diagnostics"]) {
 }
 byId("reload-resources").addEventListener("click", () => void protectedAction(async () => {
   await loadPreferences(true);
+  await loadLocale();
   await loadRunControls();
 }));
 byId("save-resources").addEventListener("click", () => void protectedAction(savePreferences));
@@ -1037,7 +1094,7 @@ if (tauri) {
   void tauri.event?.listen("sugar://closing", flushOnClose)
     ?.catch((error) => announce(errorText(error), true));
   changePage("console");
-  void refreshPlan();
+  void loadLocale().then(() => refreshPlan());
   void showLastReview(invoke);
   void loadPreferences();
   void refreshDevices();

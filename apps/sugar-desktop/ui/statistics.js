@@ -1,4 +1,5 @@
 import { goalProgress } from "./plan.js";
+import { getLocale, tName } from "./locale.js";
 
 const byId = (id) => document.getElementById(id);
 const pageSize = 10;
@@ -28,8 +29,8 @@ function storageLabel(round) {
 }
 
 function description(row) {
-  const missing = row.missingGroups === 1 && row.missingLabel ? `只差${row.missingLabel}` : "";
-  return [`第 ${row.number} 轮`, row.map || row.mode, duration(row.elapsedMs),
+  const missing = row.missingGroups === 1 && row.missingLabel ? `只差${tName(row.missingLabel)}` : "";
+  return [`第 ${row.number} 轮`, row.map ? tName(row.map) : row.mode, duration(row.elapsedMs),
     row.result === "completed" ? `通关 · ${storageLabel(row)}` : results[row.result],
     missing].filter(Boolean).join(" · ");
 }
@@ -97,7 +98,8 @@ function roundDetail(round) {
   details.className = "statistics-round";
   details.dataset.round = round.number;
   const summary = document.createElement("summary");
-  const mode = round.map && round.map !== round.mode ? `${round.mode} · ${round.map}` : round.mode;
+  const mapLabel = rowMap(round.map);
+  const mode = mapLabel && mapLabel !== round.mode ? `${round.mode} · ${mapLabel}` : round.mode;
   summary.append(
     node("span", `第 ${round.number} 轮`),
     node("span", mode),
@@ -121,22 +123,22 @@ function roundDetail(round) {
   }
   body.append(node("p", [date, `删卡 ${round.removed}，复制 ${round.copied}`].filter(Boolean).join(" · "), "plain"));
   const missing = Object.entries(round.requirements || {}).filter(([, left]) => left > 0);
-  if (missing.length) body.append(node("p", `还差 ${missing.map(([key, n]) => n > 1 ? `${key}（剩 ${n}）` : key).join("、")}`, "round-gap"));
+  if (missing.length) body.append(node("p", `还差 ${missing.map(([key, n]) => n > 1 ? `${tName(key)}（剩 ${n}）` : tName(key)).join("、")}`, "round-gap"));
   if (round.groups.length) {
     const progress = document.createElement("ul");
     progress.append(...round.groups.map((group) => {
       const status = group.remaining == null || (group.required && group.requiredRemaining == null)
-        ? "未核实" : group.owned ? `已穿戴 ${group.owned}`
+        ? "未核实" : group.owned ? `已穿戴 ${tName(group.owned)}`
         : `已获取 ${Math.max(0, group.total - group.remaining)} / ${group.total}`;
       const evidence = group.required == null ? "" : group.required ? "含必达" : "优先";
-      return node("li", [group.label, status, evidence].filter(Boolean).join(" · "));
+      return node("li", [tName(group.label), status, evidence].filter(Boolean).join(" · "));
     }));
     body.append(progress);
   }
   if (round.targets.length) {
     const targets = document.createElement("ul");
     targets.append(...round.targets.map((goal) =>
-      node("li", `${goal.name} · ${goal.received ? `获得 ${goal.received}` : goal.unverified ? "未核实，不计入统计" : "未确认获得"}`, goal.received ? "" : "plain")));
+      node("li", `${tName(goal.name)} · ${goal.received ? `获得 ${goal.received}` : goal.unverified ? "未核实，不计入统计" : "未确认获得"}`, goal.received ? "" : "plain")));
     const receipts = document.createElement("details");
     receipts.append(node("summary", "本轮获得记录（含已替换）"), targets);
     body.append(receipts);
@@ -218,14 +220,14 @@ function renderInsights(insights, jump) {
     ? `${assessedRounds} 轮有记录，${nearMissRounds} 轮只差一项`
     : "暂无必达记录";
   byId("gap-list").replaceChildren(...bottlenecks.map((g) => link(
-    g.label, `缺 ${g.missingRounds} / ${g.sampleRounds} 轮`, g,
+    tName(g.label), `缺 ${g.missingRounds} / ${g.sampleRounds} 轮`, g,
   )));
   const note = byId("gap-note");
   const single = insights.latestNearMiss;
   if (single) {
     const button = node("button", "");
     button.type = "button";
-    button.append(node("span", `只差「${single.label}」`), node("span", `查看第 ${single.round} 轮`));
+    button.append(node("span", `只差「${tName(single.label)}」`), node("span", `查看第 ${single.round} 轮`));
     button.addEventListener("click", () => jump(single.round, single.offset));
     note.replaceChildren(button);
   } else {
@@ -246,7 +248,7 @@ function saveType(row) {
 function saveReason({ best, others, offset, qualified, tied, count }) {
   if (!qualified) {
     const gaps = best.groups.filter((g) => g.required && g.remaining)
-      .map((g) => g.label + (g.remaining > 1 ? ` ×${g.remaining}` : ""));
+      .map((g) => tName(g.label) + (g.remaining > 1 ? ` ×${g.remaining}` : ""));
     return `${storageLabels[best.storage]}，还差${gaps.join("、")}。`;
   }
   if (tied > 1) return `有 ${tied} 份存档并列，优先目标完成数和各档装备件数都相同，下面可以逐份对比。`;
@@ -259,7 +261,7 @@ function saveReason({ best, others, offset, qualified, tied, count }) {
       const extra = best.groups.find((g) => !g.required && g.category === "装备刻印"
         && next.groups.some((other) => !other.required && other.category === g.category
           && other.label === g.label && other.remaining > g.remaining));
-      const detail = extra ? `，多保留了「${extra.label}」刻印` : "";
+      const detail = extra ? `，多保留了「${tName(extra.label)}」刻印` : "";
       return `比第 ${next.number} 轮多完成 ${diff} 项优先目标${detail}。`;
     }
     for (const tier of [1, 2, 3]) {
@@ -279,11 +281,15 @@ function reviewButton(text, click) {
   return button;
 }
 
+function rowMap(map) {
+  return map ? tName(map) : "";
+}
+
 function saveLine(row, jump) {
   const line = node("div", "", "save-line");
   const name = reviewButton(`第 ${row.number} 轮`, () => jump(row.number, row.offset));
   name.title = "查看本轮详情";
-  line.append(name, node("span", [row.mode, row.map, duration(row.elapsedMs)].filter(Boolean).join(" · "), "save-location"),
+  line.append(name, node("span", [row.mode, rowMap(row.map), duration(row.elapsedMs)].filter(Boolean).join(" · "), "save-location"),
     ...goalSummary(row).map((text) => node("span", text)));
   return line;
 }
@@ -298,17 +304,17 @@ function saveContents(row) {
   }
   for (const gear of row.equipment) {
     const tier = gear.tier ? `第${"一二三"[gear.tier - 1]}档` : "";
-    item(gear.slot, gear.name || "名称未核实", [tier, gear.mark].filter(Boolean).join(" · "));
+    item(tName(gear.slot), gear.name ? tName(gear.name) : "名称未核实", [tier, gear.mark ? tName(gear.mark) : ""].filter(Boolean).join(" · "));
   }
-  if (row.mask || row.marks.length) item("面具", row.mask || "名称未核实", row.marks.join(" · "));
+  if (row.mask || row.marks.length) item("面具", row.mask ? tName(row.mask) : "名称未核实", row.marks.map(tName).join(" · "));
   for (const group of row.groups) {
     const got = group.total - group.remaining;
     if (!got || ["武器", "防具", "饰品"].includes(group.category)) continue;
     if (group.category === "面具" && row.mask === group.label) continue;
     if (group.category === "面具刻印" && row.marks.filter((m) => m === group.label).length >= got) continue;
     if (group.category === "装备刻印" && row.equipment.filter((g) => g.mark === group.label).length >= got) continue;
-    const label = group.label.replace(/^记忆：/, "");
-    item(group.category, label + (got > 1 ? ` ×${got}` : ""), group.required ? "" : "优先");
+    const label = tName(group.label.replace(/^记忆：/, ""));
+    item(tName(group.category), label + (got > 1 ? ` ×${got}` : ""), group.required ? "" : "优先");
   }
   return contents;
 }
@@ -330,7 +336,7 @@ function renderComparison(data, latest, jump, turn) {
     node("span", latest ? "本次运行 · 同一目标方案" : "按最近已核实的通关方案对比"));
   root.append(header, saveLine(best, jump), node("p", saveReason(data), "save-reason"), saveContents(best));
   const missing = best.groups.filter((g) => !g.required && g.remaining)
-    .map((g) => g.label + (g.remaining > 1 ? ` ×${g.remaining}` : ""));
+    .map((g) => tName(g.label) + (g.remaining > 1 ? ` ×${g.remaining}` : ""));
   if (missing.length) root.append(node("p", `优先目标还差 ${missing.join("、")}`, "save-gap"));
   if (!others.length) return;
   const panel = node("details", "");
@@ -435,8 +441,9 @@ export function bindStatistics({ invoke, errorText }) {
     const range = page.latestOnly ? `从第 ${page.latestRunStart} 轮起 · ` : "";
     byId("statistics-recorded").textContent = totalRounds
       ? `${range}共 ${totalRounds} 轮 · 局内 ${duration(page.insights?.elapsedMs)}，含提前退出` : "完成第一轮后自动记录";
+    const locale = getLocale();
     const comparison = page.comparison;
-    const comparisonKey = JSON.stringify([page.latestOnly, comparison]);
+    const comparisonKey = JSON.stringify([page.latestOnly, comparison, locale]);
     if (comparisonKey !== cachedComparison) {
       cachedComparison = comparisonKey;
       compareOffset = comparison?.offset ?? 0;
@@ -446,19 +453,19 @@ export function bindStatistics({ invoke, errorText }) {
         void refresh(true);
       });
     }
-    const insightKey = JSON.stringify(page.insights);
+    const insightKey = JSON.stringify([page.insights, locale]);
     if (insightKey !== cachedInsights) {
       cachedInsights = insightKey;
       renderInsights(page.insights, jump);
     }
 
-    const targetKey = JSON.stringify(page.targets);
+    const targetKey = JSON.stringify([page.targets, locale]);
     if (targetKey !== cachedRates) {
       cachedRates = targetKey;
       rates.replaceChildren(...page.targets.map((target) => {
         const tr = document.createElement("tr");
         tr.append(
-          node("td", `${target.name} · ${target.category}`),
+          node("td", `${tName(target.name)} · ${tName(target.category)}`),
           node("td", `${target.hitRounds} / ${target.sampleRounds}`),
           node("td", target.received),
         );
@@ -467,7 +474,7 @@ export function bindStatistics({ invoke, errorText }) {
       table.hidden = !page.targets.length;
       byId("target-overview").hidden = !page.targets.length;
     }
-    const roundKey = JSON.stringify(page.rounds);
+    const roundKey = JSON.stringify([page.rounds, locale]);
     if (roundKey !== cachedRows || !list.childElementCount) {
       cachedRows = roundKey;
       const expanded = new Set([...list.querySelectorAll(".statistics-round[open]")].map((row) => row.dataset.round));
