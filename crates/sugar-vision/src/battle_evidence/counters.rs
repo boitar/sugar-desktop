@@ -158,20 +158,31 @@ pub(super) fn hand_count(pixels: Pixels<'_>) -> Option<u8> {
     {
         return None;
     }
-    numeral(|u, v| {
-        ink(647 + (u * 6).div_euclid(10), 700 + (v * 8).div_euclid(10))
-            || (u == 8 && ink(652, 700 + (v * 8).div_euclid(10)))
-    })
+    let read = |y_for: fn(i32) -> i32| {
+        numeral(|u, v| {
+            let y = y_for(v);
+            ink(647 + (u * 6).div_euclid(10), y) || (u == 8 && ink(652, y))
+        })
+    };
+    // Native 720p CN HUD places the bottom stroke at y=706; 1080p->720p and
+    // Global zh-TW place it at y=707 with the open upper-right gap of 6 at y=698.
+    read(|v| 700 + (v * 8).div_euclid(10)).or_else(|| read(|v| (70100 + v * 85).div_euclid(100)))
 }
 
 pub(super) fn actions(pixels: Pixels<'_>) -> Option<u8> {
-    let sample = |u: i32, v: i32| {
-        let x = 640 + (u * 13) / 10;
-        let y = 670 + (v * 17) / 10;
+    let min_rgb = |x: i32, y: i32| {
         let [r, g, b] = rgb(pixels, x, y);
         r.min(g).min(b)
     };
+    let ink = |u: i32, v: i32, threshold: i32| {
+        let x = 640 + (u * 13) / 10;
+        let y = 670 + (v * 17) / 10;
+        // On 1080p->720p / Global zh-TW, the upper serif of `3`/`2`/`5`/`6`
+        // extends to y=665 while true upper vertical strokes continue through
+        // y=666 into the middle bar.
+        min_rgb(x, y) >= threshold && (v != -3 || min_rgb(x, y + 1) >= threshold)
+    };
     // Zero AP is gray, other numbers are bright white over a blue glow.
-    let value = numeral(|u, v| sample(u, v) >= 244);
-    value.or_else(|| (numeral(|u, v| sample(u, v) >= 165) == Some(0)).then_some(0))
+    let value = numeral(|u, v| ink(u, v, 244));
+    value.or_else(|| (numeral(|u, v| ink(u, v, 165)) == Some(0)).then_some(0))
 }
