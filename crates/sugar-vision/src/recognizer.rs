@@ -1198,7 +1198,12 @@ impl<'a> Recognizer<'a> {
         result
     }
 
-    fn clinic(&self, pixels: Pixels<'_>) -> Option<bool> {
+    fn clinic(
+        &self,
+        pixels: Pixels<'_>,
+        config: &Config,
+        ocr: &dyn OcrProvider,
+    ) -> Option<bool> {
         let private = self.assets.private();
         let anchors = private
             .clinic_anchors
@@ -1237,14 +1242,54 @@ impl<'a> Recognizer<'a> {
         if cn_match {
             return Some(true);
         }
-        if !private.clinic_title_t_w.is_empty() && !private.clinic_warning_t_w.is_empty() {
-            return Some(
-                check(&private.clinic_title_t_w, |rgb| {
-                    rgb.into_iter().max().unwrap() < 145
-                })? && check(&private.clinic_warning_t_w, |[r, g, b]| {
-                    r > 220 && g < 160 && b < 190
-                })?,
-            );
+        if !private.clinic_title_t_w.is_empty()
+            && !private.clinic_warning_t_w.is_empty()
+            && check(&private.clinic_title_t_w, |rgb| {
+                rgb.into_iter().max().unwrap() < 145
+            })?
+            && check(&private.clinic_warning_t_w, |[r, g, b]| {
+                r > 220 && g < 160 && b < 190
+            })?
+        {
+            return Some(true);
+        }
+        // On Global zh-TW (1080p->720p), the 48-point single-pixel TW title/warning masks
+        // can exceed mismatch <= 2 even though all 5 modal anchors match cleanly.
+        if config.locale.as_deref() == Some("zh-TW") && ocr.available() {
+            let read_norm = |area: Rect| -> Option<String> {
+                let read_site = |site: crate::OcrSite| -> Option<String> {
+                    let lines = crate::entry_ocr::lines(pixels, ocr, site, area)?;
+                    let joined: String = lines
+                        .iter()
+                        .map(|line| crate::item_ocr::normalize(&line.text))
+                        .collect();
+                    (!joined.is_empty()).then_some(joined)
+                };
+                read_site(crate::OcrSite::EntryTitle)
+                    .or_else(|| read_site(crate::OcrSite::EntryList))
+            };
+            let title_ok = read_norm(Rect {
+                x: 540,
+                y: 185,
+                w: 200,
+                h: 50,
+            })
+            .is_some_and(|text| text.contains("消除记忆"));
+            let warning_ok = title_ok
+                && read_norm(Rect {
+                    x: 400,
+                    y: 330,
+                    w: 480,
+                    h: 65,
+                })
+                .is_some_and(|text| {
+                    text.contains("损坏资料")
+                        || text.contains("无法复原")
+                        || text.contains("深层创伤")
+                });
+            if warning_ok {
+                return Some(true);
+            }
         }
         Some(false)
     }
@@ -1468,7 +1513,7 @@ impl<'a> Recognizer<'a> {
         {
             return Recognition::page(73, Some(3), pixels, "次元隧道地图", "tunnel-signal-panel");
         }
-        match self.clinic(pixels) {
+        match self.clinic(pixels, config, ocr) {
             Some(true) => return Recognition::page(65, None, pixels, "金币治疗费用窗口", ""),
             None => {
                 return Recognition::unknown(pixels, true, "incomplete-clinic-window")
