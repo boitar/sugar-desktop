@@ -54,12 +54,36 @@ pub struct PowerDetector {
     receipts: Vec<Receipt>,
 }
 
-fn memory_glyph(pixels: Pixels<'_>, rect: Rect, gold: bool) -> Option<Glyph> {
-    Glyph::sample(pixels, rect, |[r, g, b]| {
+#[derive(Clone, Copy)]
+enum MemoryInk {
+    White,
+    Gold,
+    Blue,
+    Purple,
+}
+
+impl MemoryInk {
+    const ALL: [Self; 4] = [Self::White, Self::Gold, Self::Blue, Self::Purple];
+
+    fn matches(self, [r, g, b]: [u8; 3]) -> bool {
         let min = r.min(g).min(b);
         let max = r.max(g).max(b);
-        min >= 210 && max - min < 35 || gold && r >= 230 && g >= 200 && (55..=170).contains(&b)
-    })
+        match self {
+            Self::White => min >= 210 && max - min < 35,
+            Self::Gold => {
+                (min >= 210 && max - min < 35) || (r >= 230 && g >= 200 && (55..=170).contains(&b))
+            }
+            // Rare (blue) memory titles have a bright cyan-white stroke core surrounded by a
+            // darker blue glow halo (g <= 165); isolate the core so glyph matching stays sharp.
+            Self::Blue => g >= 180 && b >= 230 && b.saturating_sub(r) >= 55,
+            // Mythic (purple) memory titles have bright magenta-white stroke cores.
+            Self::Purple => r >= 195 && b >= 215 && r.saturating_sub(g) >= 35,
+        }
+    }
+}
+
+fn memory_glyph(pixels: Pixels<'_>, rect: Rect, ink: MemoryInk) -> Option<Glyph> {
+    Glyph::sample(pixels, rect, |rgb| ink.matches(rgb))
 }
 
 impl PowerDetector {
@@ -266,7 +290,7 @@ impl PowerDetector {
                         }
                         (layout && ready[index])
                             .then(|| {
-                                if offer && matches!(locale, "zh-CN" | "zh-TW") {
+                                if matches!(locale, "zh-CN" | "zh-TW") {
                                     self.offer_title(pixels, area, items, locale)
                                 } else {
                                     items.memory(pixels, area)
@@ -499,8 +523,9 @@ impl PowerDetector {
         )
     }
 
-    // Only the three-card offer has this fixed title layout. Exact glyphs
-    // skip OCR. A damaged glyph can fill a miss but cannot overrule a name.
+    // Only the three-card offer/replacement layouts share this fixed 185x29 title box.
+    // Exact glyphs skip OCR; OCR handles names without templates (e.g. zh-TW 記憶：約定),
+    // and fuzzy glyph matching across White/Gold/Blue/Purple rarities recovers glow-damaged titles.
     fn offer_title(
         &self,
         pixels: Pixels<'_>,
@@ -511,19 +536,32 @@ impl PowerDetector {
         self.memory_title(pixels, area, locale)
             .or_else(|| items.memory(pixels, area))
             .or_else(|| {
-                let sample = memory_glyph(pixels, area, true)?;
-                let mut names = self.memory.iter().filter(|row| {
-                    (row.locale == locale || row.locale == "zh-CN")
-                        && crate::similarity(&sample, &row.glyph, 0.80, 0.09) >= 0.88
-                });
-                let first = &names.next()?.name;
-                names.all(|row| row.name == *first).then(|| first.clone())
+                for ink in [MemoryInk::Gold, MemoryInk::Blue, MemoryInk::Purple] {
+                    let Some(sample) = memory_glyph(pixels, area, ink) else {
+                        continue;
+                    };
+                    if sample.ink_count() < 20 {
+                        continue;
+                    }
+                    let mut names = self.memory.iter().filter(|row| {
+                        (row.locale == locale || row.locale == "zh-CN")
+                            && crate::similarity(&sample, &row.glyph, 0.80, 0.09) >= 0.88
+                    });
+                    if let Some(first) = names.next().map(|row| &row.name)
+                        && names.all(|row| row.name == *first)
+                    {
+                        return Some(first.clone());
+                    }
+                }
+                None
             })
     }
 
     fn memory_title(&self, pixels: Pixels<'_>, rect: Rect, locale: &str) -> Option<GoalName> {
-        for gold in [false, true] {
-            let glyph = memory_glyph(pixels, rect, gold)?;
+        for ink in MemoryInk::ALL {
+            let Some(glyph) = memory_glyph(pixels, rect, ink) else {
+                continue;
+            };
             if glyph.ink_count() < 20 {
                 continue;
             }
@@ -884,19 +922,21 @@ fn memory_body_visible(pixels: Pixels<'_>, offset: i32) -> bool {
 }
 
 fn memory_refresh(pixels: Pixels<'_>, offset: i32) -> Option<bool> {
-    // 图标可能整体上移一像素，三个采样点必须在同一位置同时通过。
-    'icon: for dy in [0, -1] {
-        let mut brightest = 0;
-        for (x, y) in [(195, 602), (195, 583), (187, 591)] {
-            let [r, g, b] = pixels.absolute(x + offset, y + dy)?;
-            let white = r.min(g).min(b);
-            if white < 212 {
-                continue 'icon;
+    // 图标在 1080p->720p 下可能整体偏移 1 像素，三个采样点必须在同一位置同时通过。
+    for dy in [0, -1] {
+        'icon: for dx in [0, 1, -1] {
+            let mut brightest = 0;
+            for (x, y) in [(195, 602), (195, 583), (187, 591)] {
+                let [r, g, b] = pixels.absolute(x + offset + dx, y + dy)?;
+                let white = r.min(g).min(b);
+                if white < 212 {
+                    continue 'icon;
+                }
+                brightest = brightest.max(white);
             }
-            brightest = brightest.max(white);
-        }
-        if brightest >= 230 {
-            return Some(true);
+            if brightest >= 230 {
+                return Some(true);
+            }
         }
     }
     Some(false)
@@ -1590,5 +1630,61 @@ mod mask_layout_tests {
             };
             assert!(mask_card_centers(frame.view(Rotation::Normal, Some(blocked))).is_none());
         }
+    }
+
+    #[test]
+    fn memory_refresh_accepts_one_pixel_horizontal_shift_and_rejects_disabled() {
+        let mut rgba = vec![0; FRAME_BYTES];
+        // Active slot 0 icon shifted +1 px horizontally (as on TW 1080p->720p).
+        for (x, y) in [(196, 602), (196, 583), (188, 591)] {
+            let index = (y * 1280 + x) * 4;
+            rgba[index..index + 3].copy_from_slice(&[244, 244, 244]);
+        }
+        // Exhausted slot 1 icon dimmed below threshold at (195, 583).
+        for ((x, y), rgb) in [
+            ((195 + 322, 602), [217, 217, 211]),
+            ((195 + 322, 583), [184, 168, 140]),
+            ((187 + 322, 591), [213, 213, 211]),
+        ] {
+            let index = (y * 1280 + x) * 4;
+            rgba[index..index + 3].copy_from_slice(&rgb);
+        }
+        let frame = RgbaFrame::new(rgba).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        assert_eq!(memory_refresh(pixels, 0), Some(true));
+        assert_eq!(memory_refresh(pixels, 322), Some(false));
+    }
+
+    #[test]
+    fn memory_glyph_isolates_rare_blue_and_mythic_purple_stroke_cores() {
+        let mut rgba = vec![0; FRAME_BYTES];
+        let area = Rect {
+            x: 570,
+            y: 160,
+            w: 40,
+            h: 20,
+        };
+        // Fill with neon-blue glow halo (g <= 165) and a 6x6 cyan-white letter core.
+        for y in area.y..area.y + area.h {
+            for x in area.x..area.x + area.w {
+                let index = ((y * 1280 + x) * 4) as usize;
+                rgba[index..index + 3].copy_from_slice(&[27, 64, 249]);
+            }
+        }
+        for y in area.y + 4..area.y + 10 {
+            for x in area.x + 5..area.x + 11 {
+                let index = ((y * 1280 + x) * 4) as usize;
+                rgba[index..index + 3].copy_from_slice(&[139, 232, 255]);
+            }
+        }
+        let frame = RgbaFrame::new(rgba).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        assert_eq!(
+            memory_glyph(pixels, area, MemoryInk::White)
+                .map_or(0, |glyph| glyph.ink_count()),
+            0
+        );
+        let blue = memory_glyph(pixels, area, MemoryInk::Blue).expect("blue core glyph");
+        assert_eq!((blue.w, blue.h, blue.ink_count()), (6, 6, 36));
     }
 }

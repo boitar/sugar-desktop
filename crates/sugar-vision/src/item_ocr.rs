@@ -224,12 +224,19 @@ impl ItemCatalog {
                 }
             }
             // Register both CN and Global zh-TW S5 memory titles -> canonical memory name.
+            // Use memory_key so OCR variants like "記憶·約定" or "記憶約定" resolve cleanly.
+            let mut register_memory = |visible: &str, value: GoalName| {
+                let key = memory_key(visible);
+                if !key.is_empty() && key != "■" {
+                    result.memory.entry(key).or_default().insert(value);
+                }
+            };
             for name in objects
                 .memories
                 .iter()
                 .filter_map(|row| row["name"].as_str())
             {
-                register(&mut result.memory, &format!("记忆:{name}"), name.into());
+                register_memory(&format!("记忆:{name}"), name.into());
             }
             for (tw, canon) in [
                 ("壓抑", "压抑"),
@@ -244,7 +251,7 @@ impl ItemCatalog {
                 ("強迫", "强制"),
                 ("約定", "约定"),
             ] {
-                register(&mut result.memory, &format!("記憶:{tw}"), canon.into());
+                register_memory(&format!("記憶:{tw}"), canon.into());
             }
         }
         if let Some(Asset::Desire(data)) = assets.entries.get("desire_data.json") {
@@ -501,16 +508,37 @@ impl<'a> ItemReader<'a> {
     }
 
     pub(crate) fn memory(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
-        one(&self.catalog.memory, &title(pixels, self.provider, area)?).cloned()
+        let lookup = |raw: String| one(&self.catalog.memory, &memory_key(&raw)).cloned();
+        title(pixels, self.provider, area)
+            .and_then(lookup)
+            .or_else(|| {
+                entry_ocr::line(pixels, self.provider, OcrSite::EventTitle, area).and_then(lookup)
+            })
+            .or_else(|| {
+                // MemoryTitle strips neon glow halos on Rare (blue) / Mythic (purple)
+                // memory titles across offer, replacement, workshop, and upgrade screens.
+                entry_ocr::line(pixels, self.provider, OcrSite::MemoryTitle, area).and_then(lookup)
+            })
     }
 
     pub(crate) fn memory_refresh(self, pixels: Pixels<'_>, index: u8) -> Option<u8> {
-        let OcrResult::Number(value) =
-            (OcrProbe::MemoryRefreshCount { index }).read(pixels, self.provider)?
-        else {
-            return None;
+        if let Some(OcrResult::Number(value)) =
+            (OcrProbe::MemoryRefreshCount { index }).read(pixels, self.provider)
+            && let Ok(n) = u8::try_from(value)
+            && n <= 6
+        {
+            return Some(n);
+        }
+        // A refresh shimmer wave can obscure the narrow ratio detector crop while
+        // the single-line EntryTitle pass still reads "5/6" (or ".5/6") cleanly.
+        let area = Rect {
+            x: 400 + 322 * i32::from(index),
+            y: 576,
+            w: 60,
+            h: 34,
         };
-        u8::try_from(value).ok().filter(|&n| n <= 6)
+        let raw = entry_ocr::line(pixels, self.provider, OcrSite::EntryTitle, area)?;
+        parse_memory_refresh_ratio(&raw)
     }
 
     pub(crate) fn gear_effect(
@@ -965,8 +993,37 @@ fn builtin_simplified_char(ch: char) -> char {
         '為' => '为',
         '會' => '会',
         '將' => '将',
+        '壓' => '压',
+        '國' => '国',
+        '懟' => '怼',
+        '貪' => '贪',
+        '萬' => '万',
+        '喪' => '丧',
+        '約' => '约',
+        '傳' => '传',
+        '門' => '门',
+        '處' => '处',
+        '滿' => '满',
+        '寶' => '宝',
+        '華' => '华',
+        '啟' => '启',
         _ => ch,
     }
+}
+
+fn memory_key(text: &str) -> String {
+    normalize(text)
+        .chars()
+        .filter(|ch| !matches!(ch, ':' | '：' | '·' | '.' | '•' | '・' | ';' | '-' | '—' | ',' | '\'' | '、'))
+        .collect()
+}
+
+fn parse_memory_refresh_ratio(text: &str) -> Option<u8> {
+    let trimmed = text.trim().trim_start_matches(['.', '·', '•', ',']);
+    let (left, right) = trimmed.split_once('/')?;
+    let value: u8 = left.trim().parse().ok()?;
+    let total: u8 = right.trim().parse().ok()?;
+    (total == 6 && value <= total).then_some(value)
 }
 
 fn prose(text: &str) -> String {
@@ -1689,5 +1746,62 @@ mod tests {
         assert_eq!(normalize("征服新難度"), "征服新难度");
         assert_eq!(normalize("新探索記錄開放"), "新探索记录开放");
         assert_eq!(normalize("跳過安全區域"), "跳过安全区域");
+        assert_eq!(
+            normalize("傳送門彼端是一處堆滿寶物的豪華空間。"),
+            "传送门彼端是一处堆满宝物的豪华空间。"
+        );
+    }
+
+    #[test]
+    fn tw_memory_key_covers_all_eleven_names_dot_variants_and_refresh_ratios() {
+        let mut catalog = ItemCatalog::default();
+        for (tw, canon) in [
+            ("壓抑", "压抑"),
+            ("渴望", "渴望"),
+            ("王國", "王国"),
+            ("金光", "金色"),
+            ("怨懟", "埋怨"),
+            ("女子", "女子"),
+            ("貪婪", "贪婪"),
+            ("萬花筒", "万花筒"),
+            ("喪失", "丧失"),
+            ("強迫", "强制"),
+            ("約定", "约定"),
+        ] {
+            catalog
+                .memory
+                .entry(memory_key(&format!("記憶:{tw}")))
+                .or_default()
+                .insert(canon.into());
+        }
+        for (ocr_text, expected) in [
+            ("記憶：壓抑", "压抑"),
+            ("記憶：渴望", "渴望"),
+            ("記憶：王國", "王国"),
+            ("記憶：金光", "金色"),
+            ("記憶：怨懟", "埋怨"),
+            ("記憶：女子", "女子"),
+            ("記憶：貪婪", "贪婪"),
+            ("記憶：萬花筒", "万花筒"),
+            ("記憶：喪失", "丧失"),
+            ("記憶：強迫", "强制"),
+            ("記憶：約定", "约定"),
+            ("記憶·約定", "约定"),
+            ("記憶.約定", "约定"),
+            ("記憶約定", "约定"),
+            ("记忆:约定", "约定"),
+        ] {
+            assert_eq!(
+                one(&catalog.memory, &memory_key(ocr_text)).map(GoalName::as_str),
+                Some(expected),
+                "ocr_text={ocr_text}"
+            );
+        }
+        assert_eq!(parse_memory_refresh_ratio("5/6"), Some(5));
+        assert_eq!(parse_memory_refresh_ratio(".5/6"), Some(5));
+        assert_eq!(parse_memory_refresh_ratio("0/6"), Some(0));
+        assert_eq!(parse_memory_refresh_ratio("6/6"), Some(6));
+        assert_eq!(parse_memory_refresh_ratio("7/6"), None);
+        assert_eq!(parse_memory_refresh_ratio("5/3"), None);
     }
 }

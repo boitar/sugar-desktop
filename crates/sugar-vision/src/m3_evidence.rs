@@ -703,13 +703,15 @@ impl Recognizer<'_> {
                 Some(PageId::Unknown | PageId::Event)
             )
         {
+            let ocr = context.and_then(|c| c.ocr);
             let (mut witness, mut foreground) =
-                treasury_readback(self.rule_assets(), pixels, &mut eval);
+                treasury_readback(self.rule_assets(), pixels, &mut eval, config, ocr);
             let mut rotation = pixels.rotation;
             if !foreground && observation.page_id == PageId::Unknown.raw() {
                 let reverse = self.opposite_pixels(image, result);
                 let mut eval = self.rule_eval(reverse, config);
-                let (other, found) = treasury_readback(self.rule_assets(), reverse, &mut eval);
+                let (other, found) =
+                    treasury_readback(self.rule_assets(), reverse, &mut eval, config, ocr);
                 if found {
                     witness = other;
                     foreground = found;
@@ -1027,13 +1029,16 @@ impl Recognizer<'_> {
                     .filter(|provider| provider.available());
                 let read_tw = |area: Rect| -> Option<String> {
                     let provider = tw_ocr?;
-                    let lines =
-                        crate::entry_ocr::lines(pixels, provider, crate::OcrSite::EntryTitle, area)?;
-                    let joined: String = lines
-                        .iter()
-                        .map(|line| crate::item_ocr::normalize(&line.text))
-                        .collect();
-                    (!joined.is_empty()).then_some(joined)
+                    let read_site = |site: crate::OcrSite| -> Option<String> {
+                        let lines = crate::entry_ocr::lines(pixels, provider, site, area)?;
+                        let joined: String = lines
+                            .iter()
+                            .map(|line| crate::item_ocr::normalize(&line.text))
+                            .collect();
+                        (!joined.is_empty()).then_some(joined)
+                    };
+                    read_site(crate::OcrSite::EntryList)
+                        .or_else(|| read_site(crate::OcrSite::EntryTitle))
                 };
                 // 白色跳过的安全区可由普通规则认页，不一定带有专用禁用标记。
                 out.route.safety.meditation_disabled = flag("safetyMeditationDisabled")
@@ -1831,6 +1836,8 @@ fn treasury_readback(
     assets: &Assets,
     pixels: Pixels<'_>,
     eval: &mut crate::program::Eval<'_>,
+    config: &Config,
+    ocr: Option<&dyn crate::OcrProvider>,
 ) -> (Option<TreasuryWitness>, bool) {
     let patterns = &assets.entry().patterns;
     let Some(template) = patterns.get("treasuryChestLive") else {
@@ -1866,9 +1873,36 @@ fn treasury_readback(
         }
         Some(pixels.mask(&template, 190, x, y, false))
     });
-    let title = pixels.mask(&prompt, 205, 0, 0, false);
-    let foreground = title && live.contains(&Some(true));
+    let mut title = pixels.mask(&prompt, 205, 0, 0, false);
     let kind = eval.text_probe("判据_未知区事件");
+    if !title
+        && config.locale.as_deref() == Some("zh-TW")
+        && (live.contains(&Some(true)) || kind.as_deref() == Some("以太吞食者的宝库"))
+        && let Some(provider) = ocr.filter(|provider| provider.available())
+    {
+        let area = Rect {
+            x: 360,
+            y: 120,
+            w: 560,
+            h: 80,
+        };
+        let read_site = |site: crate::OcrSite| -> Option<String> {
+            let lines = crate::entry_ocr::lines(pixels, provider, site, area)?;
+            let joined: String = lines
+                .iter()
+                .map(|line| crate::item_ocr::normalize(&line.text))
+                .collect();
+            (!joined.is_empty()).then_some(joined)
+        };
+        title = read_site(crate::OcrSite::EventTitle)
+            .or_else(|| read_site(crate::OcrSite::EntryTitle))
+            .is_some_and(|text| {
+                text.contains("堆满宝物")
+                    || text.contains("豪华空间")
+                    || (text.contains("传送") && text.contains("宝物"))
+            });
+    }
+    let foreground = title && live.contains(&Some(true));
     if title && (foreground || kind.as_deref() == Some("以太吞食者的宝库")) {
         return (
             Some(TreasuryWitness {

@@ -116,7 +116,7 @@ fn engraving_text(text: &str) -> String {
         .filter(|&ch| {
             !ch.is_whitespace()
                 && !matches!(ch, '\u{200b}'..='\u{200f}')
-                && !"，。；：、（）(),;:$".contains(ch)
+                && !"，。；：、（）(),;:$:·.•・".contains(ch)
         })
         .map(|ch| if ch == '％' { '%' } else { ch })
         .collect()

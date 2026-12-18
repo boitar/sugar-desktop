@@ -1769,7 +1769,9 @@ impl<'a> Recognizer<'a> {
         };
         let header = read_norm(header_area);
         if let Some(ref joined) = header {
-            if joined.contains("记忆工坊") {
+            if joined.contains("记忆工坊")
+                || (joined.contains("记忆雕琢") && !self.bottom_confirm(pixels))
+            {
                 return Some(Recognition::page(
                     62,
                     None,
@@ -1779,6 +1781,8 @@ impl<'a> Recognizer<'a> {
                 ));
             }
             if (joined.contains("记忆雕琢")
+                || joined.contains("雕琢成功")
+                || joined.contains("雕琢完成")
                 || joined.contains("精密加工成功")
                 || joined.contains("纯白记忆")
                 || joined.contains("记忆实体化"))
@@ -1799,6 +1803,26 @@ impl<'a> Recognizer<'a> {
                     pixels,
                     "选赠记忆卡牌界面",
                     "tw-ocr-memory-offer",
+                ));
+            }
+            if joined.contains("记忆加工") && !self.bottom_confirm(pixels) {
+                return Some(Recognition::page(
+                    63,
+                    None,
+                    pixels,
+                    "变更记忆卡牌界面",
+                    "tw-ocr-memory-replacement",
+                ));
+            }
+            if (joined.contains("选择誓约") || joined.contains("获得誓约"))
+                && !self.bottom_confirm(pixels)
+            {
+                return Some(Recognition::page(
+                    61,
+                    None,
+                    pixels,
+                    "选择誓约界面",
+                    "tw-ocr-promise-offer",
                 ));
             }
             if joined.contains("卡牌详情") {
@@ -2275,14 +2299,20 @@ impl<'a> Recognizer<'a> {
             );
         }
         if config.locale.as_deref() == Some("zh-TW") && ocr.available() {
-            let read_norm = |area: Rect| -> Option<String> {
-                let lines =
-                    crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryTitle, area)?;
+            let read_norm_site = |site: crate::OcrSite, area: Rect| -> Option<String> {
+                let lines = crate::entry_ocr::lines(pixels, ocr, site, area)?;
                 let joined: String = lines
                     .iter()
                     .map(|line| crate::item_ocr::normalize(&line.text))
                     .collect();
                 (!joined.is_empty()).then_some(joined)
+            };
+            let read_norm = |area: Rect| read_norm_site(crate::OcrSite::EntryTitle, area);
+            // Service captions ("訓練\n免費", "休息\n無法使用", "冥想\n無法使用") span
+            // two lines, so prefer the detector-backed EntryList pass first.
+            let read_multiline = |area: Rect| {
+                read_norm_site(crate::OcrSite::EntryList, area)
+                    .or_else(|| read_norm(area))
             };
             if read_norm(Rect {
                 x: 1120,
@@ -2292,7 +2322,7 @@ impl<'a> Recognizer<'a> {
             })
             .is_some_and(|text| text.contains("离开"))
             {
-                let meditation_off = read_norm(Rect {
+                let meditation_off = read_multiline(Rect {
                     x: 980,
                     y: 415,
                     w: 145,
@@ -2300,14 +2330,14 @@ impl<'a> Recognizer<'a> {
                 })
                 .is_some_and(|text| text.contains("无法使用"));
                 let safety_service = meditation_off
-                    || read_norm(Rect {
+                    || read_multiline(Rect {
                         x: 980,
                         y: 115,
                         w: 160,
                         h: 80,
                     })
                     .is_some_and(|text| text.contains("训练") || text.contains("无法使用"))
-                    || read_norm(Rect {
+                    || read_multiline(Rect {
                         x: 355,
                         y: 525,
                         w: 140,
@@ -2316,7 +2346,7 @@ impl<'a> Recognizer<'a> {
                     .is_some_and(|text| {
                         text.contains("休息") || text.contains("免费") || text.contains("无法使用")
                     })
-                    || read_norm(Rect {
+                    || read_multiline(Rect {
                         x: 370,
                         y: 65,
                         w: 200,

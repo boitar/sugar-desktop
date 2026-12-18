@@ -37,6 +37,33 @@ pub(crate) fn site_image(site: OcrSite, crop: Crop<'_>) -> RgbImage {
             *rgb = [if low < 173 && high - low > 24 { 0 } else { 255 }; 3];
         }
     }
+    if site == OcrSite::MemoryTitle {
+        // Rare (blue) and Mythic (purple) memory titles carry a bright neon glow halo
+        // that drops PP-OCR confidence below MIN_CONFIDENCE. Only rewrite crops that
+        // genuinely contain colored glow strokes so white/neutral/orange crops stay intact.
+        let mut blue_core = 0usize;
+        let mut purple_core = 0usize;
+        for &image::Rgb([r, g, b]) in image.pixels() {
+            if g >= 175 && b >= 225 && b.saturating_sub(r) >= 55 {
+                blue_core += 1;
+            } else if r >= 195 && b >= 215 && r.saturating_sub(g) >= 35 {
+                purple_core += 1;
+            }
+        }
+        if blue_core >= 60 {
+            for image::Rgb(rgb) in image.pixels_mut() {
+                let [r, g, b] = *rgb;
+                let ink = g >= 165 && b >= 215 && b.saturating_sub(r) >= 45;
+                *rgb = if ink { [248, 248, 248] } else { [18, 18, 24] };
+            }
+        } else if purple_core >= 60 {
+            for image::Rgb(rgb) in image.pixels_mut() {
+                let [r, g, b] = *rgb;
+                let ink = r >= 185 && b >= 205 && r.saturating_sub(g) >= 30;
+                *rgb = if ink { [248, 248, 248] } else { [18, 18, 24] };
+            }
+        }
+    }
     let (width, height) = match site {
         OcrSite::MaskEngravingReceipt | OcrSite::GearMarkEffectRaw => return image,
         OcrSite::CrystalDialog | OcrSite::CodexConfirmation if image.width() >= 400 => {
@@ -612,5 +639,33 @@ mod tests {
         ] {
             assert_eq!(credits(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn memory_title_strips_blue_glow_halo_without_touching_white_titles() {
+        let area = Rect {
+            x: 10,
+            y: 10,
+            w: 40,
+            h: 20,
+        };
+        let mut rgba = vec![0; sugar_vision::FRAME_BYTES];
+        for y in area.y..area.y + area.h {
+            for x in area.x..area.x + area.w {
+                let i = ((y * 1280 + x) * 4) as usize;
+                rgba[i..i + 3].copy_from_slice(&[27, 64, 249]);
+            }
+        }
+        for y in area.y + 5..area.y + 15 {
+            for x in area.x + 5..area.x + 15 {
+                let i = ((y * 1280 + x) * 4) as usize;
+                rgba[i..i + 3].copy_from_slice(&[139, 232, 255]);
+            }
+        }
+        let frame = RgbaFrame::new(rgba).unwrap();
+        let crop = frame.view(Rotation::Normal, None).crop(area).unwrap();
+        let prepared = site_image(OcrSite::MemoryTitle, crop);
+        assert!(prepared.get_pixel(2, 2).0[2] < 40, "halo darkened");
+        assert!(prepared.get_pixel(20, 20).0[0] >= 220, "stroke core whitened");
     }
 }
