@@ -65,6 +65,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-gnu-v1
 
       - name: Download TW catalogs & runtime from draft release (when available)
         env:

@@ -36,6 +36,8 @@ jobs:
   release-windows-tw:
     name: Build & Publish Windows x64 (zh-TW)
     runs-on: windows-latest
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
@@ -90,6 +92,9 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-gnu-v1
+          cache-on-failure: "true"
 
       - name: Download TW build assets from draft release
         env:
@@ -190,42 +195,17 @@ jobs:
           retention-days: 14
 
       - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag = $env:RELEASE_TAG
-          $zipFile = (Get-ChildItem -Path "dist" -Filter "Sugar-*-win-x64.zip" | Select-Object -First 1).FullName
-          $shaFile = (Resolve-Path "dist/SHA-256.txt").Path
-          $notesFile = (Resolve-Path "dist/RELEASE_NOTES.md").Path
-          $title = "友纪战力巡查终端 $tag（国际服繁中版）"
-
-          $prevPref = $ErrorActionPreference
-          $ErrorActionPreference = "Continue"
-          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevPref
-
-          if ($exists) {
-            Write-Host "Release $tag already exists; updating assets and notes..."
-            gh release upload $tag $zipFile $shaFile --clobber --repo $env:GITHUB_REPOSITORY
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title $title --notes-file $notesFile --repo $env:GITHUB_REPOSITORY
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $flags = @(
-              "release", "create", $tag,
-              $zipFile, $shaFile,
-              "--repo", $env:GITHUB_REPOSITORY,
-              "--target", $env:GITHUB_SHA,
-              "--title", $title,
-              "--notes-file", $notesFile
-            )
-            if ("${{ inputs.prerelease }}" -eq "true") {
-              $flags += "--prerelease"
-            }
-            if ("${{ inputs.draft }}" -eq "true") {
-              $flags += "--draft"
-            }
-            & gh @flags
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          target_commitish: ${{ github.event_name == 'workflow_dispatch' && github.sha || '' }}
+          name: 友纪战力巡查终端 ${{ env.RELEASE_TAG }}（国际服繁中版）
+          body_path: dist/RELEASE_NOTES.md
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ inputs.prerelease == true }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/Sugar-*-win-x64.zip
+            dist/SHA-256.txt
