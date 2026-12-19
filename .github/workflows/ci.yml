@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -41,6 +41,7 @@ jobs:
         with:
           msystem: MINGW64
           update: true
+          suppress-deprecation-warnings: msystem-mingw64
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
@@ -65,25 +66,64 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Cache public upstream runtime for settings tests
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}\ci-runtime
-          key: ci-upstream-runtime-v0.2.20
-
-      - name: Prepare SUGAR_REPLAY_RUNTIME from audited public v0.2.20 kit
+      - name: Download TW catalogs & runtime from draft release (when available)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP "ci-runtime"
-          $runtimePath = Join-Path $dir "runtime-data.zip"
-          if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-            python -c "import pathlib, sys; sys.path.insert(0, 'tools'); import package_tw_release as p; kit = p.load_upstream_kit(pathlib.Path(sys.argv[1]), None); pathlib.Path(sys.argv[2]).write_bytes(kit[p.RUNTIME_REL]); print('Extracted runtime-data.zip:', len(kit[p.RUNTIME_REL]), 'bytes')" "$dir" "$runtimePath"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $headers = @{
+            Authorization          = "Bearer $env:GITHUB_TOKEN"
+            Accept                 = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
           }
-          "SUGAR_REPLAY_RUNTIME=$runtimePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases?per_page=100" -Headers $headers
+          $draft = $releases | Where-Object {
+            $_.draft -eq $true -and ($_.name -eq "tw-build-assets" -or $_.tag_name -eq "tw-build-assets")
+          } | Select-Object -First 1
+
+          if ($draft) {
+            $dlHeaders = @{
+              Authorization = "Bearer $env:GITHUB_TOKEN"
+              Accept        = "application/octet-stream"
+            }
+            foreach ($assetName in @("tw-catalogs.zip", "tw-runtime-data.zip")) {
+              $asset = $draft.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+              if (-not $asset) {
+                throw "Asset '$assetName' not found in draft release 'tw-build-assets'."
+              }
+              $dest = Join-Path $env:RUNNER_TEMP $assetName
+              Invoke-WebRequest -Uri $asset.url -Headers $dlHeaders -OutFile $dest
+              python -m zipfile -t $dest
+              if ($LASTEXITCODE -ne 0) { throw "Downloaded archive failed integrity check: $assetName" }
+              Write-Host "Downloaded & verified $assetName ($((Get-Item $dest).Length) bytes)"
+            }
+            $catalogDir = Join-Path $env:RUNNER_TEMP "tw-catalogs"
+            if (Test-Path $catalogDir) { Remove-Item -Recurse -Force $catalogDir }
+            Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "tw-catalogs.zip") -DestinationPath $catalogDir -Force
+            $runtimePath = Join-Path $env:RUNNER_TEMP "tw-runtime-data.zip"
+            "SUGAR_LOCAL_CATALOGS=$catalogDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "SUGAR_REPLAY_RUNTIME=$runtimePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "HAS_LOCAL_CATALOGS=1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Host "Draft release 'tw-build-assets' not accessible (e.g. fork PR); falling back to public runtime."
+            $dir = Join-Path $env:RUNNER_TEMP "ci-runtime"
+            $runtimePath = Join-Path $dir "runtime-data.zip"
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            python -c "import pathlib, sys; sys.path.insert(0, 'tools'); import package_tw_release as p; kit = p.load_upstream_kit(pathlib.Path(sys.argv[1]), None); pathlib.Path(sys.argv[2]).write_bytes(kit[p.RUNTIME_REL])" "$dir" "$runtimePath"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "SUGAR_REPLAY_RUNTIME=$runtimePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            "HAS_LOCAL_CATALOGS=0" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
 
       - name: Run Rust workspace unit tests
-        run: cargo test --workspace --locked -- --test-threads=4
+        run: |
+          if ($env:HAS_LOCAL_CATALOGS -eq "1") {
+            cargo test --workspace --locked -- --test-threads=4
+          } else {
+            cargo test --workspace --locked -- --test-threads=4 `
+              --skip only_the_free_skip_text_with_both_footer_buttons_can_confirm `
+              --skip affix_whitelist_checks_all_families_with_pixel_and_tier_evidence `
+              --skip appraisal_fixed_choice_rejects_changed_order_or_an_unrelated_branch
+          }
 
       - name: Run Python packaging unit tests
         run: python -m unittest discover -s tools -p "test_*.py" -v
