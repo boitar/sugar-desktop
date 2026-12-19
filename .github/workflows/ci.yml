@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - feat/zh-tw-global
+      - main
+  pull_request:
+    branches:
+      - feat/zh-tw-global
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PYTHONUTF8: "1"
+
+jobs:
+  test-windows-gnu:
+    name: Windows GNU Test Suite
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW64 (gcc, windres, dlltool)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Expose MinGW64 bin to PATH
+        shell: msys2 {0}
+        run: |
+          cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+          which gcc windres dlltool
+
+      - name: Setup Rust toolchain (stable-x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Verify toolchain
+        run: |
+          rustc -vV
+          cargo --version
+          where.exe gcc windres dlltool
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache public upstream runtime for settings tests
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ci-runtime
+          key: ci-upstream-runtime-v0.2.20
+
+      - name: Prepare SUGAR_REPLAY_RUNTIME from audited public v0.2.20 kit
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "ci-runtime"
+          $runtimePath = Join-Path $dir "runtime-data.zip"
+          if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            python -c "import pathlib, sys; sys.path.insert(0, 'tools'); import package_tw_release as p; kit = p.load_upstream_kit(pathlib.Path(sys.argv[1]), None); pathlib.Path(sys.argv[2]).write_bytes(kit[p.RUNTIME_REL]); print('Extracted runtime-data.zip:', len(kit[p.RUNTIME_REL]), 'bytes')" "$dir" "$runtimePath"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          "SUGAR_REPLAY_RUNTIME=$runtimePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --locked -- --test-threads=4
+
+      - name: Run Python packaging unit tests
+        run: python -m unittest discover -s tools -p "test_*.py" -v

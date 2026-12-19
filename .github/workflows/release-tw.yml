@@ -1,0 +1,230 @@
+name: Release Global zh-TW
+
+on:
+  push:
+    tags:
+      - "v*-tw*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.22-tw.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Create GitHub Release as draft"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  PYTHONUTF8: "1"
+
+jobs:
+  release-windows-tw:
+    name: Build & Publish Windows x64 (zh-TW)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Resolve release tag
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}".Trim()
+          } else {
+            $tag = "${{ github.ref_name }}".Trim()
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag must not be empty."
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+-tw(\.[0-9]+|[A-Za-z0-9._-]*)$') {
+            throw "Release tag '$tag' does not match expected pattern vX.Y.Z-tw..."
+          }
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Target release tag: $tag"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup MSYS2 MinGW64 (gcc, windres, dlltool)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+
+      - name: Expose MinGW64 bin to PATH
+        shell: msys2 {0}
+        run: |
+          cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+          which gcc windres dlltool
+
+      - name: Setup Rust toolchain (stable-x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Verify toolchain
+        run: |
+          rustc -vV
+          cargo --version
+          where.exe gcc windres dlltool
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download TW build assets from draft release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $headers = @{
+            Authorization          = "Bearer $env:GITHUB_TOKEN"
+            Accept                 = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases?per_page=100" -Headers $headers
+          $draft = $releases | Where-Object {
+            $_.draft -eq $true -and ($_.name -eq "tw-build-assets" -or $_.tag_name -eq "tw-build-assets")
+          } | Select-Object -First 1
+          if (-not $draft) {
+            throw "Draft release 'tw-build-assets' not found in $env:GITHUB_REPOSITORY."
+          }
+
+          $dlHeaders = @{
+            Authorization = "Bearer $env:GITHUB_TOKEN"
+            Accept        = "application/octet-stream"
+          }
+          foreach ($assetName in @("tw-catalogs.zip", "tw-runtime-data.zip")) {
+            $asset = $draft.assets | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+            if (-not $asset) {
+              throw "Asset '$assetName' not found in draft release 'tw-build-assets'."
+            }
+            $dest = Join-Path $env:RUNNER_TEMP $assetName
+            Invoke-WebRequest -Uri $asset.url -Headers $dlHeaders -OutFile $dest
+            python -m zipfile -t $dest
+            if ($LASTEXITCODE -ne 0) { throw "Downloaded archive failed integrity check: $assetName" }
+            Write-Host "Downloaded & verified $assetName ($((Get-Item $dest).Length) bytes)"
+          }
+
+          $catalogDir = Join-Path $env:RUNNER_TEMP "tw-catalogs"
+          if (Test-Path $catalogDir) { Remove-Item -Recurse -Force $catalogDir }
+          Expand-Archive -Path (Join-Path $env:RUNNER_TEMP "tw-catalogs.zip") -DestinationPath $catalogDir -Force
+
+          $expectedCatalogs = @(
+            "event-text-orders.json",
+            "item-ocr-text.json",
+            "mask-ocr-patterns.json",
+            "patterns.json",
+            "power_receipts.json",
+            "s4-reflections.json",
+            "settings-catalog.json",
+            "treasury-prompt-v3-111.json"
+          )
+          foreach ($file in $expectedCatalogs) {
+            $full = Join-Path $catalogDir $file
+            if (-not (Test-Path -LiteralPath $full -PathType Leaf)) {
+              throw "Missing extracted catalog file: $file"
+            }
+          }
+          $runtimePath = Join-Path $env:RUNNER_TEMP "tw-runtime-data.zip"
+          "SUGAR_LOCAL_CATALOGS=$catalogDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "SUGAR_REPLAY_RUNTIME=$runtimePath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "SUGAR_LOCAL_CATALOGS=$catalogDir"
+          Write-Host "SUGAR_REPLAY_RUNTIME=$runtimePath"
+
+      - name: Run Rust workspace unit tests (with TW catalogs)
+        run: cargo test --workspace --locked -- --test-threads=4
+
+      - name: Run Python packaging unit tests
+        run: python -m unittest discover -s tools -p "test_*.py" -v
+
+      - name: Build release binary (sugar-desktop)
+        run: cargo build --release --locked -p sugar-desktop
+
+      - name: Cache upstream portable kit & PP-OCRv5 models
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\tw-pkg-cache
+          key: tw-pkg-assets-v1-${{ hashFiles('docs/ocr-model-sources.json') }}
+
+      - name: Assemble & verify TW portable release archive
+        run: |
+          $runtimeZip = Join-Path $env:RUNNER_TEMP "tw-runtime-data.zip"
+          $cacheDir = Join-Path $env:RUNNER_TEMP "tw-pkg-cache"
+          python tools/package_tw_release.py `
+            --tag "$env:RELEASE_TAG" `
+            --exe "target/release/sugar-desktop.exe" `
+            --runtime "$runtimeZip" `
+            --output "dist" `
+            --cache "$cacheDir" `
+            --notes-out "dist/RELEASE_NOTES.md"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sugar-${{ env.RELEASE_TAG }}-win-x64
+          path: |
+            dist/Sugar-*.zip
+            dist/SHA-256.txt
+            dist/release.json
+            dist/RELEASE_NOTES.md
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $zipFile = (Get-ChildItem -Path "dist" -Filter "Sugar-*-win-x64.zip" | Select-Object -First 1).FullName
+          $shaFile = (Resolve-Path "dist/SHA-256.txt").Path
+          $notesFile = (Resolve-Path "dist/RELEASE_NOTES.md").Path
+          $title = "友纪战力巡查终端 $tag（国际服繁中版）"
+
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevPref
+
+          if ($exists) {
+            Write-Host "Release $tag already exists; updating assets and notes..."
+            gh release upload $tag $zipFile $shaFile --clobber --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title $title --notes-file $notesFile --repo $env:GITHUB_REPOSITORY
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $flags = @(
+              "release", "create", $tag,
+              $zipFile, $shaFile,
+              "--repo", $env:GITHUB_REPOSITORY,
+              "--target", $env:GITHUB_SHA,
+              "--title", $title,
+              "--notes-file", $notesFile
+            )
+            if ("${{ inputs.prerelease }}" -eq "true") {
+              $flags += "--prerelease"
+            }
+            if ("${{ inputs.draft }}" -eq "true") {
+              $flags += "--draft"
+            }
+            & gh @flags
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
