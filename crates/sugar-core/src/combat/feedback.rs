@@ -9,6 +9,11 @@ pub(super) fn near(a: LogicalPoint, b: LogicalPoint) -> bool {
     a.0[0].abs_diff(b.0[0]) <= 6 && a.0[1].abs_diff(b.0[1]) <= 6
 }
 
+fn enemy_near(a: LogicalPoint, b: LogicalPoint) -> bool {
+    // Large idle-swaying monsters can drift 8-14 px horizontally between frames.
+    a.0[0].abs_diff(b.0[0]) <= 18 && a.0[1].abs_diff(b.0[1]) <= 12
+}
+
 fn same_card(a: Option<CombatCard>, b: Option<CombatCard>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -16,7 +21,11 @@ fn same_card(a: Option<CombatCard>, b: Option<CombatCard>) -> bool {
             a.cost == b.cost
                 && a.kind == b.kind
                 && near(a.point, b.point)
-                && (a.identity == b.identity || same_art(a, b))
+                && (a.kind == CardKind::Status
+                    || a.identity == b.identity
+                    || (a.identity != 0
+                        && b.identity != 0
+                        && (a.identity ^ b.identity).count_ones() <= 6))
         }
         _ => false,
     }
@@ -68,7 +77,11 @@ fn stable_board(a: &CombatView, b: &CombatView) -> bool {
         && a.manual_lock == b.manual_lock
         && a.manual_toolbar == b.manual_toolbar
         && a.ap == b.ap
-        && a.end_turn == b.end_turn
+        && match (a.end_turn, b.end_turn) {
+            (None, None) => true,
+            (Some(x), Some(y)) => near(x, y),
+            _ => false,
+        }
         && same_hand(a, b)
         && a.enemy_counts == b.enemy_counts
         && a.enemies
@@ -76,7 +89,7 @@ fn stable_board(a: &CombatView, b: &CombatView) -> bool {
             .zip(&b.enemies)
             .all(|(&x, &y)| match (x, y) {
                 (None, None) => true,
-                (Some(x), Some(y)) => near(x, y),
+                (Some(x), Some(y)) => enemy_near(x, y),
                 _ => false,
             })
         && (a.signature == 0) == (b.signature == 0)
@@ -248,6 +261,10 @@ impl Pending {
                         .is_some_and(|(cost, (before, after))| {
                             cost != 0 && before.checked_sub(after) == Some(cost)
                         });
+                    let ap_gained = old
+                        .ap
+                        .zip(new.ap)
+                        .is_some_and(|(before, after)| after > before);
                     let spent_card = selected_copy_left(old, new, slot);
                     if is < was && !spent_card && elapsed < INPUT_RESULT_MS {
                         return VerifyShorterHand;
@@ -255,12 +272,13 @@ impl Pending {
                     if is >= was
                         && spent_card
                         && !paid
+                        && !ap_gained
                         && elapsed >= 1_100
                         && new.hand.iter().take(is.into()).all(Option::is_some)
                     {
                         return AdvancedWithoutReceipt;
                     }
-                    spent_card && (is < was || paid)
+                    spent_card && (is < was || paid || ap_gained)
                 } else {
                     false
                 }

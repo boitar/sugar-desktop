@@ -228,3 +228,218 @@ fn tw_scaled_ap_three_with_y665_upper_left_serif_is_not_misread_as_nine() {
     let frame = RgbaFrame::new(raw).unwrap();
     assert_eq!(read(frame.view(Rotation::Normal, None), false).ap, Some(0));
 }
+
+#[test]
+fn tw_hand_count_reads_one_and_seven_and_neutral_gray_zero_ap_over_warm_art() {
+    const INK: [u8; 3] = [235; 3];
+    // 01/10 (vertical stroke at x=647..=648, y=694..=708, empty flanks x=641 & x=654)
+    let mut one_raw = vec![0; FRAME_BYTES];
+    paint_hand_counter_shell(&mut one_raw);
+    paint_rect(&mut one_raw, 647..=648, 694..=708, INK);
+    paint(&mut one_raw, 645, 696, INK);
+    let frame_one = RgbaFrame::new(one_raw).unwrap();
+    assert_eq!(
+        read(frame_one.view(Rotation::Normal, None), false).hand_count,
+        Some(1)
+    );
+
+    // 07/10 (top bar + upper-right diagonal descending through (647,701) to (645,706))
+    let mut seven_raw = vec![0; FRAME_BYTES];
+    paint_hand_counter_shell(&mut seven_raw);
+    paint_rect(&mut seven_raw, 642..=652, 694..=695, INK);
+    paint_rect(&mut seven_raw, 649..=651, 696..=698, INK);
+    paint_rect(&mut seven_raw, 646..=648, 699..=702, INK);
+    paint_rect(&mut seven_raw, 644..=646, 703..=708, INK);
+    let frame_seven = RgbaFrame::new(seven_raw).unwrap();
+    assert_eq!(
+        read(frame_seven.view(Rotation::Normal, None), false).hand_count,
+        Some(7)
+    );
+
+    // Neutral-gray AP 0 (175,175,175) surrounded by warm bright pink card art (220,170,180)
+    // where plain min>=165 fills the hollow center, so only the low-chroma zero_ink pass reads 0.
+    let mut zero_raw = vec![0; FRAME_BYTES];
+    paint_hand_counter_shell(&mut zero_raw);
+    paint_tw_hand_digit(&mut zero_raw, 5);
+    paint_rect(&mut zero_raw, 620..=660, 648..=690, [220, 170, 180]);
+    const NEUTRAL_ZERO: [u8; 3] = [175, 175, 175];
+    paint_rect(&mut zero_raw, 628..=652, 655..=658, NEUTRAL_ZERO);
+    paint_rect(&mut zero_raw, 628..=652, 682..=685, NEUTRAL_ZERO);
+    paint_rect(&mut zero_raw, 628..=632, 658..=682, NEUTRAL_ZERO);
+    paint_rect(&mut zero_raw, 648..=652, 658..=682, NEUTRAL_ZERO);
+    let frame_zero = RgbaFrame::new(zero_raw).unwrap();
+    assert_eq!(
+        read(frame_zero.view(Rotation::Normal, None), false).ap,
+        Some(0)
+    );
+}
+
+#[test]
+fn filled_keyhole_padlock_sets_manual_lock_and_reads_speed() {
+    const WHITE: [u8; 3] = [245; 3];
+    const GOLD: [u8; 3] = [242, 211, 154];
+    let mut raw = vec![0; FRAME_BYTES];
+    // Menu hamburger
+    for y in [25, 37, 50] {
+        paint(&mut raw, 1225, y, WHITE);
+    }
+    // Filled keyhole padlock centered at (1063, 38)
+    let (cx, cy) = (1063_usize, 38_usize);
+    paint_rect(&mut raw, cx - 5..=cx + 5, cy - 1..=cy + 8, [220, 220, 220]);
+    paint_rect(&mut raw, cx - 1..=cx + 1, cy + 2..=cy + 5, [70, 70, 70]); // dark keyhole
+    paint_rect(&mut raw, cx - 4..=cx + 4, cy - 9..=cy - 8, [200, 200, 200]); // top shackle
+    paint_rect(&mut raw, cx - 4..=cx - 3, cy - 8..=cy - 1, [200, 200, 200]);
+    paint_rect(&mut raw, cx + 3..=cx + 4, cy - 8..=cy - 1, [200, 200, 200]);
+    // Outer ring segments
+    paint_rect(&mut raw, cx - 2..=cx + 2, cy - 18..=cy - 16, [210, 210, 210]);
+    paint_rect(&mut raw, cx - 2..=cx + 2, cy + 16..=cy + 18, [210, 210, 210]);
+    paint_rect(&mut raw, cx - 18..=cx - 16, cy..=cy + 4, [210, 210, 210]);
+    paint_rect(&mut raw, cx + 16..=cx + 18, cy - 5..=cy - 2, [210, 210, 210]);
+    // Active gold speed arrows at x=1146
+    for &(dx, y) in &[
+        (-16, 30),
+        (-16, 38),
+        (-16, 46),
+        (-10, 30),
+        (-7, 32),
+        (-4, 35),
+        (0, 38),
+        (-6, 42),
+        (-12, 47),
+        (4, 29),
+        (10, 33),
+        (15, 38),
+        (7, 45),
+        (0, 49),
+    ] {
+        paint(&mut raw, (1146 + dx) as usize, y as usize, GOLD);
+    }
+    let view = toolbar(raw);
+    assert!(view.manual_lock);
+    assert_eq!(view.speed, Some(true));
+    assert_eq!(view.speed_point, Some(point(1146, 38)));
+}
+
+#[test]
+fn boss_stunned_closely_spaced_and_ultra_low_hp_enemies_are_detected() {
+    const RED: [u8; 3] = [240, 60, 120];
+    const BOSS_PINK: [u8; 3] = [245, 50, 140];
+    const EMPTY: [u8; 3] = [66, 68, 72];
+    const WHITE: [u8; 3] = [230, 230, 230];
+    const WARM_SKY: [u8; 3] = [68, 52, 34];
+
+    // 1. Boss hot-pink stripe + solid bright-pink countdown diamond at x=700, y=150.
+    let mut boss_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut boss_raw, 700..=860, 150..=156, BOSS_PINK);
+    let (bcx, bcy) = (700 - 32, 150 + 9);
+    for dy in -26_i32..=26 {
+        let span = 28 - dy.abs();
+        paint_rect(
+            &mut boss_raw,
+            (bcx - span) as usize..=(bcx + span) as usize,
+            (bcy + dy) as usize..=(bcy + dy) as usize,
+            RED,
+        );
+    }
+    let mut boss_view = CombatView::default();
+    enemies(
+        RgbaFrame::new(boss_raw).unwrap().view(Rotation::Normal, None),
+        &mut boss_view,
+    );
+    assert_eq!(boss_view.enemies[0], Some(point(800, 350)));
+
+    // 2. Two closely spaced (~115px apart) stunned enemies over warm golden-brown desert sky.
+    let mut stunned_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut stunned_raw, 500..=1200, 100..=260, WARM_SKY);
+    for ex in [720_usize, 835] {
+        paint_rect(&mut stunned_raw, ex..=ex + 90, 180..=184, [248, 85, 127]);
+        let (sx, sy) = (ex - 25, 180 + 6);
+        for d in -4_i32..=4 {
+            paint(&mut stunned_raw, (sx as i32 + d) as usize, (sy as i32 + d) as usize, WHITE);
+            paint(&mut stunned_raw, (sx as i32 + d) as usize, (sy as i32 - d) as usize, WHITE);
+        }
+    }
+    let mut stunned_view = CombatView::default();
+    enemies(
+        RgbaFrame::new(stunned_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        &mut stunned_view,
+    );
+    assert_eq!(stunned_view.enemies[0], Some(point(720 + 67, 361)));
+    assert_eq!(stunned_view.enemies[1], Some(point(835 + 67, 361)));
+
+    // 3. Ultra-low-HP (<2%) enemy with empty gray track + stunned X diamond at x=813, y=135.
+    let mut empty_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut empty_raw, 813..=940, 135..=138, EMPTY);
+    let (sx, sy) = (813 - 25, 135 + 6);
+    for d in -4_i32..=4 {
+        paint(&mut empty_raw, (sx as i32 + d) as usize, (sy as i32 + d) as usize, WHITE);
+        paint(&mut empty_raw, (sx as i32 + d) as usize, (sy as i32 - d) as usize, WHITE);
+    }
+    let mut empty_view = CombatView::default();
+    enemies(
+        RgbaFrame::new(empty_raw).unwrap().view(Rotation::Normal, None),
+        &mut empty_view,
+    );
+    assert_eq!(empty_view.enemies[0], Some(point(813 + 67, 317)));
+}
+
+#[test]
+fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected() {
+    use sugar_core::combat::CardKind;
+    // 2-card hand: slot 0 at expected (560, 558), slot 1 at expected (720, 558).
+    let mut raw = vec![0; FRAME_BYTES];
+    paint_hand_counter_shell(&mut raw);
+    // Paint `2` for 02/10 hand count (top, upper-right, mid, lower-left, bottom bars).
+    const INK: [u8; 3] = [235; 3];
+    paint_rect(&mut raw, 642..=652, 694..=695, INK);
+    paint_rect(&mut raw, 651..=653, 695..=700, INK);
+    paint_rect(&mut raw, 642..=652, 700..=701, INK);
+    paint_rect(&mut raw, 641..=643, 701..=707, INK);
+    paint_rect(&mut raw, 642..=652, 707..=708, INK);
+    // Non-zero AP 3
+    paint_rect(&mut raw, 628..=652, 656..=659, [255; 3]);
+    paint_rect(&mut raw, 634..=652, 668..=673, [255; 3]);
+    paint_rect(&mut raw, 628..=652, 682..=686, [255; 3]);
+    paint_rect(&mut raw, 648..=652, 659..=682, [255; 3]);
+    // End turn button ring at [1140, 624] so hand scanning runs.
+    for dy in -36_i32..=36 {
+        for dx in -36_i32..=36 {
+            let d2 = dx * dx + dy * dy;
+            if (30 * 30..=34 * 34).contains(&d2) {
+                paint(&mut raw, (1140 + dx) as usize, (624 + dy) as usize, [180, 225, 255]);
+            }
+        }
+    }
+    paint_rect(&mut raw, 1134..=1146, 620..=628, [245; 3]);
+
+    // Slot 0: Golden-haloed Power badge (65, 188, 105) at expected (523, 557) + discounted green `0`.
+    paint_rect(&mut raw, 517..=529, 551..=563, [65, 188, 105]);
+    paint_rect(&mut raw, 521..=525, 554..=560, [250; 3]);
+    // Discounted green `0` centered around (502, 545).
+    const LIME: [u8; 3] = [215, 255, 155];
+    paint_rect(&mut raw, 494..=510, 535..=538, LIME);
+    paint_rect(&mut raw, 494..=510, 552..=555, LIME);
+    paint_rect(&mut raw, 494..=497, 538..=552, LIME);
+    paint_rect(&mut raw, 507..=510, 538..=552, LIME);
+
+    // Slot 1: Neon-purple Mental Breakdown badge (176, 51, 255) at expected (699, 555).
+    paint_rect(&mut raw, 693..=705, 549..=561, [176, 51, 255]);
+    paint_rect(&mut raw, 697..=701, 552..=558, [250; 3]);
+
+    // Add minimal card art contrast so identity() != 0.
+    paint_rect(&mut raw, 503..=543, 570..=620, [90, 120, 150]);
+    paint_rect(&mut raw, 513..=533, 580..=610, [210, 220, 230]);
+    paint_rect(&mut raw, 679..=719, 570..=620, [110, 70, 140]);
+    paint_rect(&mut raw, 689..=709, 580..=610, [230, 190, 240]);
+
+    let frame = RgbaFrame::new(raw).unwrap();
+    let hand = super::cards::hand(frame.view(Rotation::Normal, None), 2);
+    let c0 = hand[0].expect("golden-haloed Power card");
+    assert_eq!(c0.kind, CardKind::Power);
+    assert_eq!(c0.cost, Some(0));
+    let c1 = hand[1].expect("Mental Breakdown Status card");
+    assert_eq!(c1.kind, CardKind::Status);
+    assert_eq!(c1.cost, None);
+}

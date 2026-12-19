@@ -44,6 +44,7 @@ pub enum SortiePanel {
     ChooseMember,
     Unavailable,
     Command,
+    Summary,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -66,7 +67,9 @@ impl SortieEvidence {
             || frame.flags.overlay_incomplete
             || frame.flags.crystal_spend.is_some()
             || frame.quality == FrameQuality::Incomplete
-            || (frame.page == PageId::NetworkDialog && frame.subtype == Some(3))
+            || (frame.page == PageId::NetworkDialog
+                && frame.subtype == Some(3)
+                && self.panel != SortiePanel::Resume)
             || (matches!(frame.page, PageId::CharacterFlash | PageId::CharacterCopy)
                 && !matches!(
                     self.panel,
@@ -294,7 +297,7 @@ impl SortieState {
             {
                 return self.takeover("未从出击入口进入，无法区分当前对局，请手动接管");
             }
-            if inside {
+            if inside || self.run == Run::Entering {
                 self.run = Run::InProgress;
                 self.entry_actions = 0;
             }
@@ -373,7 +376,6 @@ impl SortieState {
             | PageId::Waypoint50
             | PageId::ClinicReport
             | PageId::Clinic
-            | PageId::Settlement
             | PageId::PowerNotice
             | PageId::CollapseNotice
             | PageId::ExplorationResult => {
@@ -482,6 +484,11 @@ impl SortieState {
                     "出击结果已核对，前往下一步",
                 )
             }
+            Summary => (
+                ActionTag::SortieContinue,
+                view.button,
+                "确认出击详情，前往下一步",
+            ),
             _ => (ActionTag::SortieOpen, None, "复核出击页面"),
         };
         if let Some((previous, at, uncertain)) = self.last_send {

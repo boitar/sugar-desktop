@@ -466,3 +466,109 @@ fn historical_home_frames_if_supplied_use_the_verified_shortcut_in_both_orientat
     assert!(n > 0, "empty home fixture folder");
     eprintln!("verified {n} home frames (both orientations)");
 }
+
+#[test]
+fn tw_formation_icon_price_empty_slot_choose_member_resume_and_summary() {
+    // Active TW Formation with violet pill + Aether canister icon + "10" + "建議 LV.60" excluded.
+    let (frame, mut provider) = labels(
+        &["出擊", "危險變數", "可獲得戰利品", "無法獲得存檔資料"],
+        &[
+            ("Lv.65", 905, 138, false),
+            ("建議", 904, 184, false),
+            ("LV.60", 1215, 184, false),
+            ("進入", 921, 656, false),
+            ("10", 1216, 659, false),
+        ],
+    );
+    let mut pixels = frame.bytes().to_vec();
+    // Paint violet pill to the right of "進入" (x=966..=1131, y=642..=670).
+    for y in 642..=670 {
+        for x in 966..=1131 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[138, 102, 198]);
+        }
+    }
+    // Paint cyan + violet Aether canister icon left of "10" (x=1148..=1200, y=641..=677).
+    for y in 648..=668 {
+        for x in 1158..=1168 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[120, 210, 235]);
+        }
+        for x in 1172..=1182 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[170, 110, 225]);
+        }
+    }
+    let formation = read(
+        RgbaFrame::new(pixels).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&provider),
+        config(),
+    );
+    assert_eq!(formation.panel, SortiePanel::Formation);
+    assert_eq!(formation.level, Some(65));
+    assert_eq!(formation.entry_cost, Some(10));
+    assert_eq!(formation.button, Some([921, 656].into()));
+
+    // Empty TW Formation (gray "進入" omitted by OCR, "戰鬥員配置" present) yields Formation with button=None.
+    provider.data.retain(|line| line.text != "進入");
+    provider.data.push(OcrLine {
+        text: "戰鬥員配置".into(),
+        rect: Some([102.0, 16.5, 238.0, 51.0]),
+    });
+    let empty_formation = read(
+        frame.view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&provider),
+        config(),
+    );
+    assert_eq!(empty_formation.panel, SortiePanel::Formation);
+    assert_eq!(empty_formation.level, Some(65));
+    assert_eq!(empty_formation.button, None);
+
+    // TW ChooseMember phrases (including recruit beacons and warning popups) always pause.
+    for phrases in [
+        vec!["請選擇第2位加入的戰鬥員。"],
+        vec!["發送會合訊號", "隨機戰鬥員中1名加入"],
+        vec!["隊伍人數不足，可能難以順利出擊"],
+    ] {
+        let view = replay(PageId::Unknown, &phrases, &[("進入", 921, 656, true)]);
+        assert_eq!(view.panel, SortiePanel::ChooseMember, "{phrases:?}");
+        assert_eq!(decide(view), RuleDecision::Hold(PauseReason::BattleTakeover));
+    }
+
+    // TW Resume ("有進行中的出擊資訊" + "是否要繼續進行" + "繼續進行").
+    let resume = replay(
+        PageId::NetworkDialog,
+        &["出擊：LV.65", "有進行中的出擊資訊。", "是否要繼續進行？"],
+        &[("繼續進行", 823, 552, true)],
+    );
+    assert_eq!(resume.panel, SortiePanel::Resume);
+    assert_eq!(resume.level, Some(65));
+    assert_eq!(resume.button, Some([823, 552].into()));
+
+    // TW 3-page ending: run record Summary -> Won (探索結果/完成/下一步) -> reward Summary (獎勵/確認).
+    let run_summary = replay(
+        PageId::Unknown,
+        &["危險變數", "所需時間", "完成時間", "分數", "外圍"],
+        &[("確認", 1188, 664, true)],
+    );
+    assert_eq!(run_summary.panel, SortiePanel::Summary);
+    assert_eq!(run_summary.button, Some([1188, 664].into()));
+
+    let won = replay(
+        PageId::Unknown,
+        &["探索結果", "完成"],
+        &[("出擊紀錄", 912, 660, false), ("下一步", 1183, 661, true)],
+    );
+    assert_eq!(won.panel, SortiePanel::Won);
+    assert_eq!(won.button, Some([1183, 661].into()));
+
+    let reward_summary = replay(
+        PageId::ExplorationResult,
+        &["LV.60", "獎勵"],
+        &[("出擊紀錄", 912, 660, false), ("確認", 1193, 661, true)],
+    );
+    assert_eq!(reward_summary.panel, SortiePanel::Summary);
+    assert_eq!(reward_summary.button, Some([1193, 661].into()));
+}

@@ -87,6 +87,8 @@ pub enum CardKind {
     Attack,
     Skill,
     Power,
+    /// Unplayable status/curse card (e.g. Wound / 狀態異常 with a ⊘ cost mark).
+    Status,
     #[default]
     Unknown,
 }

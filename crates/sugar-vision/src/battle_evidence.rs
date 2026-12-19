@@ -79,11 +79,22 @@ pub(super) fn read(pixels: Pixels<'_>, choice: bool) -> CombatView {
 fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
     let pink_color =
         |[r, g, b]: [i32; 3]| r > 223 && (66..=107).contains(&g) && (113..=163).contains(&b);
+    let boss_pink_color =
+        |[r, g, b]: [i32; 3]| r > 223 && (35..=65).contains(&g) && (113..=170).contains(&b);
     let shield_color =
         |[r, g, b]: [i32; 3]| r < 31 && (126..=173).contains(&g) && (191..=239).contains(&b);
+    let empty_color = |[r, g, b]: [i32; 3]| {
+        let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
+        lo >= 42 && hi <= 92 && hi - lo <= 16
+    };
     let pink = |x, y| pink_color(rgb(pixels, x, y));
+    let boss_pink = |x, y| boss_pink_color(rgb(pixels, x, y));
     let shield = |x, y| shield_color(rgb(pixels, x, y));
+    let empty = |x, y| empty_color(rgb(pixels, x, y));
+    let track = |x, y| pink(x, y) || empty(x, y);
+    let boss_track = |x, y| boss_pink(x, y) || empty(x, y);
     let mut used = 0;
+    let mut last_x = 514;
     // Each eligible stripe has at least 13 pixels. Probe in strides, then
     // refine the left edge. Keep the full y range for raised rear targets.
     let mut probe = 515;
@@ -94,25 +105,80 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
         for y in 36..=335 {
             let pixel = rgb(pixels, probe, y);
             let is_pink = pink_color(pixel);
-            if !is_pink && !shield_color(pixel) {
+            let is_boss = !is_pink && boss_pink_color(pixel);
+            let is_shield = !is_pink && !is_boss && shield_color(pixel);
+            let is_empty = !is_pink && !is_boss && !is_shield && empty_color(pixel);
+            if !is_pink && !is_boss && !is_shield && !is_empty {
                 continue;
             }
             let mut x = probe;
-            let same = |px| if is_pink { pink(px, y) } else { shield(px, y) };
-            while x > probe - 7 && same(x - 1) {
+            let same = |px| {
+                if is_pink {
+                    pink(px, y)
+                } else if is_boss {
+                    boss_pink(px, y)
+                } else if is_shield {
+                    shield(px, y)
+                } else {
+                    empty(px, y)
+                        || pink(px, y)
+                        || boss_pink(px, y)
+                        || rgb(pixels, px, y).into_iter().min().unwrap_or(0) >= 220
+                }
+            };
+            while x > 515 && same(x - 1) {
                 x -= 1;
             }
-            if !(515..=LAST_STRIPE).contains(&x) {
+            if !(515..=LAST_STRIPE).contains(&x) || x <= last_x {
                 continue;
             }
             let stripe = if is_pink {
-                !pink(x - 1, y)
+                let full = !pink(x - 1, y)
                     && !pink(x + 5, y - 1)
                     && pink(x + 12, y)
-                    && pink(x + 12, y + 4)
-                    && !pink(x + 12, y + 6)
-            } else {
+                    && pink(x + 12, y + 3)
+                    && !pink(x + 12, y + 6);
+                let low_hp = !pink(x - 1, y)
+                    && !pink(x + 1, y - 1)
+                    && pink(x + 2, y)
+                    && pink(x + 4, y + 3)
+                    && !pink(x + 4, y + 6)
+                    && track(x + 17, y)
+                    && track(x + 17, y + 3)
+                    && !track(x + 17, y + 6)
+                    && track(x + 30, y + 2);
+                full || low_hp
+            } else if is_boss {
+                let full = !boss_pink(x - 1, y)
+                    && !boss_pink(x + 5, y - 1)
+                    && boss_pink(x + 12, y)
+                    && boss_pink(x + 12, y + 4)
+                    && !boss_pink(x + 12, y + 9);
+                let low_hp = !boss_pink(x - 1, y)
+                    && !boss_pink(x + 1, y - 1)
+                    && boss_pink(x + 2, y)
+                    && boss_pink(x + 4, y + 4)
+                    && !boss_pink(x + 4, y + 9)
+                    && boss_track(x + 17, y)
+                    && boss_track(x + 17, y + 4)
+                    && !boss_track(x + 17, y + 9)
+                    && boss_track(x + 30, y + 2);
+                full || low_hp
+            } else if is_shield {
                 !shield(x - 1, y) && shield(x + 12, y) && shield(x + 20, y)
+            } else {
+                // Ultra-low HP (<2%): pink fill shrinks to 0-2 px / white damage cap,
+                // leaving the dark-bordered empty gray HP track + countdown diamond.
+                !empty(x + 12, y - 1)
+                    && !empty(x + 40, y - 1)
+                    && empty(x + 12, y)
+                    && empty(x + 12, y + 3)
+                    && !empty(x + 12, y + 6)
+                    && empty(x + 40, y + 2)
+                    && !empty(x + 40, y + 6)
+                    && !empty(x + 60, y - 1)
+                    && empty(x + 60, y + 2)
+                    && !empty(x + 60, y + 6)
             };
             if !stripe {
                 continue;
@@ -128,27 +194,117 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
             let solid = [-20, -12]
                 .into_iter()
                 .all(|dy| red(x - 36, y + dy) && red(x - 12, y + dy));
-            let standard = !solid
+            let standard = !is_boss
+                && !solid
                 && (-7..=8).any(|offset| {
                     diamond(0, -21 + offset)
                         && diamond(-12, -9 + offset)
                         && diamond(12, -9 + offset)
                 });
-            if !standard && !compact_diamond(&red, x, y) {
+            let boss = (is_boss || is_empty) && boss_diamond(&red, x, y);
+            let stunned = if is_boss {
+                boss_stunned_diamond(pixels, x, y)
+            } else {
+                stunned_diamond(pixels, x, y) || (is_empty && boss_stunned_diamond(pixels, x, y))
+            };
+            if !standard && !boss && !(!is_boss && compact_diamond(&red, x, y)) && !stunned {
                 continue;
             }
             // High, compact enemies can be airborne. Their centre is above
             // the normal minimum; aiming at y=317 can fall below the body.
-            let top = if standard { 317 } else { 259 };
-            view.enemies[used] = Some(point(x + 67, (y + 181).clamp(top, 404)));
-            view.enemy_counts[used] = counters::countdown(pixels, x - 26, y + 8);
-            view.enemy_vitals[used] = enemy_status::read(pixels, x, y, is_pink);
+            let top = if standard || boss || stunned { 317 } else { 259 };
+            view.enemies[used] = Some(if is_boss {
+                point(x + 100, (y + 200).clamp(top, 404))
+            } else {
+                point(x + 67, (y + 181).clamp(top, 404))
+            });
+            view.enemy_counts[used] = (!stunned)
+                .then(|| {
+                    let (cx, cy) = if is_boss {
+                        (x - 32, y + 9)
+                    } else {
+                        (x - 26, y + 8)
+                    };
+                    counters::countdown(pixels, cx, cy)
+                })
+                .flatten();
+            view.enemy_vitals[used] = enemy_status::read(pixels, x, y, is_pink || is_boss);
             used += 1;
-            probe = x + 118;
+            last_x = x;
+            probe = x + if is_boss { 200 } else { 96 };
             break;
         }
-        probe += 8;
+        probe += 3;
     }
+}
+
+// Boss enemies display a larger magenta-bordered countdown diamond (~54 px tall)
+// immediately left of their hot-pink HP stripe. Its interior turns solid bright
+// pink when the countdown drops low, so verify the four outer diamond corners
+// stay non-red rather than requiring a hollow center.
+fn boss_diamond(red: &impl Fn(i32, i32) -> bool, x: i32, y: i32) -> bool {
+    let hit = |px: i32, py: i32| {
+        (-2..=2).any(|ox| (-2..=2).any(|oy| red(px + ox, py + oy)))
+    };
+    (x - 36..=x - 28).any(|cx| {
+        (y + 6..=y + 12).any(|cy| {
+            hit(cx, cy - 26)
+                && hit(cx, cy + 26)
+                && hit(cx - 28, cy)
+                && hit(cx + 28, cy)
+                && !red(cx - 22, cy - 22)
+                && !red(cx + 22, cy - 22)
+                && !red(cx - 22, cy + 22)
+        })
+    })
+}
+
+fn boss_stunned_diamond(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
+    let white = |px, py| {
+        let [r, g, b] = rgb(pixels, px, py);
+        r.min(g).min(b) >= 145 && r.max(g).max(b) - r.min(g).min(b) <= 28
+    };
+    let dark = |px, py| rgb(pixels, px, py).into_iter().max().unwrap_or(255) <= 98;
+    let arm = |cx, cy, dx, dy| {
+        (-2..=2).any(|ox| (-2..=2).any(|oy| white(cx + dx + ox, cy + dy + oy)))
+    };
+    (x - 36..=x - 28).any(|cx| {
+        (y + 6..=y + 12).any(|cy| {
+            arm(cx, cy, 0, 0)
+                && arm(cx, cy, -6, -6)
+                && arm(cx, cy, 6, -6)
+                && arm(cx, cy, -6, 6)
+                && arm(cx, cy, 6, 6)
+                && [(0, -14), (0, 14), (-14, 0), (14, 0)]
+                    .into_iter()
+                    .all(|(dx, dy)| dark(cx + dx, cy + dy))
+        })
+    })
+}
+
+// Stunned / broken enemies replace the red countdown diamond with a dark
+// diamond containing a white × left of the HP bar.
+fn stunned_diamond(pixels: Pixels<'_>, x: i32, y: i32) -> bool {
+    let white = |px, py| {
+        let [r, g, b] = rgb(pixels, px, py);
+        r.min(g).min(b) >= 145 && r.max(g).max(b) - r.min(g).min(b) <= 28
+    };
+    let dark = |px, py| rgb(pixels, px, py).into_iter().max().unwrap_or(255) <= 98;
+    let arm = |cx, cy, dx, dy| {
+        (-1..=1).any(|ox| (-1..=1).any(|oy| white(cx + dx + ox, cy + dy + oy)))
+    };
+    (x - 27..=x - 24).any(|cx| {
+        (y + 5..=y + 8).any(|cy| {
+            arm(cx, cy, 0, 0)
+                && arm(cx, cy, -4, -4)
+                && arm(cx, cy, 4, -4)
+                && arm(cx, cy, -4, 4)
+                && arm(cx, cy, 4, 4)
+                && [(0, -5), (0, 5), (-6, 0), (6, 0), (0, -12), (0, 11)]
+                    .into_iter()
+                    .all(|(dx, dy)| dark(cx + dx, cy + dy))
+        })
+    })
 }
 
 // Compact intent diamonds sit further left of the stripe. Require the apex,

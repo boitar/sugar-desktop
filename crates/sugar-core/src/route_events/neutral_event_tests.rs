@@ -1454,3 +1454,106 @@ fn event_card_priority_orders_named_targets_then_direct_rewards() {
             < score(&cfg, &view, None, &EventOption::default(), 1)
     );
 }
+
+#[test]
+fn lifted_fallback_and_untitled_two_option_text_choice_confirm_via_unchanged_panel_text() {
+    let cfg = EventConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let panel = |lines: &[&str]| EventPanelRead {
+        lines: lines.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+
+    // Case 1 (Bug #32): SelectionKind::Fallback title fingerprint shifts on 1080p->720p lift,
+    // while panel_text lines remain identical.
+    let mut fb_state = RouteEvents::default();
+    let mut fb_view = EventEvidence {
+        selected: SelectionProof::SameBoard,
+        options: vec![
+            EventOption {
+                available: Some(true),
+                ..Default::default()
+            },
+            EventOption {
+                available: Some(true),
+                ..Default::default()
+            },
+        ],
+        panel_boards: vec![Some(BoardFingerprint(11)), Some(BoardFingerprint(22))],
+        fallback_panels: vec![
+            FallbackPanel {
+                available: true,
+                title: Some(BoardFingerprint(101)),
+                safe_exit: false,
+            },
+            FallbackPanel {
+                available: true,
+                title: Some(BoardFingerprint(202)),
+                safe_exit: true,
+            },
+        ],
+        panel_text: vec![
+            panel(&["选项一", "获得银币"]),
+            panel(&["离开", "安全离开"]),
+        ],
+        ..Default::default()
+    };
+    let mut ctx = frame(PageId::Event, 1, 100);
+    ctx.frame.subtype = Some(2);
+    fb_state.select(
+        &ctx,
+        &fb_view,
+        2,
+        2,
+        SelectionKind::Fallback(fb_view.fallback_panels[1]),
+        None,
+    );
+    fb_view.selected = SelectionProof::Selected;
+    fb_view.selected_ordinal = Some(2);
+    fb_view.fallback_panels[1].title = Some(BoardFingerprint(999));
+    let mut ctx2 = frame(PageId::Event, 2, 700);
+    ctx2.frame.subtype = Some(2);
+    assert!(matches!(
+        fb_state.continue_selection(&ctx2, &cfg, &fb_view, 2),
+        RuleDecision::Offer(spec) if spec.tag() == ActionTag::EventFallbackConfirm
+    ));
+
+    // Case 2 (Bug #51): Untitled 2-option TextChoice whose unlifted neighbor ink shifts under
+    // translucent fog/dimming confirms when both cards' multi-line OCR text stays identical.
+    let mut tc_state = RouteEvents::default();
+    let mut tc_view = EventEvidence {
+        selected: SelectionProof::SameBoard,
+        options: vec![
+            EventOption {
+                available: Some(true),
+                ..Default::default()
+            },
+            EventOption {
+                available: Some(true),
+                ..Default::default()
+            },
+        ],
+        panel_boards: vec![Some(BoardFingerprint(301)), Some(BoardFingerprint(302))],
+        panel_text: vec![
+            panel(&["查看树瘤", "触发【树瘤门】事件"]),
+            panel(&["拿走树枝", "友军压力5增加，获得装备[调节：神木的枝条]"]),
+        ],
+        text_review: Some(EventTextReview {
+            title: None,
+            options: vec![Some("查看树瘤".into()), Some("拿走树枝".into())],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    tc_state.select(&ctx, &tc_view, 2, 2, SelectionKind::TextChoice, None);
+    tc_view.selected = SelectionProof::Selected;
+    tc_view.selected_ordinal = Some(2);
+    tc_view.panel_boards[0] = Some(BoardFingerprint(777));
+    tc_view.panel_boards[1] = Some(BoardFingerprint(888));
+    assert!(matches!(
+        tc_state.continue_selection(&ctx2, &cfg, &tc_view, 2),
+        RuleDecision::Offer(spec) if spec.tag() == ActionTag::EventFallbackConfirm
+    ));
+}

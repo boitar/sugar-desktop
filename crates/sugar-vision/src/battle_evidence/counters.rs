@@ -141,6 +141,32 @@ pub(super) fn hand_count(pixels: Pixels<'_>) -> Option<u8> {
     {
         return Some(10);
     }
+    // `01/10` is also narrower than `02/10..09/10`, shifting the centred text
+    // inward (+3..4 px on the leading 0, -4 px on the slash).
+    if [
+        (634, 694),
+        (630, 698),
+        (640, 698),
+        (630, 704),
+        (640, 704),
+        (634, 707),
+        (645, 694),
+        (648, 694),
+        (648, 700),
+        (648, 707),
+        (658, 694),
+        (654, 707),
+    ]
+    .into_iter()
+    .all(|(x, y)| ink(x, y))
+        && !ink(635, 700)
+        && !ink(645, 700)
+        && !ink(645, 706)
+        && !ink(651, 700)
+        && !ink(653, 694)
+    {
+        return Some(1);
+    }
     if ![
         (630, 694),
         (626, 697),
@@ -158,15 +184,25 @@ pub(super) fn hand_count(pixels: Pixels<'_>) -> Option<u8> {
     {
         return None;
     }
-    let read = |y_for: fn(i32) -> i32| {
+    let read = |x_for: fn(i32) -> i32, y_for: fn(i32) -> i32| {
         numeral(|u, v| {
             let y = y_for(v);
-            ink(647 + (u * 6).div_euclid(10), y) || (u == 8 && ink(652, y))
+            ink(x_for(u), y) || (u == 8 && ink(652, y))
         })
     };
     // Native 720p CN HUD places the bottom stroke at y=706; 1080p->720p and
-    // Global zh-TW place it at y=707 with the open upper-right gap of 6 at y=698.
-    read(|v| 700 + (v * 8).div_euclid(10)).or_else(|| read(|v| (70100 + v * 85).div_euclid(100)))
+    // Global zh-TW place it at y=707 with the open upper-right gap of 6 at y=698
+    // and the upper diagonal of 7 at (650, 696).
+    read(
+        |u| 647 + (u * 6).div_euclid(10),
+        |v| 700 + (v * 8).div_euclid(10),
+    )
+    .or_else(|| {
+        read(
+            |u| (64750 + u * 65).div_euclid(100),
+            |v| (70100 + v * 85).div_euclid(100),
+        )
+    })
 }
 
 pub(super) fn actions(pixels: Pixels<'_>) -> Option<u8> {
@@ -182,7 +218,22 @@ pub(super) fn actions(pixels: Pixels<'_>) -> Option<u8> {
         // y=666 into the middle bar.
         min_rgb(x, y) >= threshold && (v != -3 || min_rgb(x, y + 1) >= threshold)
     };
-    // Zero AP is gray, other numbers are bright white over a blue glow.
+    let zero_ink = |u: i32, v: i32| {
+        let x = 640 + (u * 13) / 10;
+        let y = 670 + (v * 17) / 10;
+        let gray = |px, py| {
+            let [r, g, b] = rgb(pixels, px, py);
+            let lo = r.min(g).min(b);
+            let hi = r.max(g).max(b);
+            lo >= 165 && hi <= 210 && hi - lo <= 16
+        };
+        gray(x, y) && (v != -3 || gray(x, y + 1))
+    };
+    // Zero AP is neutral gray (around 170), other numbers are bright white over
+    // a blue glow. Requiring low chroma stops warm card art behind a 3-card
+    // hand from filling the hollow center of 0.
     let value = numeral(|u, v| ink(u, v, 244));
-    value.or_else(|| (numeral(|u, v| ink(u, v, 165)) == Some(0)).then_some(0))
+    value.or_else(|| {
+        (numeral(|u, v| ink(u, v, 165)) == Some(0) || numeral(zero_ink) == Some(0)).then_some(0)
+    })
 }

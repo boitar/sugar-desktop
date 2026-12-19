@@ -279,6 +279,44 @@ fn lobby_enter(pixels: Pixels<'_>, point: LogicalPoint) -> bool {
     bright < 15 || dark < 100
 }
 
+fn formation_enter_active(pixels: Pixels<'_>, enter: LogicalPoint) -> bool {
+    let [x, y] = enter.0;
+    if x < 825 || y < 510 {
+        return false;
+    }
+    let mut violet = 0;
+    let mut total = 0;
+    for dy in (-14..=14).step_by(2) {
+        for dx in (45..=210).step_by(4) {
+            if let Some([r, g, b]) = pixels.absolute(i32::from(x) + dx, i32::from(y) + dy) {
+                total += 1;
+                if b >= 70 && b >= g.saturating_add(14) && r >= g.saturating_add(4) {
+                    violet += 1;
+                }
+            }
+        }
+    }
+    total >= 100 && violet * 2 >= total
+}
+
+fn aether_canister_icon(pixels: Pixels<'_>, cost: LogicalPoint) -> bool {
+    let [x, y] = cost.0;
+    if x < 900 || y < 510 {
+        return false;
+    }
+    let mut cyan = 0;
+    let mut violet = 0;
+    for dy in -18..=18 {
+        for dx in -68..=-16 {
+            if let Some([r, g, b]) = pixels.absolute(i32::from(x) + dx, i32::from(y) + dy) {
+                cyan += i32::from(b >= 150 && g >= 140 && r <= 145);
+                violet += i32::from(b >= 150 && r >= 130 && g <= 135);
+            }
+        }
+    }
+    cyan >= 8 && violet >= 8
+}
+
 fn classify(
     pixels: Pixels<'_>,
     labels: &[Label],
@@ -326,7 +364,13 @@ fn classify(
     if any(&[
         "会合的主战员",
         "会合的战斗员",
+        "加入的战斗员",
+        "发送会合讯号",
+        "发送会合信号",
+        "战斗员中1名加入",
+        "主战员中1名加入",
         "出击可能会难以进行",
+        "难以顺利出击",
     ]) || ((joined.contains("请选择主战员") || joined.contains("请选择战斗员"))
         && (page == PageId::Formation || joined.contains("出击")))
     {
@@ -367,9 +411,43 @@ fn classify(
         }
         return;
     }
+    if !matches!(page, PageId::Confirmation | PageId::NetworkDialog) {
+        let run_summary = has("所需时间")
+            && has("完成时间")
+            && has("分数")
+            && any(&["危险变数", "危险变量", "外围"]);
+        let reward_summary = (has("出击记录") || has("出击纪录"))
+            && has("奖励")
+            && !(has("探险结果") || has("探索结果"));
+        if run_summary || reward_summary {
+            view.panel = Summary;
+            let confirm = button(&["确认"]).filter(|p| p.0[0] >= 1000 && p.0[1] >= 600);
+            view.button = if reward_summary {
+                unique(&["出击记录", "出击纪录"])
+                    .and_then(|label| label.point)
+                    .and_then(|LogicalPoint([rx, ry])| {
+                        confirm.filter(|p| rx < p.0[0] && ry >= 500 && p.0[1].abs_diff(ry) <= 30)
+                    })
+            } else {
+                confirm
+            };
+            return;
+        }
+    }
 
+    let recommended_level = |label: &Label| {
+        label.point.is_some_and(|p| {
+            labels.iter().any(|other| {
+                matches!(other.text.as_str(), "建议" | "推荐")
+                    && other
+                        .point
+                        .is_some_and(|op| op.0[0] < p.0[0] && op.0[1].abs_diff(p.0[1]) <= 18)
+            })
+        })
+    };
     let levels: Vec<_> = labels
         .iter()
+        .filter(|label| !recommended_level(label))
         .filter_map(|label| label.level().map(|level| (level, label)))
         .collect();
     if let Some((first, _)) = levels.first()
@@ -382,7 +460,7 @@ fn classify(
         if (joined.contains("出击信息仍然保留") && joined.contains("是否继续"))
             || (joined.contains("有进行中的出击资讯") && joined.contains("是否要继续进行"))
         {
-            view.button = button(&["继续", "确认"]);
+            view.button = button(&["继续", "继续进行", "确认"]);
         }
         return;
     }
@@ -467,6 +545,8 @@ fn classify(
                 "战术最佳化",
             ]) || (has("出击") && !levels.is_empty())));
     let formation = (has("进入")
+        || has("战斗员配置")
+        || has("主战员配置")
         || joined.contains("进入10以太")
         || joined.contains("进入30以太")
         || joined.contains("进入10埃忒耳")
@@ -510,7 +590,7 @@ fn classify(
         return;
     }
 
-    if let Some(wanted) = config.difficulty {
+    if !formation && let Some(wanted) = config.difficulty {
         let mut rows = levels.iter().filter(|(level, _)| *level == wanted);
         view.level_button = rows
             .next()
@@ -530,25 +610,47 @@ fn classify(
     view.button = match view.panel {
         Lobby => button(&["出击准备"]),
         Formation => {
-            let enter = button(&["进入", "进入10以太", "进入10埃忒耳"]);
+            let enter = button(&["进入", "进入10以太", "进入10埃忒耳"]).or_else(|| {
+                unique(&["进入"])
+                    .and_then(|label| label.point)
+                    .filter(|&p| formation_enter_active(pixels, p))
+            });
             if let Some(LogicalPoint([x, y])) = enter
                 && x >= 825
                 && y >= 510
-                && labels
+            {
+                let named_aether = labels
                     .iter()
                     .filter(|label| label.text.contains("以太") || label.text.contains("埃忒耳"))
                     .count()
                     == 1
-                && (has("进入10以太")
-                    || has("进入10埃忒耳")
-                    || unique(&["10以太", "以太10", "10埃忒耳", "埃忒耳10"])
-                        .and_then(|label| label.point)
-                        .is_some_and(|p| {
-                            p.0[1].abs_diff(y) <= 26
-                                && (35..=320).contains(&p.0[0].saturating_sub(x))
-                        }))
-            {
-                view.entry_cost = Some(ENTRY_AETHER);
+                    && (has("进入10以太")
+                        || has("进入10埃忒耳")
+                        || unique(&["10以太", "以太10", "10埃忒耳", "埃忒耳10"])
+                            .and_then(|label| label.point)
+                            .is_some_and(|p| {
+                                p.0[1].abs_diff(y) <= 26
+                                    && (35..=320).contains(&p.0[0].saturating_sub(x))
+                            }));
+                let pill_numbers: Vec<_> = labels
+                    .iter()
+                    .filter(|label| {
+                        !label.text.is_empty()
+                            && label.text.bytes().all(|b| b.is_ascii_digit())
+                            && label.point.is_some_and(|p| {
+                                p.0[1].abs_diff(y) <= 26
+                                    && (150..=350).contains(&p.0[0].saturating_sub(x))
+                            })
+                    })
+                    .collect();
+                let icon_aether = pill_numbers.len() == 1
+                    && pill_numbers[0].text == "10"
+                    && pill_numbers[0]
+                        .point
+                        .is_some_and(|p| aether_canister_icon(pixels, p));
+                if named_aether || icon_aether {
+                    view.entry_cost = Some(ENTRY_AETHER);
+                }
             }
             enter
         }

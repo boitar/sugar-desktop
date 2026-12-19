@@ -58,7 +58,7 @@ pub(super) fn choose_target(view: &CombatView, target: Target) -> Option<Logical
 
 fn weight(kind: CardKind, priority: Priority) -> u16 {
     match (kind, priority) {
-        (CardKind::Unknown, _) => 0,
+        (CardKind::Unknown | CardKind::Status, _) => 0,
         (CardKind::Attack, Priority::Attack) => 70,
         (CardKind::Skill | CardKind::Power, Priority::Skill) => 70,
         (CardKind::Attack, Priority::Balanced | Priority::Tactical) => 28,
@@ -143,6 +143,9 @@ pub fn plan(view: &CombatView, cfg: CombatConfig) -> Plan {
             all_costs_known = false;
             continue;
         };
+        if card.kind == CardKind::Status {
+            continue;
+        }
         let Some(cost) = card.cost.filter(|c| usize::from(*c) <= MAX_AP) else {
             all_costs_known = false;
             continue;

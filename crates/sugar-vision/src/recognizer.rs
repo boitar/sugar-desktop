@@ -164,14 +164,25 @@ fn rgb_is(pixels: Pixels<'_>, x: i32, y: i32, condition: impl Fn([i16; 3]) -> bo
         .is_some_and(|rgb| condition(rgb.map(i16::from)))
 }
 
-// CN interruption prompt: bright two-line error strip, hollow arrow and
-// underlined "点击屏幕". The identifier and background vary between errors.
+// Interruption prompt: bright 1- or 2-line error strip, hollow arrow and
+// underlined "点击屏幕" / "點擊屏幕". The identifier and background vary between errors.
 fn interrupt_prompt(pixels: Pixels<'_>) -> bool {
     let light = |x, y| rgb_is(pixels, x, y, |rgb| rgb.into_iter().min().unwrap() >= 156);
     let dark = |x, y| rgb_is(pixels, x, y, |rgb| rgb.into_iter().max().unwrap() < 140);
-    [120, 640, 1160]
+    let has_text_band = |top: i32, height: i32| {
+        (top..top + height)
+            .step_by(2)
+            .any(|y| (500..780).filter(|&x| dark(x, y)).take(12).count() == 12)
+    };
+    let two_line_strip = [120, 640, 1160]
         .into_iter()
         .all(|x| light(x, 315) && light(x, 405) && dark(x, 300) && dark(x, 418))
+        && [323, 380].into_iter().all(|top| has_text_band(top, 18));
+    let tall_one_line_strip = [120, 640, 1160]
+        .into_iter()
+        .all(|x| light(x, 300) && light(x, 420) && dark(x, 276) && dark(x, 445))
+        && has_text_band(344, 30);
+    (two_line_strip || tall_one_line_strip)
         && [520, 640, 760].into_iter().all(|x| light(x, 672))
         && (-6..=6).any(|dy| {
             [(630, 614), (649, 614), (640, 620), (640, 633)]
@@ -179,11 +190,6 @@ fn interrupt_prompt(pixels: Pixels<'_>) -> bool {
                 .all(|(x, y)| light(x, y + dy))
                 && dark(640, 628 + dy)
                 && dark(633, 617 + dy)
-        })
-        && [323, 380].into_iter().all(|top| {
-            (top..top + 18)
-                .step_by(2)
-                .any(|y| (500..780).filter(|&x| dark(x, y)).take(12).count() == 12)
         })
         && (0..4).all(|i| (645..662).any(|y| (600 + i * 21..618 + i * 21).any(|x| light(x, y))))
 }
@@ -975,7 +981,12 @@ impl<'a> Recognizer<'a> {
         })
     }
 
-    fn entry_page(&self, pixels: Pixels<'_>, eval: &mut Eval<'_>) -> Option<Recognition> {
+    fn entry_page(
+        &self,
+        pixels: Pixels<'_>,
+        eval: &mut Eval<'_>,
+        ocr: &dyn OcrProvider,
+    ) -> Option<Recognition> {
         let m = |name, cut| self.mask(pixels, name, cut, false);
         let strict = |name, cut| self.mask(pixels, name, cut, true);
         let page = |id, s, title| Recognition::page(id, s, pixels, title, "own-entry-foreground");
@@ -1123,6 +1134,50 @@ impl<'a> Recognizer<'a> {
             ("maskCardTWNoPT", 57, "选赠面具卡牌界面", None),
         ] {
             if m(name, 220) {
+                if id == 40 && name.ends_with("TW") {
+                    // TW result masks have only 14 points (e.g. resultFailureTW sits at
+                    // x=331..433, y=500..525 with cut=118) and can false-match bright
+                    // card art on card-selection lists like Divine Flash.
+                    let card_list_header = [560, 720, 880].into_iter().all(|x| {
+                        rgb_is(pixels, x, 24, |[r, g, b]| {
+                            r >= 100 && g >= 55 && r >= b.saturating_add(65)
+                        })
+                    });
+                    if card_list_header {
+                        continue;
+                    }
+                    if ocr.available() {
+                        let reads_result = |area: Rect| {
+                            crate::entry_ocr::lines(pixels, ocr, crate::OcrSite::EntryList, area)
+                                .is_some_and(|lines| {
+                                    let text: String = lines
+                                        .iter()
+                                        .map(|line| crate::item_ocr::normalize(&line.text))
+                                        .collect();
+                                    text.contains("探索")
+                                        || text.contains("探险")
+                                        || text.contains("结果")
+                                        || text.contains("失败")
+                                        || text.contains("完成")
+                                        || text.contains("结算")
+                                })
+                        };
+                        let confirmed = reads_result(Rect {
+                            x: 680,
+                            y: 50,
+                            w: 570,
+                            h: 72,
+                        }) || reads_result(Rect {
+                            x: 310,
+                            y: 490,
+                            w: 160,
+                            h: 60,
+                        });
+                        if !confirmed {
+                            continue;
+                        }
+                    }
+                }
                 let frame = page(id, None, title);
                 return Some(if let Some(outcome) = outcome {
                     frame.mark("resultOutcome", json!(outcome))
@@ -1496,7 +1551,7 @@ impl<'a> Recognizer<'a> {
         ocr: &dyn OcrProvider,
     ) -> Recognition {
         let mut eval = Eval::new(pixels, &self.program, &self.models, &self.assets, config);
-        if let Some(page) = self.entry_page(pixels, &mut eval) {
+        if let Some(page) = self.entry_page(pixels, &mut eval, ocr) {
             return self.dice(pixels, page);
         }
         if colors(
@@ -1689,6 +1744,11 @@ impl<'a> Recognizer<'a> {
             }
             if let Some(frame) = self.tw_ocr_page_fallback(pixels, &mut eval, config, ocr) {
                 return frame;
+            }
+            if eval.top_season_mark() == Some(1) && crate::m3_evidence::auto_play_off(pixels) {
+                return Recognition::page(4, Some(0), pixels, "剧情全景", "story-auto-play-off")
+                    .mark("storyContinue", json!("story-auto-play-off"))
+                    .mark("storyAutoPlay", json!(true));
             }
         }
         let mut frame = Recognition::unknown(
@@ -2452,4 +2512,39 @@ pub(super) fn meditation_disabled(pixels: Pixels<'_>, min_hits: usize) -> bool {
                 >= min_hits
         })
     })
+}
+
+#[cfg(test)]
+mod tw_guard_tests {
+    use super::interrupt_prompt;
+    use crate::{FRAME_BYTES, RgbaFrame, Rotation};
+
+    #[test]
+    fn tall_one_line_reconnect_error_banner_matches_interrupt_prompt() {
+        let mut raw = vec![15; FRAME_BYTES];
+        let mut fill = |xs: std::ops::RangeInclusive<usize>,
+                        ys: std::ops::RangeInclusive<usize>,
+                        rgb: [u8; 3]| {
+            for y in ys {
+                for x in xs.clone() {
+                    let i = (y * 1280 + x) * 4;
+                    raw[i..i + 3].copy_from_slice(&rgb);
+                }
+            }
+        };
+        // Tall white error strip (y=288..=431) with dark border above/below
+        fill(100..=1180, 288..=431, [245, 245, 245]);
+        // Centered 1-line dark error text at y=354..=362
+        fill(520..=760, 354..=362, [40, 40, 40]);
+        // Bottom underline y=672 + tap icon + "點擊屏幕"
+        fill(500..=780, 672..=673, [230, 230, 230]);
+        for &(x, y) in &[(630, 614), (649, 614), (640, 620), (640, 633)] {
+            fill(x..=x, y..=y, [230, 230, 230]);
+        }
+        for i in 0..4 {
+            fill(602 + i * 21..=610 + i * 21, 650..=656, [230, 230, 230]);
+        }
+        let frame = RgbaFrame::new(raw).unwrap();
+        assert!(interrupt_prompt(frame.view(Rotation::Normal, None)));
+    }
 }

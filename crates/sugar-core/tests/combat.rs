@@ -1243,3 +1243,112 @@ fn returning_from_unknown_to_ready_battle_does_not_pause_on_seed_frame() {
         EngineStep::HoldForUser(PauseReason::BattleTakeover)
     ));
 }
+
+#[test]
+fn status_hand_with_animated_identity_and_end_turn_jitter_ends_turn_and_verifies_lower_ap_next_turn() {
+    let cfg = CombatConfig {
+        mode: TaskMode::Farm,
+        auto_end_turn: true,
+        ..config(Strategy::Yuki)
+    };
+    let mut r = run(cfg);
+    let mut o = board(Some(false));
+    let v = &mut o.common.battle.combat;
+    v.ap = Some(4);
+    v.hand_count = Some(3);
+    v.hand = [None; 10];
+    for i in 0..3 {
+        v.hand[i] = Some(CombatCard {
+            point: [424 + i as u16 * 176, 592].into(),
+            kind: Status,
+            cost: None,
+            identity: 0x1111_0000 + i as u32,
+        });
+    }
+    assert_eq!(plan(&o.common.battle.combat, cfg), Plan::End([1187, 624].into()));
+    wait(frame(&mut r, 0, &o));
+    // Simulate wild purple breakdown VFX changing Status identity by 16 bits + 1px end_turn pulse.
+    o.common.battle.combat.hand[2].as_mut().unwrap().identity ^= 0xFFFF_0000;
+    o.common.battle.combat.end_turn = Some([1186, 624].into());
+    wait(frame(&mut r, 150, &o));
+    o.common.battle.combat.hand[2].as_mut().unwrap().identity ^= 0x00FF_FF00;
+    o.common.battle.combat.end_turn = Some([1187, 624].into());
+    wait(frame(&mut r, 300, &o));
+    let end = action(frame(&mut r, 750, &o), BattleEndTurn);
+    r.control(770, EngineEvent::Delivery(end.attempt, Sent));
+
+    // Remaining-AP Confirmation popup + enemy-turn Unknown frames mark left_turn = true,
+    // so Turn 2 verifies even though AP drops from 4 to 3.
+    let _ = r.on_frame(
+        900,
+        FrameSnapshot::known(901, PageId::Confirmation),
+        &RoundObservation::default(),
+    );
+    let _ = r.on_frame(
+        1_200,
+        FrameSnapshot::unknown(1_201, None),
+        &RoundObservation::default(),
+    );
+    let mut next_turn = board(Some(false));
+    next_turn.common.battle.combat.ap = Some(3);
+    next_turn.common.battle.combat.hand_count = Some(4);
+    wait(frame(&mut r, 1_800, &next_turn));
+    wait(frame(&mut r, 1_950, &next_turn));
+    assert_eq!(r.combat.turns, 1);
+    action(frame(&mut r, 2_100, &next_turn), BattlePlay);
+}
+
+#[test]
+fn zero_cost_ap_gain_confirms_play_and_swaying_enemy_with_foil_shimmer_stays_stable() {
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(false));
+    // First frame at enemy x=670, second frame sways 13px to x=683 + 5-bit foil shimmer on card art.
+    wait(frame(&mut r, 0, &o));
+    o.common.battle.combat.enemies[0] = Some([683, 276].into());
+    o.common.battle.combat.hand[1].as_mut().unwrap().identity ^= 0b1_1111;
+    wait(frame(&mut r, 140, &o));
+    let played = action(frame(&mut r, 280, &o), BattlePlay);
+    r.control(300, EngineEvent::Delivery(played.attempt, Sent));
+
+    // Playing a 0-cost card that gains AP and draws a card keeps hand_count == 4 while ap rises 3 -> 4.
+    let mut after = o.clone();
+    after.common.battle.combat.ap = Some(4);
+    after.common.battle.combat.hand[1] = Some(CombatCard {
+        point: [556, 590].into(),
+        kind: Attack,
+        cost: Some(2),
+        identity: 0x0F0F_F0F0,
+    });
+    wait(frame(&mut r, 950, &after));
+    wait(frame(&mut r, 1_100, &after));
+    assert_eq!(r.combat.cards_played, 1);
+}
+
+#[test]
+fn stealthed_target_bounceback_switches_to_another_enemy_same_turn() {
+    let mut r = run(CombatConfig {
+        target: Target::Left,
+        priority: Priority::Attack,
+        ..config(Strategy::Yuki)
+    });
+    let mut o = board(Some(false));
+    o.common.battle.combat.hand[1].as_mut().unwrap().cost = Some(1);
+    let first = action(warm(&mut r, &o), BattlePlay);
+    assert!(matches!(
+        first.input,
+        InputCommand::Swipe { to, .. } if to == LogicalPoint::new(670, 272)
+    ));
+    r.control(300, EngineEvent::Delivery(first.attempt, Sent));
+
+    // Wait past feedback timeout with unchanged board (simulating stealth/taunt bounceback).
+    wait(frame(&mut r, 6_000, &o));
+    let switched = action(frame(&mut r, 6_600, &o), BattlePlay);
+    assert!(
+        matches!(
+            switched.input,
+            InputCommand::Swipe { to, .. } if to == LogicalPoint::new(923, 394)
+        ),
+        "expected switch to enemy[1], got {:?}",
+        switched.input
+    );
+}

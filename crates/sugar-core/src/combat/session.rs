@@ -41,8 +41,11 @@ pub struct CombatState {
     pub reason: String,
     in_battle: bool,
     settled: Option<Sample>,
-    proposed: Option<(Effect, Sample)>,
+    proposed: Option<(Effect, Sample, Option<usize>)>,
     pending: Option<Pending>,
+    pending_target: Option<usize>,
+    blocked_targets: [bool; super::MAX_ENEMIES],
+    blocked_enemy_count: u8,
     /// A pause or game auto-play breaks attribution. Keep the old board to
     /// prevent duplicate input, even while a switch-off is awaiting feedback.
     uncredited: Option<Pending>,
@@ -131,6 +134,16 @@ impl CombatState {
         self.ego = EgoEvidence::default();
         self.hand_labels = Default::default();
         self.view.owner_markers.fill(None);
+        // When BattleEndTurn was already delivered and the battle HUD leaves
+        // PageId::Battle (e.g., remaining-AP confirmation modal or enemy-turn
+        // Unknown transition frames), mark left_turn so Effect::End can verify
+        // a new turn even when the prior turn ended with >= 3 unspent AP.
+        if let Some(pending) = &mut self.pending
+            && pending.effect == Effect::End
+            && pending.report.is_some()
+        {
+            pending.left_turn = true;
+        }
     }
 
     /// Pause severs all input ownership. A later change may have been caused
@@ -144,6 +157,9 @@ impl CombatState {
         self.declare_retried = false;
         self.selected_slot = None;
         self.auto_board = None;
+        self.pending_target = None;
+        self.blocked_targets = [false; super::MAX_ENEMIES];
+        self.blocked_enemy_count = 0;
     }
 
     pub(crate) fn other_page(
@@ -192,7 +208,7 @@ impl CombatState {
     }
 
     pub(crate) fn dispatched(&mut self, intent: &ActionIntent) {
-        if let Some((effect, before)) = self.proposed.take()
+        if let Some((effect, before, target_slot)) = self.proposed.take()
             && intent.action == effect.tag()
         {
             self.pending = Some(Pending {
@@ -203,6 +219,7 @@ impl CombatState {
                 sent_at: before.at,
                 left_turn: false,
             });
+            self.pending_target = target_slot;
             self.settled = None;
         }
     }
@@ -259,8 +276,25 @@ impl CombatState {
         let Ok(spec) = ActionSpec::with_input(effect.tag(), input, Completion::SamePage) else {
             return self.manual("手势越界，未发送");
         };
-        self.proposed = Some((effect, sample));
+        self.proposed = Some((effect, sample, None));
         RuleDecision::Offer(spec)
+    }
+
+    fn offer_play(
+        &mut self,
+        cfg: CombatConfig,
+        sample: Sample,
+        effect: Effect,
+        input: InputCommand,
+        title: &str,
+        why: &str,
+        target_slot: Option<usize>,
+    ) -> RuleDecision {
+        let decision = self.offer(cfg, sample, effect, input, title, why);
+        if let Some(proposed) = &mut self.proposed {
+            proposed.2 = target_slot;
+        }
+        decision
     }
 
     fn await_feedback(&mut self, sample: Sample) -> Option<RuleDecision> {
@@ -287,7 +321,34 @@ impl CombatState {
                 self.describe("核对操作结果", "手牌数量减少，仍需核实选中的卡是否离手");
                 Some(RuleDecision::Idle)
             }
-            Feedback::Takeover => Some(self.manual("没看到操作生效，已暂停")),
+            Feedback::Takeover => {
+                let target_slot = self.pending_target.take();
+                let before = pending.before.obs.combat;
+                let report = pending.report;
+                let now = sample.obs.combat;
+                let visible_enemies = now.enemies.iter().flatten().count() as u8;
+                if let (Effect::Play(slot), Some(DeliveryReport::Sent), Some(target_idx)) =
+                    (effect, report, target_slot)
+                    && now.ap == before.ap
+                    && now.hand_count == before.hand_count
+                    && before.hand[slot]
+                        .zip(now.hand[slot])
+                        .is_some_and(|(a, b)| a.kind == b.kind && a.cost == b.cost)
+                    && now
+                        .enemies
+                        .iter()
+                        .enumerate()
+                        .any(|(j, e)| j != target_idx && e.is_some() && !self.blocked_targets[j])
+                {
+                    self.blocked_targets[target_idx] = true;
+                    self.blocked_enemy_count = visible_enemies;
+                    self.pending = None;
+                    self.selected_slot = None;
+                    self.describe("切换目标", "当前敌人可能处于隐匿或不可选中，改打其他敌人");
+                    return None;
+                }
+                Some(self.manual("没看到操作生效，已暂停"))
+            }
             Feedback::RetryDeclaration if self.declare_retried => {
                 Some(self.manual("宣战已补点一次，仍停留在原画面"))
             }
@@ -298,6 +359,11 @@ impl CombatState {
             }
             Feedback::Verified | Feedback::AdvancedWithoutReceipt => {
                 self.pending = None;
+                self.pending_target = None;
+                if effect == Effect::End {
+                    self.blocked_targets = [false; super::MAX_ENEMIES];
+                    self.blocked_enemy_count = 0;
+                }
                 if verdict == Feedback::Verified {
                     match effect {
                         Effect::Play(_) => self.cards_played = self.cards_played.saturating_add(1),
@@ -597,7 +663,27 @@ impl CombatState {
                 return self.observe_auto(ctx);
             }
         }
-        match planner::plan(view, cfg) {
+        let visible_enemies = view.enemies.iter().flatten().count() as u8;
+        if self.blocked_enemy_count != 0 && visible_enemies != self.blocked_enemy_count {
+            self.blocked_targets = [false; super::MAX_ENEMIES];
+            self.blocked_enemy_count = 0;
+        }
+        let mut plan_view = *view;
+        let unblocked = view
+            .enemies
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| e.is_some() && !self.blocked_targets[*i])
+            .count();
+        if unblocked > 0 {
+            for (i, &blocked) in self.blocked_targets.iter().enumerate() {
+                if blocked {
+                    plan_view.enemies[i] = None;
+                    plan_view.enemy_counts[i] = None;
+                }
+            }
+        }
+        match planner::plan(&plan_view, cfg) {
             Plan::Play {
                 index,
                 target,
@@ -618,6 +704,7 @@ impl CombatState {
                     duration_ms: 235,
                     end_hold_ms: 150,
                 };
+                let target_slot = view.enemies.iter().position(|p| *p == Some(target));
                 let rank = view
                     .enemies
                     .iter()
@@ -634,13 +721,16 @@ impl CombatState {
                 if let Some(tactic_reason) = tactic_reason {
                     reason = format!("{tactic_reason}。{reason}");
                 }
-                self.offer(
+                self.offer_play(
                     cfg,
                     sample,
                     Effect::Play(index),
                     input,
                     &format!("第 {} 张 · {}", index + 1, card.kind.label()),
                     &reason,
+                    (card.kind == super::CardKind::Attack)
+                        .then_some(target_slot)
+                        .flatten(),
                 )
             }
             Plan::End(point) => {

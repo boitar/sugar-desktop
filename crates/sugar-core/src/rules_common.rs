@@ -155,6 +155,7 @@ pub struct CommonObservation {
     pub notice: NoticeObservation,
     pub detail_override: Option<RuleDecision>,
     pub story_continue: bool,
+    pub story_auto_play: bool,
     pub story_board: Option<crate::BoardFingerprint>,
     pub story_safe_retry: bool,
     pub story_side: Option<StorySide>,
@@ -1030,7 +1031,9 @@ pub(crate) fn decide_common_after_priority(
             cfg.reconnect,
         ),
         Story if subtype == 0 => {
-            if !cfg.debug && obs.story_continue && obs.story_safe_retry {
+            if obs.story_auto_play {
+                tap(StoryContinue, LogicalPoint::new(1062, 38), Advanced)
+            } else if !cfg.debug && obs.story_continue && obs.story_safe_retry {
                 tap(StorySafeTap, LogicalPoint::new(1196, 630), Advanced)
             } else if obs.story_continue {
                 tap(StoryContinue, LogicalPoint::new(1196, 623), Advanced)

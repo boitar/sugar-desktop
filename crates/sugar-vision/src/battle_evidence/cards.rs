@@ -12,8 +12,8 @@ fn backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
     {
         Some(CardKind::Attack)
     } else if (19..=132).contains(&r)
-        && (72..=175).contains(&g)
-        && (148..=228).contains(&b)
+        && (72..=190).contains(&g)
+        && (148..=255).contains(&b)
         && b > g + 27
         && g > r + 23
     {
@@ -30,19 +30,149 @@ fn backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
     }
 }
 
+fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
+    backing([r, g, b]).or_else(|| {
+        // Golden playable halo over a green Power badge brightens green into
+        // g=135..=215 while staying clearly green-dominant (disjoint from Skill/teal).
+        let power_glow = (25..=98).contains(&r)
+            && (135..=215).contains(&g)
+            && (68..=145).contains(&b)
+            && g > r + 70
+            && g > b + 45;
+        if power_glow {
+            return Some(CardKind::Power);
+        }
+        // Playable 0-cost / special / prism-foil cards shift the Skill square
+        // across lavender-blue (r elevated), electric cyan (b up to 255), and
+        // teal-cyan (g elevated, b still >= g + 20, unlike Power where g > b).
+        let lavender_or_electric = (19..=168).contains(&r)
+            && (72..=190).contains(&g)
+            && (150..=255).contains(&b)
+            && b > g + 45
+            && b > r + 45
+            && g + 40 >= r;
+        let teal_foil = (45..=148).contains(&r)
+            && (105..=215).contains(&g)
+            && (155..=255).contains(&b)
+            && g >= r + 40
+            && b >= r + 40;
+        (lavender_or_electric || teal_foil).then_some(CardKind::Skill)
+    })
+}
+
+fn breakdown_backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
+    // Mental Breakdown (崩潰) cards have a vivid neon-purple square badge
+    // (~RGB(176, 51, 255) raised, dimmed proportionally at AP=0).
+    ((95..=215).contains(&r)
+        && (20..=95).contains(&g)
+        && (145..=255).contains(&b)
+        && r > g + 55
+        && b > g + 100
+        && b > r + 35)
+        .then_some(CardKind::Status)
+}
+
+fn breakdown_card(pixels: Pixels<'_>, x: i32, y: i32) -> Option<CombatCard> {
+    let (anchor_x, anchor_y, kind) = badge_with(pixels, x, y, false, breakdown_backing, 8)?;
+    Some(CombatCard {
+        point: point(anchor_x - 5, anchor_y + 33),
+        cost: None,
+        kind,
+        identity: identity(pixels, anchor_x, anchor_y, false),
+    })
+}
+
+fn status_backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
+    let lo = r.min(g).min(b);
+    let hi = r.max(g).max(b);
+    ((50..=105).contains(&lo)
+        && hi <= 118
+        && (r - g).abs() <= 10
+        && b >= g - 6
+        && b <= g + 26)
+        .then_some(CardKind::Status)
+}
+
+fn unplayable_prohibition_icon(pixels: Pixels<'_>, x: i32, y: i32, dense: bool) -> bool {
+    let tilt = x - 640;
+    let base_x = x - if dense { 19 } else { 21 } + tilt / 240;
+    let base_y = y - if dense { 11 } else { 12 } - tilt / 150;
+    let light = |px, py| {
+        let [r, g, b] = rgb(pixels, px, py);
+        let lo = r.min(g).min(b);
+        let hi = r.max(g).max(b);
+        lo >= 115 && hi - lo <= 28
+    };
+    let dark = |px, py| rgb(pixels, px, py).into_iter().max().unwrap_or(255) <= 95;
+    let near_light = |cx, cy| (-1..=1).any(|oy| (-1..=1).any(|ox| light(cx + ox, cy + oy)));
+    (-3..=3).any(|dy| {
+        (-3..=3).any(|dx| {
+            let (cx, cy) = (base_x + dx, base_y + dy);
+            let ring = [(0, -7), (0, 7), (-7, 0), (7, 0)]
+                .into_iter()
+                .filter(|&(ox, oy)| near_light(cx + ox, cy + oy))
+                .count();
+            let slash = [(-3, 3), (0, 0), (3, -3)]
+                .into_iter()
+                .filter(|&(ox, oy)| near_light(cx + ox, cy + oy))
+                .count();
+            ring >= 3 && slash >= 2 && dark(cx - 4, cy - 3) && dark(cx + 4, cy + 3)
+        })
+    })
+}
+
+fn status_card(
+    pixels: Pixels<'_>,
+    x: i32,
+    y: i32,
+    dense: bool,
+    dimmed: bool,
+) -> Option<CombatCard> {
+    let (anchor_x, anchor_y, kind) = badge_with(pixels, x, y, false, status_backing, 8)?;
+    let num_cost = cost(pixels, anchor_x, anchor_y, false, dense, dimmed);
+    if num_cost.is_none() && !unplayable_prohibition_icon(pixels, anchor_x, anchor_y, dense) {
+        return None;
+    }
+    Some(CombatCard {
+        point: point(anchor_x - 5, anchor_y + 33),
+        cost: num_cost,
+        kind,
+        identity: identity(pixels, anchor_x, anchor_y, false),
+    })
+}
+
 fn badge(
     pixels: Pixels<'_>,
     expected_x: i32,
     expected_y: i32,
     large: bool,
 ) -> Option<(i32, i32, CardKind)> {
-    let (rx, ry, scale) = if large { (3, 3, 2) } else { (12, 10, 1) };
+    badge_with(pixels, expected_x, expected_y, large, backing, 7).or_else(|| {
+        (!large)
+            .then(|| badge_with(pixels, expected_x, expected_y, false, backing_glow, 9))
+            .flatten()
+    })
+}
+
+fn badge_with(
+    pixels: Pixels<'_>,
+    expected_x: i32,
+    expected_y: i32,
+    large: bool,
+    classify: fn([i32; 3]) -> Option<CardKind>,
+    min_border: usize,
+) -> Option<(i32, i32, CardKind)> {
+    let (rx, ry, scale) = if large { (3, 3, 2) } else { (12, 12, 1) };
     let mut best = None;
     let mut high_score = 0;
     for y in expected_y - ry..=expected_y + ry {
         for x in expected_x - rx..=expected_x + rx {
             let at = |dx, dy| rgb(pixels, x + dx * scale, y + dy * scale);
-            let Some(kind) = backing(at(0, -5)).or_else(|| backing(at(-5, 0))) else {
+            let Some(kind) = classify(at(0, -5))
+                .or_else(|| classify(at(-5, 0)))
+                .or_else(|| classify(at(0, 5)))
+                .or_else(|| classify(at(5, 0)))
+            else {
                 continue;
             };
             let edge = [
@@ -63,9 +193,9 @@ fn badge(
             ];
             let border = edge
                 .into_iter()
-                .filter(|&(dx, dy)| backing(at(dx, dy)) == Some(kind))
+                .filter(|&(dx, dy)| classify(at(dx, dy)) == Some(kind))
                 .count();
-            if border < 7 {
+            if border < min_border {
                 continue;
             }
             let mut light = 0;
@@ -82,7 +212,7 @@ fn badge(
             }
             let outer = [(-8, 0), (8, 0), (0, -8), (0, 8)]
                 .into_iter()
-                .filter(|&(dx, dy)| backing(at(dx, dy)) != Some(kind))
+                .filter(|&(dx, dy)| classify(at(dx, dy)) != Some(kind))
                 .count();
             if outer < 2 {
                 continue;
@@ -99,7 +229,64 @@ fn badge(
     best
 }
 
-fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool) -> Option<u8> {
+#[derive(Clone, Copy)]
+enum CostInk {
+    White(i32),
+    DiscountedGreen { dimmed: bool },
+}
+
+impl CostInk {
+    fn matches(self, [r, g, b]: [i32; 3]) -> bool {
+        match self {
+            Self::White(threshold) => r.min(g).min(b) >= threshold,
+            // Buffed / cost-reduced numerals render in bright lime-green
+            // (~RGB(203..255, 255, 130..206)) whose blue channel stays below
+            // the white threshold.
+            Self::DiscountedGreen { dimmed: false } => {
+                r >= 185 && g >= 240 && b >= 125 && g >= b + 35
+            }
+            Self::DiscountedGreen { dimmed: true } => {
+                r >= 135 && g >= 180 && b >= 90 && g >= b + 25
+            }
+        }
+    }
+}
+
+fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bool) -> Option<u8> {
+    cost_pass(pixels, x, y, large, dense, CostInk::White(214), -2..=2).or_else(|| {
+        if large {
+            return None;
+        }
+        // Global zh-TW / 1080p->720p dense cards shift cost digits up ~3 px,
+        // unplayable lowered cards dim white cost numerals to ~170, 6-card
+        // hands can still render full-width (8x10) hollow `0` numerals, and
+        // discounted costs render in bright lime-green.
+        let white = CostInk::White(if dimmed { 152 } else { 214 });
+        let green = CostInk::DiscountedGreen { dimmed };
+        cost_pass(pixels, x, y, false, dense, white, -5..=4)
+            .or_else(|| {
+                dense
+                    .then(|| cost_pass(pixels, x, y, false, false, white, -5..=4))
+                    .flatten()
+            })
+            .or_else(|| cost_pass(pixels, x, y, false, dense, green, -5..=4))
+            .or_else(|| {
+                dense
+                    .then(|| cost_pass(pixels, x, y, false, false, green, -5..=4))
+                    .flatten()
+            })
+    })
+}
+
+fn cost_pass(
+    pixels: Pixels<'_>,
+    x: i32,
+    y: i32,
+    large: bool,
+    dense: bool,
+    ink: CostInk,
+    dy_range: std::ops::RangeInclusive<i32>,
+) -> Option<u8> {
     // The hand is a fan: each cost digit is tilted with its card.
     let tilt = if large { 0 } else { x - 640 };
     let (w, h) = if large {
@@ -125,13 +312,12 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool) -> Option<
             12
         } - tilt / 150;
     let mut counts = [0_u8; 10];
-    for dy in -2..=2 {
+    for dy in dy_range {
         for dx in -2..=2 {
             let read = |u: i32, v: i32| {
                 let px = center_x + dx + (u * w - v * h * tilt / 3000) / 10;
                 let py = center_y + dy + (v * h + u * w * tilt / 3000) / 10;
-                let [r, g, b] = rgb(pixels, px, py);
-                r.min(g).min(b) >= 214
+                ink.matches(rgb(pixels, px, py))
             };
             let closed = read(-8, 0)
                 && read(8, 0)
@@ -179,7 +365,12 @@ fn identity(pixels: Pixels<'_>, x: i32, y: i32, large: bool) -> u32 {
         let [r, g, b] = rgb(pixels, x + dx * scale, y + dy * scale);
         r + g * 2 + b
     };
-    for dy in (12..=68).step_by(8) {
+    let rows = if !large && y + 68 >= 688 {
+        [12, 17, 22, 27, 32, 37, 42, 47]
+    } else {
+        [12, 20, 28, 36, 44, 52, 60, 68]
+    };
+    for dy in rows {
         let mut prev = luma(-25, dy);
         for dx in [-15, -5, 5, 15] {
             let next = luma(dx, dy);
@@ -190,9 +381,16 @@ fn identity(pixels: Pixels<'_>, x: i32, y: i32, large: bool) -> u32 {
     result
 }
 
-fn card(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool) -> Option<CombatCard> {
+fn card(
+    pixels: Pixels<'_>,
+    x: i32,
+    y: i32,
+    large: bool,
+    dense: bool,
+    dimmed: bool,
+) -> Option<CombatCard> {
     let (anchor_x, anchor_y, kind) = badge(pixels, x, y, large)?;
-    let cost = cost(pixels, anchor_x, anchor_y, large, dense);
+    let cost = cost(pixels, anchor_x, anchor_y, large, dense, dimmed);
     if cost.is_none() && (anchor_x - x).abs() + (anchor_y - y).abs() > 11 {
         return None;
     }
@@ -212,6 +410,8 @@ fn card(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool) -> Option<
 pub(super) fn hand(pixels: Pixels<'_>, count: u8) -> [Option<CombatCard>; 10] {
     // Use the count only to seed a local search. A lowered or departing
     // card without a verified badge is never offered to the decision maker.
+    // Unplayable cards at low/zero AP settle ~69 px lower with dimmed numerals;
+    // reading them lets feedback verify played cards and planner end the turn.
     let stride = match count {
         0..=4 => 176,
         5 => 144,
@@ -229,7 +429,21 @@ pub(super) fn hand(pixels: Pixels<'_>, count: u8) -> [Option<CombatCard>; 10] {
         } else {
             558 + (x - 610).pow(2) / 4470
         };
-        *entry = card(pixels, x, y, false, count >= 6);
+        *entry = card(pixels, x, y, false, count >= 6, false)
+            .or_else(|| {
+                // Lowered unplayable cards settle +68..+70 px below the playable curve.
+                card(pixels, x, y + 69, false, count >= 6, true).filter(|c| c.cost.is_some())
+            })
+            .or_else(|| {
+                // Status/curse cards (e.g. Bleed / Wound / 狀態異常) carry a dark gray
+                // status badge with either a numeric cost or a ⊘ prohibition mark.
+                status_card(pixels, x, y, count >= 6, false)
+                    .or_else(|| status_card(pixels, x, y + 69, count >= 6, true))
+            })
+            .or_else(|| {
+                // Mental Breakdown (崩潰) cards carry a neon-purple badge and 0/5 counter.
+                breakdown_card(pixels, x, y).or_else(|| breakdown_card(pixels, x, y + 69))
+            });
     }
     cards
 }
@@ -239,7 +453,7 @@ pub(super) fn choices(pixels: Pixels<'_>) -> [Option<CombatCard>; 4] {
     for centers in [&[127, 432, 738, 1043][..], &[264, 586, 908], &[425, 747]] {
         let mut slots = [None; 4];
         for (index, &x) in centers.iter().enumerate() {
-            slots[index] = card(pixels, x, 235, true, false);
+            slots[index] = card(pixels, x, 235, true, false, false);
         }
         if slots[..centers.len()].iter().all(Option::is_some) {
             return slots;

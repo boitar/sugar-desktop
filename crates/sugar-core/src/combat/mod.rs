@@ -15,6 +15,7 @@ impl CardKind {
             Self::Attack => "攻击",
             Self::Skill => "技能",
             Self::Power => "强化",
+            Self::Status => "状态",
             Self::Unknown => "未读",
         }
     }

@@ -25,7 +25,7 @@ fn track(get: &Sample<'_>, lower: bool, available: i32) -> Option<u8> {
         if lower {
             r >= 149 && g >= 182 && b >= 174 && r.max(g).max(b) >= 232
         } else {
-            r > 223 && (66..=107).contains(&g) && (113..=163).contains(&b)
+            r > 223 && (35..=107).contains(&g) && (113..=190).contains(&b)
         }
     };
     let empty = |[r, g, b]: [i32; 3]| {

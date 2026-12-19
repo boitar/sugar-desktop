@@ -232,9 +232,20 @@ impl RouteEvents {
         );
         if let SelectionKind::Fallback(prior) = selected.kind {
             let current = view.fallback_panels.get(selected.ordinal - 1);
+            let same_lifted_text = lifted
+                && selected
+                    .panel_lines
+                    .get(selected.ordinal - 1)
+                    .zip(view.panel_text.get(selected.ordinal - 1))
+                    .is_some_and(|(old, new)| {
+                        !old.is_empty()
+                            && (old == &new.lines
+                                || (old.first() == new.lines.first()
+                                    && selected.matches_visible_board(ctx.visit, view, true)))
+                    });
             let same = current.is_some_and(|panel| {
                 panel.available
-                    && panel.title == prior.title
+                    && (panel.title == prior.title || same_lifted_text)
                     && (!prior.safe_exit || panel.safe_exit)
             });
             if !same {
@@ -929,7 +940,10 @@ impl Selection {
                 .all(|i| {
                     same_ink(i)
                         || lifted
-                            && (self.layout == 3 || same_title || same_catalog)
+                            && (self.layout == 3
+                                || same_title
+                                || same_catalog
+                                || same_lines(index))
                             && same_lines(i)
                 });
         }

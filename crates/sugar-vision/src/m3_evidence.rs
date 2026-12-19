@@ -752,6 +752,7 @@ impl Recognizer<'_> {
             .and_then(Value::as_str)
             .map(|text| BoardFingerprint(u64::from(crate::crc32(text.bytes()))));
         common.story_continue = common.story_board.is_some();
+        common.story_auto_play = flag("storyAutoPlay");
         common.result = match markers.get("resultOutcome").and_then(Value::as_str) {
             Some("normal") => ResultOutcome::Normal,
             Some("failure") => ResultOutcome::Failure,
@@ -1648,7 +1649,7 @@ fn shop_credit_rect(pixels: Pixels<'_>) -> Rect {
     }
 }
 
-fn escape_menu_visible(pixels: Pixels<'_>) -> bool {
+pub(crate) fn escape_menu_visible(pixels: Pixels<'_>) -> bool {
     // Verify all three strokes of the upper-right in-game menu against their gaps.
     [25, 37, 49].into_iter().all(|center| {
         (center - 1..=center + 1).any(|y| {
@@ -2607,13 +2608,77 @@ fn collapsed(pixels: Pixels<'_>, value: &sugar_assets::DataMap) -> bool {
             .any(|v| matched(&v["points"], &v["tolerance"]))
 }
 
+pub(crate) fn auto_play_off(pixels: Pixels<'_>) -> bool {
+    if !escape_menu_visible(pixels) {
+        return false;
+    }
+    let white = |x, y| {
+        pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+            let lo = r.min(g).min(b);
+            let hi = r.max(g).max(b);
+            lo >= 195 && hi - lo <= 24
+        })
+    };
+    let dark = |x, y| {
+        pixels
+            .absolute(x, y)
+            .is_some_and(|rgb| rgb.into_iter().max().unwrap_or(255) <= 175)
+    };
+    let tri = [
+        (1060, 35),
+        (1060, 38),
+        (1060, 41),
+        (1062, 36),
+        (1062, 38),
+        (1062, 40),
+        (1064, 37),
+        (1064, 39),
+        (1066, 38),
+    ]
+    .into_iter()
+    .filter(|&(x, y)| white(x, y))
+    .count();
+    let surround = [
+        (1053, 38),
+        (1055, 34),
+        (1055, 42),
+        (1062, 28),
+        (1062, 48),
+        (1072, 38),
+        (1070, 33),
+        (1070, 43),
+    ]
+    .into_iter()
+    .filter(|&(x, y)| dark(x, y))
+    .count();
+    let ring = [
+        (1062, 20),
+        (1062, 56),
+        (1044, 38),
+        (1080, 38),
+        (1049, 25),
+        (1075, 25),
+        (1049, 51),
+        (1075, 51),
+    ]
+    .into_iter()
+    .filter(|&(x, y)| {
+        (-1..=1).any(|dy| (-1..=1).any(|dx| white(x + dx, y + dy)))
+    })
+    .count();
+    tri >= 8 && surround >= 7 && ring >= 5
+}
+
 fn safety_controls_ready(pixels: Pixels<'_>) -> bool {
     [(1061, 37), (1063, 38), (1064, 39), (1061, 39), (1064, 37)]
         .into_iter()
         .filter(|&(x, y)| {
-            pixels
-                .absolute(x, y)
-                .is_some_and(|[r, g, b]| r >= 197 && g >= 161 && r.saturating_sub(b) > 27)
+            pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+                let gold = r >= 197 && g >= 161 && r.saturating_sub(b) > 27;
+                let white = r.min(g).min(b) >= 210
+                    && r.max(g).max(b).saturating_sub(r.min(g).min(b)) <= 24;
+                gold || white
+            })
         })
         .count()
         >= 3
@@ -2795,5 +2860,47 @@ mod event_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn auto_play_off_and_safety_controls_ready_accept_unlit_white_play_icon() {
+        let mut raw = vec![20; FRAME_BYTES];
+        let mut set = |x: usize, y: usize, rgb: [u8; 3]| {
+            let i = (y * 1280 + x) * 4;
+            raw[i..i + 3].copy_from_slice(&rgb);
+        };
+        // Escape menu hamburger at x=1205..=1244, y=25/37/50
+        for y in [25, 37, 50] {
+            for x in 1205..=1244 {
+                set(x, y, [245, 245, 245]);
+            }
+        }
+        // White play triangle at (1060..=1066, 35..=41) + outer circle at radius 18.
+        for &(x, y) in &[
+            (1060, 35),
+            (1060, 38),
+            (1060, 41),
+            (1062, 36),
+            (1062, 38),
+            (1062, 40),
+            (1064, 37),
+            (1064, 39),
+            (1066, 38),
+            (1061, 37),
+            (1063, 38),
+            (1061, 39),
+            (1062, 20),
+            (1062, 56),
+            (1044, 38),
+            (1080, 38),
+            (1049, 25),
+            (1075, 25),
+        ] {
+            set(x, y, [240, 240, 240]);
+        }
+        let frame = RgbaFrame::new(raw).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        assert!(auto_play_off(pixels));
+        assert!(safety_controls_ready(pixels));
     }
 }

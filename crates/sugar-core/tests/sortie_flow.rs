@@ -842,3 +842,125 @@ fn target_motion_and_duplicate_capture_cannot_form_stable_evidence() {
     };
     assert_eq!(spec.input_command(), &InputCommand::Tap([625, 600].into()));
 }
+
+#[test]
+fn resume_normalizes_network_dialog_subtype3_and_mid_sortie_settlement_delegates() {
+    let resume = panel(SortiePanel::Resume);
+    let mut dialog = FrameSnapshot::known(1, PageId::NetworkDialog);
+    dialog.subtype = Some(3);
+    assert_eq!(resume.normalize(dialog).page, PageId::Sortie);
+    // Non-Resume panels must still never bypass NetworkDialog subtype=3.
+    assert_eq!(
+        panel(SortiePanel::Simulation).normalize(dialog).page,
+        PageId::NetworkDialog
+    );
+
+    // Resuming into ordinary Settlement -> CardOffer promotes Entering -> InProgress
+    // and delegates cleanly without triggering a Sortie takeover.
+    let mut round = fixture(1);
+    send(
+        &mut round,
+        100,
+        PageId::NetworkDialog,
+        resume,
+        ActionTag::SortieContinue,
+    );
+    let out = round.on_frame(
+        1_700,
+        FrameSnapshot::known(2, PageId::Settlement),
+        &RoundObservation::default(),
+    );
+    assert!(
+        !matches!(out.engine, EngineStep::HoldForUser(_)),
+        "ordinary settlement during sortie must delegate cleanly: {out:?}"
+    );
+    let out2 = round.on_frame(
+        2_000,
+        FrameSnapshot::known(3, PageId::CardOffer),
+        &RoundObservation::default(),
+    );
+    assert!(
+        !matches!(out2.engine, EngineStep::HoldForUser(_)),
+        "card offer after resume settlement must stay in-progress: {out2:?}"
+    );
+}
+
+#[test]
+fn tw_three_page_sortie_ending_advances_summary_and_counts_only_won() {
+    use SortiePanel::*;
+    // Single-round sortie: Summary (run breakdown) -> Won (ExplorationResult) holds SortieComplete.
+    let mut single = fixture(1);
+    send(
+        &mut single,
+        100,
+        PageId::Confirmation,
+        panel(Resume),
+        ActionTag::SortieContinue,
+    );
+    battle(&mut single, 1_600);
+    send(
+        &mut single,
+        3_000,
+        PageId::Unknown,
+        SortieEvidence {
+            level: None,
+            button: Some([1188, 664].into()),
+            ..panel(Summary)
+        },
+        ActionTag::SortieContinue,
+    );
+    assert_eq!(single.sortie.completed(), 0);
+    let won = SortieEvidence {
+        level: None,
+        button: Some([1183, 661].into()),
+        ..panel(Won)
+    };
+    step(&mut single, 4_700, PageId::ExplorationResult, won);
+    assert_eq!(
+        step(&mut single, 5_000, PageId::ExplorationResult, won),
+        EngineStep::HoldForUser(PauseReason::SortieComplete)
+    );
+    assert_eq!((single.sortie.completed(), single.sortie.wins()), (1, 1));
+
+    // Multi-round sortie: Summary -> Won -> Summary (rewards screen) advances to Lobby with count == 1.
+    let mut multi = fixture(2);
+    send(
+        &mut multi,
+        100,
+        PageId::Confirmation,
+        panel(Resume),
+        ActionTag::SortieContinue,
+    );
+    battle(&mut multi, 1_600);
+    send(
+        &mut multi,
+        3_000,
+        PageId::Unknown,
+        SortieEvidence {
+            level: None,
+            button: Some([1188, 664].into()),
+            ..panel(Summary)
+        },
+        ActionTag::SortieContinue,
+    );
+    send(
+        &mut multi,
+        4_700,
+        PageId::ExplorationResult,
+        won,
+        ActionTag::SortieContinue,
+    );
+    assert_eq!((multi.sortie.completed(), multi.sortie.wins()), (1, 1));
+    send(
+        &mut multi,
+        6_500,
+        PageId::ExplorationResult,
+        SortieEvidence {
+            level: None,
+            button: Some([1193, 661].into()),
+            ..panel(Summary)
+        },
+        ActionTag::SortieContinue,
+    );
+    assert_eq!((multi.sortie.completed(), multi.sortie.wins()), (1, 1));
+}

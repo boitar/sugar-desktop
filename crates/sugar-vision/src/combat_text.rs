@@ -39,7 +39,7 @@ fn card_key(kind: CardKind, name: &str) -> Option<String> {
         CardKind::Attack => "CARD_ATK",
         CardKind::Skill => "CARD_SKILL",
         CardKind::Power => "CARD_POWER",
-        CardKind::Unknown => return None,
+        CardKind::Unknown | CardKind::Status => return None,
     };
     let mut hash = Sha256::new();
     hash.update(category);
@@ -192,7 +192,7 @@ pub fn read_combat_names(
         let Some(card) = card else {
             continue;
         };
-        if card.identity == 0 || card.kind == CardKind::Unknown {
+        if card.identity == 0 || matches!(card.kind, CardKind::Unknown | CardKind::Status) {
             continue;
         }
         let [x, y] = card.point.0.map(i32::from);
