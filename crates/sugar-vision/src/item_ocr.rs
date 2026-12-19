@@ -631,7 +631,9 @@ impl<'a> ItemReader<'a> {
         lines: &[OcrLine],
         text: &str,
     ) -> Option<GoalName> {
-        if !text.contains("赋予的痛苦每有") {
+        let is_cn = text.contains("赋予的痛苦每有");
+        let is_tw = text.contains("痛苦叠加数");
+        if !is_cn && !is_tw {
             return None;
         }
         // The first OCR pass already boxed this line. Keep the row isolated and
@@ -639,7 +641,12 @@ impl<'a> ItemReader<'a> {
         let mut lines = lines.iter().filter_map(|line| {
             let bounds = line.rect?;
             let word = prose(&line.text);
-            (word.contains("持有的") && word.ends_with("赋予的")).then_some((word, bounds))
+            let candidate = if is_cn {
+                word.contains("持有的") && word.ends_with("赋予的")
+            } else {
+                word.contains("持有的") && word.ends_with("自身")
+            };
+            candidate.then_some((word, bounds))
         });
         let (word, [left, top, right, bottom]) = lines.next()?;
         let y = top.floor() as i32;
@@ -661,10 +668,16 @@ impl<'a> ItemReader<'a> {
             h: height,
         };
         let corrected = entry_ocr::line(pixels, self.provider, OcrSite::ItemTitle, row)?;
-        if prose(&corrected) != "目标持有的自身赋予的" {
+        let corrected = prose(&corrected);
+        let expected = if is_cn {
+            "目标持有的自身赋予的"
+        } else {
+            "依目标持有的自身"
+        };
+        if corrected != expected {
             return None;
         }
-        self.lookup_mask_body(&text.replacen(&word, "目标持有的自身赋予的", 1))
+        self.lookup_mask_body(&text.replacen(&word, expected, 1))
     }
 
     fn lookup_mask_body(self, text: &str) -> Option<GoalName> {
@@ -723,7 +736,10 @@ impl<'a> ItemReader<'a> {
             return None;
         }
         let found = self.lookup_mask_mark(&text, family, receipt);
-        if !receipt || found.is_some() || !mask_prose(&text).contains("回合内") {
+        let original = mask_prose(&text);
+        let cn_duration = original.contains("回合内");
+        let tw_duration = original.contains("持续回合");
+        if !receipt || found.is_some() || (!cn_duration && !tw_duration) {
             return found;
         }
         // A mark icon can swallow the leading duration on the final two lines.
@@ -736,12 +752,21 @@ impl<'a> ItemReader<'a> {
         };
         let (end, reread) = effect(pixels, self.provider, tail, site)?;
         let reread = mask_prose(&reread);
-        let duration = reread.chars().next().filter(char::is_ascii_digit)?;
-        let suffix = reread.strip_prefix(duration)?.strip_prefix("回合内")?;
-        let original = mask_prose(&text);
-        let prefix = original.strip_suffix(suffix)?.strip_suffix("回合内")?;
-        if end < f64::from(tail.h - 18) || prefix.ends_with(|c: char| c.is_ascii_digit()) {
+        if end < f64::from(tail.h - 18) {
             return None;
+        }
+        if cn_duration {
+            let duration = reread.chars().next().filter(char::is_ascii_digit)?;
+            let suffix = reread.strip_prefix(duration)?.strip_prefix("回合内")?;
+            let prefix = original.strip_suffix(suffix)?.strip_suffix("回合内")?;
+            if prefix.ends_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+        } else {
+            let after_lead = reread.strip_prefix("持续")?;
+            let duration = after_lead.chars().next().filter(char::is_ascii_digit)?;
+            let suffix = after_lead.strip_prefix(duration)?.strip_prefix("回合")?;
+            original.strip_suffix(suffix)?.strip_suffix("持续回合")?;
         }
         self.lookup_mask_mark(&reread, family, true)
     }
@@ -821,6 +846,7 @@ fn mask_prose(text: &str) -> String {
         .replace("自身每有1层光之刻印", "每有1层光之刻印")
         .replace("自身每有1层暗之刻印", "每有1层暗之刻印")
         .replace("光之刻印5赋予己方脆弱3抽取3", "光之刻印5赋予自身脆弱3抽取3")
+        .replace("光之刻印5对己方造成脆弱", "光之刻印5对自身造成脆弱")
         .replace(
             "本回合内卡牌因效果被丢弃时每有1层暗之刻印即可使伤害量+50%",
             "本回合内丢弃卡牌时每有1层暗之刻印即可使伤害量+50%",
@@ -1854,5 +1880,49 @@ mod tests {
         assert_eq!(parse_memory_refresh_ratio("6/6"), Some(6));
         assert_eq!(parse_memory_refresh_ratio("7/6"), None);
         assert_eq!(parse_memory_refresh_ratio("5/3"), None);
+    }
+
+    #[test]
+    fn tw_mark_receipt_rereads_swallowed_duration_in_chixu_phrasing() {
+        let full = Rect {
+            x: 514,
+            y: 365,
+            w: 284,
+            h: 209,
+        };
+        let last = Rect {
+            x: 551,
+            y: 510,
+            w: 225,
+            h: 64,
+        };
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let (full_re, tail_re) = compile_mask_mark_regexes("持續1回合自身的攻擊卡牌傷害量增加30%");
+        let catalog = ItemCatalog {
+            mask_marks: vec![(MarkFamily::Dark, "自身增伤".into(), full_re, tail_re)],
+            ..Default::default()
+        };
+        let provider = ReadsByCrop(vec![
+            (
+                full,
+                vec![boxed("面具持續回合自身的攻擊卡牌傷害量增加30%", [10., 150., 220., 199.])],
+            ),
+            (
+                last,
+                vec![boxed("持續1回合自身的攻擊卡牌傷害量增加30%", [6., 10., 214., 55.])],
+            ),
+        ]);
+        let reader = ItemReader {
+            catalog: &catalog,
+            provider: &provider,
+        };
+        assert_eq!(
+            reader
+                .mask_mark(pixels, full, Some(MarkFamily::Dark), true)
+                .as_ref()
+                .map(GoalName::as_str),
+            Some("自身增伤")
+        );
     }
 }

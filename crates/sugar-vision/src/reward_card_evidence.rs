@@ -1170,15 +1170,21 @@ pub(crate) fn taboo_title(
     let OcrResult::Text(lines) = OcrProbe::S1TabooTitle(area).read(pixels, ocr)? else {
         return None;
     };
+    let normalize_taboo = |raw: &str| -> String {
+        raw.chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200b}'..='\u{200f}'))
+            .map(|c| {
+                if c == '：' {
+                    ':'
+                } else {
+                    crate::item_ocr::simplified_char(c)
+                }
+            })
+            .collect()
+    };
     let mut words: Vec<String> = lines
         .into_iter()
-        .map(|line| {
-            line.text
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .map(|c| if c == '：' { ':' } else { c })
-                .collect()
-        })
+        .map(|line| normalize_taboo(&line.text))
         .filter(|word: &String| !word.is_empty())
         .collect();
     let joined = words
@@ -1187,16 +1193,21 @@ pub(crate) fn taboo_title(
         .map(|pair| format!("禁忌:{}", pair[1].trim_start_matches(':')))
         .collect::<Vec<_>>();
     words.extend(joined);
-    let mut matched = sugar_core::season_s1::TABOO_TITLES_CN
+    let matched: std::collections::BTreeSet<&str> = sugar_core::season_s1::TABOO_TITLES_CN
         .into_iter()
-        .filter(|(_, cn)| {
-            let title = cn.trim_start_matches("禁忌：");
-            words
-                .iter()
-                .any(|name| name.strip_prefix("禁忌:") == Some(title) || sealed && name == title)
-        });
-    let (key, _) = matched.next()?;
-    matched.next().is_none().then(|| GoalName::from(key))
+        .chain(sugar_core::season_s1::TABOO_TITLES_TW)
+        .filter(|(_, raw)| {
+            let title = normalize_taboo(raw.trim_start_matches("禁忌："));
+            words.iter().any(|name| {
+                name.strip_prefix("禁忌:") == Some(title.as_str())
+                    || sealed && name.as_str() == title.as_str()
+            })
+        })
+        .map(|(key, _)| key)
+        .collect();
+    let mut iter = matched.into_iter();
+    let key = iter.next()?;
+    iter.next().is_none().then(|| GoalName::from(key))
 }
 
 #[cfg(test)]
@@ -1274,5 +1285,51 @@ mod tests {
             removal_count(blank.view(Rotation::Normal, None), &private, Some(&ocr)),
             Some(2)
         );
+    }
+
+    #[test]
+    fn taboo_title_matches_all_seven_tw_and_cn_names() {
+        let blank = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let area = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 30,
+        };
+        for &(id, tw) in &sugar_core::season_s1::TABOO_TITLES_TW {
+            let ocr = StubOcr(BTreeMap::from([(
+                crate::OcrSite::S1TabooTitle,
+                OcrResult::Text(vec![OcrLine {
+                    text: tw.into(),
+                    rect: None,
+                }]),
+            )]));
+            assert_eq!(
+                taboo_title(blank.view(Rotation::Normal, None), &ocr, area, false)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                Some(id),
+                "full tw={tw}"
+            );
+            let bare = tw.trim_start_matches("禁忌：");
+            let ocr_bare = StubOcr(BTreeMap::from([(
+                crate::OcrSite::S1TabooTitle,
+                OcrResult::Text(vec![OcrLine {
+                    text: bare.into(),
+                    rect: None,
+                }]),
+            )]));
+            assert_eq!(
+                taboo_title(blank.view(Rotation::Normal, None), &ocr_bare, area, true)
+                    .as_ref()
+                    .map(GoalName::as_str),
+                Some(id),
+                "sealed bare tw={bare}"
+            );
+            assert_eq!(
+                taboo_title(blank.view(Rotation::Normal, None), &ocr_bare, area, false),
+                None
+            );
+        }
     }
 }

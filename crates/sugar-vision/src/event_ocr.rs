@@ -420,13 +420,16 @@ impl EventOcrCatalog {
         evidence.panel_text = panel_text;
         if let [_, _, Some(last)] = panels.as_mut_slice()
             && matches!(last.label.as_str(), "觊舰更深层的东西" | "凯觎更深层的东西")
-            && last.body.starts_with("滚动骰子12")
+            && (last.body.starts_with("滚动骰子12") || last.body.starts_with("掷骰12"))
         {
             last.label = "觊觎更深层的东西".into();
         }
         if let [_, _, Some(last)] = panels.as_mut_slice()
             && last.label == "闭上眼睛晴不看"
-            && matches!(last.body.as_str(), "所有主战员压力减少9" | "己方压力减少9")
+            && matches!(
+                last.body.as_str(),
+                "所有主战员压力减少9" | "己方压力减少9" | "所有战斗员压力9减少"
+            )
         {
             last.label = "闭上眼睛不看".into();
         }
@@ -787,14 +790,19 @@ impl EventOcrCatalog {
         // Only extend the two attested OCR confusions to unmatched boards. A change in the rewards must not qualify.
         let (slot, expected, read) = match (a.body.as_str(), b.body.as_str(), c.body.as_str()) {
             (
-                "获得装备[粉碎的使者之翼]",
-                "在所选主战员3张稀有及以上卡牌中选择1张复制",
-                "所有主战员压力减少6,生命值恢复100%" | "己方压力减少6,生命值恢复100%",
+                "获得装备[粉碎的使者之翼]" | "获得装备[破碎的天使之翼]" | "获得装备【破碎的天使之翼】",
+                "在所选主战员3张稀有及以上卡牌中选择1张复制"
+                    | "选择3张战斗员稀有以上卡牌的其中1张并复制",
+                "所有主战员压力减少6,生命值恢复100%"
+                    | "己方压力减少6,生命值恢复100%"
+                    | "所有战斗员压力6减少,HP100%恢复",
             ) => (0, '殓', '验'),
             (
-                "赋予选择装备刻印效果",
-                "信用点增加200",
-                "生命值减少20%,赋予1张随机卡牌卡利戈闪光",
+                "赋予选择装备刻印效果" | "赋予所选装备刻印效果",
+                "信用点增加200" | "信用点数200增加",
+                "生命值减少20%,赋予1张随机卡牌卡利戈闪光"
+                    | "HP20%减少,赋予随机1张卡牌卡利戈灵光一闪"
+                    | "HP20%减少,随机1张卡牌卡利戈灵光一闪",
             ) => (2, '洒', '酒'),
             _ => return None,
         };
@@ -886,13 +894,14 @@ impl EventOcrCatalog {
                     if (panel.body.is_empty()
                         && (!panel.blank_body || !dialogue_without_body(option)))
                         || !body_matches_option(option, panel, false, Some(&self.card_aliases))
-                        || [("removeCount", "移除"), ("copyCount", "复制")]
-                            .into_iter()
-                            .any(|(key, verb)| {
-                                option[key].as_u64().filter(|&count| count > 0).is_some_and(
-                                    |count| !panel.body.contains(&format!("{verb}{count}张")),
-                                )
-                            })
+                        || option["removeCount"]
+                            .as_u64()
+                            .filter(|&count| count > 0)
+                            .is_some_and(|count| !panel.body.contains(&format!("移除{count}张")))
+                        || option["copyCount"]
+                            .as_u64()
+                            .filter(|&count| count > 0)
+                            .is_some_and(|count| !body_confirms_copy(&panel.body, count))
                     {
                         return Err(UnverifiedBody);
                     }
@@ -1030,20 +1039,48 @@ fn reflection_reward(first: &PanelText) -> Option<DesireKind> {
 // Reward text can distinguish boards with identical labels. The caller
 // still verifies the title, labels and any exact board match.
 fn text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
+    let norm = |s: &str| {
+        s.replace('【', "[")
+            .replace('】', "]")
+            .replace('～', "~")
+            .replace('、', ",")
+    };
     let (stage, slots): (&str, &[u8]) = match panels {
-        // 野兽的踪迹: 10c has a legendary reward, not the rare-to-legendary pool.
+        // 野兽的踪迹 / 獸痕: 10c has a legendary reward, not the rare-to-legendary pool.
         [Some(tracks), Some(ship)]
-            if tracks.body == "随机1张卡牌闪光" && ship.body == "随机获得稀有~传说装备" =>
+            if matches!(
+                norm(&tracks.body).as_str(),
+                "随机1张卡牌闪光" | "随机1张卡牌灵光一闪" | "随机战斗员灵光一闪1次"
+            ) && matches!(
+                norm(&ship.body).as_str(),
+                "随机获得稀有~传说装备" | "获得随机稀有~传说装备" | "获得稀有~传说装备"
+            ) =>
         {
             ("uk_905_s02_10a", &[1, 2])
         }
-        [Some(molt)] if molt.body == "赋予1张所选卡牌维托尔闪光" => {
+        [Some(molt)]
+            if matches!(
+                norm(&molt.body).as_str(),
+                "赋予1张所选卡牌维托尔闪光"
+                    | "选择1张卡牌,维托灵光一闪"
+                    | "选择1张所选卡牌,维托灵光一闪"
+                    | "赋予1张所选卡牌维托灵光一闪"
+            ) =>
+        {
             ("uk_403_s01_99a", &[3])
         }
         [Some(note), Some(chest), Some(leave)]
-            if note.body == "触发事件[一半解答]"
-                && chest.body == "信用点增加160"
-                && leave.body == "随机获得1张欲望:生存卡牌,所有主战员压力减少3" =>
+            if matches!(
+                norm(&note.body).as_str(),
+                "触发事件[一半解答]" | "触发[不完整的答案]事件"
+            ) && matches!(
+                norm(&chest.body).as_str(),
+                "信用点增加160" | "信用点数160增加" | "获得160信用点数"
+            ) && matches!(
+                norm(&leave.body).as_str(),
+                "随机获得1张欲望:生存卡牌,所有主战员压力减少3"
+                    | "随机获得1张欲望:生存卡牌,所有战斗员压力3减少"
+            ) =>
         {
             ("uk_403_s01_14b", &[1, 2, 3])
         }
@@ -1053,6 +1090,14 @@ fn text_variant(panels: &[Option<PanelText>]) -> Option<ChoiceBinding> {
         event: stage.into(),
         options: slots.iter().map(|id| format!("{stage}_s{id}")).collect(),
     })
+}
+
+fn body_confirms_copy(body: &str, count: u64) -> bool {
+    body.contains(&format!("复制{count}张"))
+        || body.contains(&format!("其中{count}张并复制"))
+        || body.contains(&format!("选择{count}张复制"))
+        || body.contains(&format!("选择{count}张卡牌复制"))
+        || (body.contains("复制选择的") && body.contains(&format!("{count}张")))
 }
 
 fn prefer_context(
@@ -1459,6 +1504,12 @@ fn body_matches_option(
             .body
             .split_once("卡牌[")
             .and_then(|(_, text)| text.split_once(']'))
+            .or_else(|| {
+                panel
+                    .body
+                    .split_once("卡牌【")
+                    .and_then(|(_, text)| text.split_once('】'))
+            })
             .map(|(name, _)| name);
         let expected = normalized_chinese(name);
         if !rendered.map_or(exact_board, |rendered| {
@@ -1516,7 +1567,8 @@ fn folded_outline(pixels: Pixels<'_>) -> bool {
             })
         })
     };
-    contrast(163, &[97, 100], 98, 32) && contrast(165, &[94, 103], 99, 29)
+    (contrast(163, &[97, 100], 98, 32) && contrast(165, &[94, 103], 99, 29))
+        || (contrast(164, &[96, 102], 99, 28) && contrast(166, &[94, 103], 99, 29))
 }
 
 // The CN model sometimes emits orthodox character variants for these exact glyphs.
@@ -1534,6 +1586,7 @@ fn normalized_chinese(text: &str) -> String {
 
 const SKILLS: &[&str] = &[
     "分析", "巧手", "欺诈", "谈判", "探索", "探察", "观察", "说服", "威吓", "交涉", "调查",
+    "口才", "骗术", "识破",
 ];
 fn legacy_option_label(text: &str) -> String {
     let text = option_label(text);
@@ -2050,5 +2103,91 @@ mod tests {
         assert!(event_titles(&row).any(|t| normalized_chinese(t) == ocr_tw));
         let ocr_cn = normalized_chinese("基尔肯的传令兵");
         assert!(event_titles(&row).any(|t| normalized_chinese(t) == ocr_cn));
+    }
+
+    #[test]
+    fn tw_skills_folded_outline_copy_body_and_variants_work() {
+        use crate::{FRAME_BYTES, RgbaFrame, Rotation, WIDTH};
+
+        // 1. TW skill tags: 口才 / 騙術 / 識破
+        assert_eq!(option_label("[口才]傳達假資訊"), "传达假资讯");
+        assert_eq!(option_label("[騙術]威脅其退下"), "威胁其退下");
+        assert_eq!(option_label("[識破] 掌握天使的意圖"), "掌握天使的意图");
+
+        // Separate OCR box for [識破] + label on the same row
+        let mut catalog = EventOcrCatalog::default();
+        catalog.labels.insert("掌握天使的意图".into());
+        let area = Rect {
+            x: 495,
+            y: 556,
+            w: 297,
+            h: 98,
+        };
+        let rows = [
+            ("[識破]", [6., 7., 72., 30.]),
+            ("掌握天使的意圖", [74., 9., 220., 31.]),
+            ("擲骰6", [6., 37., 88., 56.]),
+        ]
+        .map(|(text, rect)| OcrLine {
+            text: text.into(),
+            rect: Some(rect),
+        });
+        let panel = catalog.read_panel(&rows, area).unwrap();
+        assert_eq!(panel.label, "掌握天使的意图");
+
+        // 2. 720p TW folded title pill diamond at y=164/166 (including bright snow d0851950)
+        let mut folded = vec![80; FRAME_BYTES];
+        let set_luma = |buf: &mut [u8], x: usize, y: usize, v: u8| {
+            let i = (y * WIDTH as usize + x) * 4;
+            buf[i..i + 3].copy_from_slice(&[v, v, v]);
+        };
+        set_luma(&mut folded, 96, 164, 250);
+        set_luma(&mut folded, 99, 164, 219);
+        set_luma(&mut folded, 102, 164, 251);
+        set_luma(&mut folded, 94, 166, 255);
+        set_luma(&mut folded, 99, 166, 218);
+        set_luma(&mut folded, 103, 166, 253);
+        let folded_frame = RgbaFrame::new(folded).unwrap();
+        assert!(folded_outline(folded_frame.view(Rotation::Normal, None)));
+        let unfolded_frame = RgbaFrame::new(vec![87; FRAME_BYTES]).unwrap();
+        assert!(!folded_outline(unfolded_frame.view(Rotation::Normal, None)));
+
+        // 3. TW copy wording & fullwidth card brackets 【...】
+        assert!(body_confirms_copy("选择3张战斗员稀有以上卡牌的其中1张并复制", 1));
+        assert!(body_confirms_copy("从3张随机卡牌中选择1张复制(包含禁忌卡牌)", 1));
+        assert!(!body_confirms_copy("选择3张战斗员稀有以上卡牌的其中1张并复制", 2));
+        let card = json!({"outcomes":["执行：获得指定卡牌：无脸女；"]});
+        let tw_card_panel = PanelText {
+            label: "无脸女".into(),
+            body: "获得卡牌【无脸女】".into(),
+            ..Default::default()
+        };
+        assert!(body_matches_option(&card, &tw_card_panel, false, None));
+
+        // 4. TW text_variant stages
+        let make = |body: &str| {
+            Some(PanelText {
+                body: body.into(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            text_variant(&[make("随机1张卡牌灵光一闪"), make("获得随机稀有～传说装备")])
+                .map(|b| b.event),
+            Some("uk_905_s02_10a".into())
+        );
+        assert_eq!(
+            text_variant(&[make("选择1张卡牌,维托灵光一闪")]).map(|b| b.event),
+            Some("uk_403_s01_99a".into())
+        );
+        assert_eq!(
+            text_variant(&[
+                make("触发【不完整的答案】事件"),
+                make("信用点数160增加"),
+                make("随机获得1张欲望:生存卡牌、所有战斗员压力3减少"),
+            ])
+            .map(|b| b.event),
+            Some("uk_403_s01_14b".into())
+        );
     }
 }

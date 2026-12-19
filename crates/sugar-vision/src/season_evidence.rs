@@ -255,7 +255,17 @@ impl Recognizer<'_> {
                 }
                 let mut eval = self.rule_eval(pixels, config);
                 evidence.s5.workshop_event =
-                    eval.text_probe("判据_未知区事件").as_deref() == Some("记忆工坊");
+                    eval.text_probe("判据_未知区事件").as_deref() == Some("记忆工坊")
+                        || route.event.stage.as_ref().map(|s| s.as_str()) == Some("uk_e04_s01_02a")
+                        || matches!(
+                            route
+                                .event
+                                .text_review
+                                .as_ref()
+                                .and_then(|review| review.title.as_deref())
+                                .or(route.event.name.as_deref()),
+                            Some("记忆工坊" | "記憶工坊")
+                        );
             }
         }
         if config.season == Some(4)

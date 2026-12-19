@@ -485,7 +485,7 @@ fn part(name: &str) -> Option<GearSlot> {
     match name {
         "武器" => Some(GearSlot::Weapon),
         "防具" => Some(GearSlot::Armor),
-        "饰品" => Some(GearSlot::Accessory),
+        "饰品" | "飾品" => Some(GearSlot::Accessory),
         _ => None,
     }
 }
@@ -850,7 +850,7 @@ fn read_shop_wear(
 }
 
 fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
-    let matches = |dx, dy| {
+    let strict = |dx, dy| {
         for (x, y) in [
             (782, 147),
             (777, 180),
@@ -867,6 +867,38 @@ fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
             }
         }
         Some(true)
+    };
+    // At 720p (1280x720), the 1px anti-aliased gold selection border sits at x=778/1206
+    // (dx=+1 relative to 777/1205), with left edge RGB ~ (204..212, 201..204, 166..169)
+    // and rounded corners ~ (151..194, 138..179, 121..151), whereas unselected borders
+    // are cool neutral gray (R <= 135, R - B <= 5). All edges stay locked to one (dx, dy).
+    let soft = |dx, dy| {
+        for (x, y) in [
+            (777, 180),
+            (777, 250),
+            (777, 277),
+            (1205, 180),
+            (1205, 250),
+            (1205, 277),
+        ] {
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            if r < 195 || g < 175 || b < 100 || r.saturating_sub(b) < 28 {
+                return Some(false);
+            }
+        }
+        for (x, y) in [(782, 147), (1202, 283)] {
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            if r < 145 || g < 130 || b < 85 || r.saturating_sub(b) < 20 {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    let matches = |dx, dy| {
+        if strict(dx, dy)? {
+            return Some(true);
+        }
+        soft(dx, dy)
     };
     if matches(0, 0)? {
         return Some(true);
@@ -1466,5 +1498,60 @@ mod tests {
             assert_eq!(equipment_selected(pixels, 0), Some(!split));
             assert_eq!(card_selected(pixels, 1), Some(!split));
         }
+    }
+
+    #[test]
+    fn tw_720p_equipment_selected_matches_antialiased_gold_frame_and_rejects_unselected() {
+        // Exact pixel readings from real 1280x720 TW diagnostics (baa6d44b actor=1, 7ebfbee8 actor=2).
+        let mut rgba = vec![0; FRAME_BYTES];
+        let mut put = |x: usize, y: usize, rgb: [u8; 3]| {
+            let i = (y * 1280 + x) * 4;
+            rgba[i..i + 3].copy_from_slice(&rgb);
+        };
+        // Actor 0 unselected neutral gray border
+        for (x, y, rgb) in [
+            (783, 147, [74, 78, 84]),
+            (778, 180, [95, 97, 104]),
+            (778, 250, [104, 107, 112]),
+            (778, 277, [92, 96, 104]),
+            (1206, 180, [117, 119, 123]),
+            (1206, 250, [115, 118, 122]),
+            (1206, 277, [112, 116, 120]),
+            (1203, 283, [85, 90, 96]),
+        ] {
+            put(x, y, rgb);
+        }
+        // Actor 1 selected anti-aliased 720p gold border (dx=+1)
+        for (x, y, rgb) in [
+            (783, 307, [162, 151, 128]),
+            (778, 340, [209, 203, 167]),
+            (778, 410, [204, 202, 169]),
+            (778, 437, [208, 199, 166]),
+            (1206, 340, [222, 214, 177]),
+            (1206, 410, [219, 212, 175]),
+            (1206, 437, [214, 203, 169]),
+            (1203, 443, [194, 179, 151]),
+        ] {
+            put(x, y, rgb);
+        }
+        // Actor 2 split-shift (left at dx=+1, right at dx=0) must STILL be rejected!
+        for (x, y, rgb) in [
+            (783, 467, [164, 152, 128]),
+            (778, 500, [212, 204, 167]),
+            (778, 570, [212, 204, 166]),
+            (778, 597, [209, 199, 163]),
+            (1205, 500, [222, 214, 177]),
+            (1205, 570, [218, 210, 172]),
+            (1205, 597, [213, 201, 165]),
+            (1202, 603, [191, 175, 146]),
+        ] {
+            put(x, y, rgb);
+        }
+        let image = RgbaFrame::new(rgba).unwrap();
+        let pixels = image.view(Rotation::Normal, None);
+        assert_eq!(equipment_selected(pixels, 0), Some(false));
+        assert_eq!(equipment_selected(pixels, 1), Some(true));
+        assert_eq!(equipment_selected(pixels, 2), Some(false));
+        assert_eq!(part("飾品"), Some(GearSlot::Accessory));
     }
 }

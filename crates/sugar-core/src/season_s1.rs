@@ -10,6 +10,16 @@ pub const TABOO_TITLES_CN: [(&str, &str); 7] = [
     ("card_ta_00007", "禁忌：永生饥渴"),
 ];
 
+pub const TABOO_TITLES_TW: [(&str, &str); 7] = [
+    ("card_ta_00001", "禁忌：刻印的惡意"),
+    ("card_ta_00002", "禁忌：憤怒的肖像"),
+    ("card_ta_00003", "禁忌：暴力的歡愉"),
+    ("card_ta_00004", "禁忌：虛無的引導"),
+    ("card_ta_00005", "禁忌：一次性自我"),
+    ("card_ta_00006", "禁忌：自由的召喚"),
+    ("card_ta_00007", "禁忌：永生的飢餓"),
+];
+
 pub fn taboo_title_cn(id: &str) -> Option<&'static str> {
     TABOO_TITLES_CN
         .iter()

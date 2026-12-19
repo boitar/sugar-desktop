@@ -1242,8 +1242,15 @@ fn waypoint_activation(view: &EventEvidence, option: &EventOption, index: usize)
             .get(index)
             .and_then(Option::as_deref)
     });
-    (id == Some("uk_sys_s00_99") || matches!(title.map(str::trim), Some("航路点" | "传送点")))
-        && matches!(option.map(str::trim), Some("激活航路点" | "激活传送点"))
+    (id == Some("uk_sys_s00_99")
+        || matches!(
+            title.map(str::trim),
+            Some("航路点" | "传送点" | "航点" | "航點")
+        ))
+        && matches!(
+            option.map(str::trim),
+            Some("激活航路点" | "激活传送点" | "启用航点" | "啟用航點")
+        )
 }
 
 fn score(
@@ -1425,6 +1432,29 @@ fn escape() -> RuleDecision {
 
 fn offer(tag: ActionTag, point: LogicalPoint, completion: Completion) -> RuleDecision {
     RuleDecision::Offer(ActionSpec::input(tag, point, completion).expect("valid event action"))
+}
+
+#[cfg(test)]
+mod tw_waypoint_tests {
+    use super::*;
+
+    #[test]
+    fn waypoint_activation_accepts_global_tw_title_and_option() {
+        for (title, label) in [
+            ("航點", "啟用航點"),
+            ("航点", "启用航点"),
+            ("航路点", "激活航路点"),
+        ] {
+            let mut view = EventEvidence::default();
+            view.name = Some(title.into());
+            let mut option = EventOption::default();
+            option.label = Some(label.into());
+            assert!(
+                waypoint_activation(&view, &option, 0),
+                "title={title} label={label}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
