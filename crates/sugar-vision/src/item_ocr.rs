@@ -374,6 +374,21 @@ impl<'a> ItemReader<'a> {
         self.read_gear(pixels, area, false)
     }
 
+    pub(crate) fn card_receipt_heading(self, pixels: Pixels<'_>) -> bool {
+        let heading = Rect {
+            x: 540,
+            y: 52,
+            w: 200,
+            h: 56,
+        };
+        title(pixels, self.provider, heading)
+            .or_else(|| {
+                entry_ocr::line(pixels, self.provider, OcrSite::EntryTitle, heading)
+                    .map(|text| normalize(&text))
+            })
+            .is_some_and(|text| text == "获得卡牌")
+    }
+
     pub(crate) fn equipment_receipt(self, pixels: Pixels<'_>) -> Option<GearName> {
         let heading = Rect {
             x: 573,
@@ -381,7 +396,11 @@ impl<'a> ItemReader<'a> {
             w: 135,
             h: 39,
         };
-        let area = match title(pixels, self.provider, heading)?.as_str() {
+        let label = title(pixels, self.provider, heading).or_else(|| {
+            entry_ocr::line(pixels, self.provider, OcrSite::EntryTitle, heading)
+                .map(|text| normalize(&text))
+        })?;
+        let area = match label.as_str() {
             "获得装备" => Rect {
                 x: 566,
                 y: 170,
@@ -1924,5 +1943,26 @@ mod tests {
                 .map(GoalName::as_str),
             Some("自身增伤")
         );
+    }
+
+    #[test]
+    fn tw_card_receipt_heading_matches_traditional_chinese() {
+        let heading = Rect {
+            x: 540,
+            y: 52,
+            w: 200,
+            h: 56,
+        };
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let catalog = ItemCatalog::default();
+        for (text, expected) in [("獲得卡牌", true), ("获得卡牌", true), ("獲得裝備", false)] {
+            let provider = ReadsByCrop(vec![(heading, vec![boxed(text, [20., 10., 180., 46.])])]);
+            let reader = ItemReader {
+                catalog: &catalog,
+                provider: &provider,
+            };
+            assert_eq!(reader.card_receipt_heading(pixels), expected, "{text}");
+        }
     }
 }

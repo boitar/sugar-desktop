@@ -327,6 +327,16 @@ struct RefreshConfirmation {
     lower_credits: Option<u32>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct PendingGearPurchase {
+    id: TransactionId,
+    index: usize,
+    credits_before: u32,
+    last_sequence: u64,
+    confirmed_credits: Option<u32>,
+    shop_frames: u8,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RouteShop {
     unaffordable: bool,
@@ -343,6 +353,9 @@ pub struct RouteShop {
     goods_done: bool,
     choice: Option<ShopChoice>,
     choice_name: Option<GoalName>,
+    choice_credits: Option<u32>,
+    last_credits: Option<u32>,
+    pending_purchase: Option<PendingGearPurchase>,
     preview: Option<Preview>,
     refresh_at: u64,
     paid_refresh: Option<PaidRefresh>,
@@ -365,9 +378,81 @@ impl RouteShop {
         }
     }
 
-    pub(crate) fn record_purchase_attempt(&mut self) {
+    pub(crate) fn record_purchase_attempt(&mut self, sent_tx: Option<TransactionId>) {
         if let Some(choice) = self.choice {
             self.handled_goods[choice.index] = true;
+            if let Some(id) = sent_tx
+                && choice.item == ShopItemKind::Gear
+                && let Some(credits_before) = self.choice_credits
+            {
+                self.pending_purchase = Some(PendingGearPurchase {
+                    id,
+                    index: choice.index,
+                    credits_before,
+                    last_sequence: 0,
+                    confirmed_credits: None,
+                    shop_frames: 0,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn purchase_confirmed(
+        &mut self,
+        frame: crate::FrameSnapshot,
+        view: &ShopEvidence,
+    ) -> Option<TransactionId> {
+        let complete_shelf =
+            frame.is_complete() && !frame.flags.network_retry && frame.page == PageId::Shop;
+        if self.paid_refresh.is_some() || self.free_refresh.is_some() {
+            self.pending_purchase = None;
+            return None;
+        }
+        if self.pending_purchase.is_none() {
+            if complete_shelf && view.credits.is_some() {
+                self.last_credits = view.credits;
+            }
+            return None;
+        }
+        let pending = self.pending_purchase.as_mut()?;
+        if frame.sequence <= pending.last_sequence {
+            return None;
+        }
+        let consecutive = pending.last_sequence.checked_add(1) == Some(frame.sequence);
+        pending.last_sequence = frame.sequence;
+        if complete_shelf {
+            pending.shop_frames = pending.shop_frames.saturating_add(1);
+            if pending.shop_frames > 4 {
+                self.pending_purchase = None;
+                return None;
+            }
+        }
+        let sold = complete_shelf
+            && view.items[pending.index].margin == Some(ShelfMargin::Unavailable);
+        let credits = view
+            .credits
+            .filter(|&credits| sold && credits < pending.credits_before);
+        let verified = consecutive && credits.is_some() && credits == pending.confirmed_credits;
+        pending.confirmed_credits = credits;
+        verified.then_some(pending.id)
+    }
+
+    pub(crate) fn acknowledge_purchase(&mut self, receipt: ReceiptEvidence) {
+        if receipt.action == ActionTag::PaidRewardConfirm
+            && self
+                .pending_purchase
+                .is_some_and(|pending| pending.id == receipt.transaction)
+        {
+            self.pending_purchase = None;
+        }
+    }
+
+    pub(crate) fn retire_purchase(&mut self, id: TransactionId) {
+        if self
+            .pending_purchase
+            .is_some_and(|pending| pending.id == id)
+        {
+            self.pending_purchase = None;
         }
     }
 
@@ -522,6 +607,12 @@ impl RouteShop {
             && let Some(decision) = self.advance_free_refresh(ctx, cfg, view)
         {
             return decision;
+        }
+        if self
+            .pending_purchase
+            .is_some_and(|pending| pending.confirmed_credits.is_some())
+        {
+            return RuleDecision::Idle;
         }
         if ctx.now_ms < self.refresh_at {
             return RuleDecision::Idle;
@@ -678,6 +769,8 @@ impl RouteShop {
         self.unread_since = None;
         self.unread_previews[choice.index] |= !named;
         self.choice = Some(choice);
+        self.choice_credits = view.credits.or(self.last_credits);
+        self.pending_purchase = None;
         self.preview = Some(Preview {
             visit: ctx.visit,
             retry_at: ctx.now_ms.saturating_add(PREVIEW_WAIT_MS),
@@ -787,6 +880,9 @@ impl RouteShop {
     fn reset_stock_scan(&mut self) {
         self.choice = None;
         self.choice_name = None;
+        self.choice_credits = None;
+        self.last_credits = None;
+        self.pending_purchase = None;
         self.unaffordable = false;
         self.checked_marks = [false; 5];
         self.handled_goods = [false; 5];
@@ -858,9 +954,13 @@ impl RouteShop {
             }
         }
         if free {
+            self.pending_purchase = None;
+            self.last_credits = None;
             self.begin_free_refresh(ctx, view, 1);
             return offer(ActionTag::ShopRefresh, REFRESH, Completion::SamePage);
         }
+        self.pending_purchase = None;
+        self.last_credits = None;
         self.refresh_at = ctx.now_ms.saturating_add(LOAD_MS);
         self.paid_refresh = Some(PaidRefresh {
             shelf,

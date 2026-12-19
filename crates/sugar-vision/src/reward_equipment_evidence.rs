@@ -198,13 +198,19 @@ impl Recognizer<'_> {
                     .markers
                     .get("cardReceiptNotice")
                     .and_then(Value::as_bool)
-                    == Some(true);
+                    == Some(true)
+                    || items.is_some_and(|items| items.card_receipt_heading(pixels));
                 if result.frame.page_id == PageId::Notice.raw() && (receipt || tw_card_receipt) {
                     // This glyph says 获得卡牌. Gear has a separate heading.
                     if let Some(items) = items {
                         let area = rect(566, 170, 198, 35);
                         recipient.readback.notice_name = if config.season == Some(4) {
                             items.card_or_desire(pixels, area)
+                        } else if config.season == Some(5) {
+                            items
+                                .memory(pixels, area)
+                                .map(|name| GoalName::from(format!("记忆：{}", name.as_str())))
+                                .or_else(|| items.card(pixels, area))
                         } else {
                             items.card(pixels, area)
                         };
@@ -1006,21 +1012,45 @@ fn empty_actors(pixels: Pixels<'_>, assets: &Assets, slot: GearSlot) -> Option<[
     let mut result = [false; 3];
     for (actor, matched) in result.iter_mut().enumerate() {
         let crop = pixels.crop(rect(x, y + 160 * actor as i32, w, h))?;
-        let bits = (0..h)
-            .flat_map(|y| (0..w).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let [r, g, b] = crop.rgb(x, y);
+        let mut bits = Vec::with_capacity((w * h) as usize);
+        let mut soft_bits = Vec::with_capacity((w * h) as usize);
+        let mut non_empty = 0usize;
+        for py in 0..h {
+            for px in 0..w {
+                let [r, g, b] = crop.rgb(px, py);
                 let low = r.min(g).min(b);
-                low >= 75 && r.max(g).max(b) - low <= 25
-            })
-            .collect::<Vec<_>>();
-        *matched = pattern["masks"]
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|mask| {
+                let hi = r.max(g).max(b);
+                let neutral = hi - low <= 25;
+                bits.push(low >= 75 && neutral);
+                soft_bits.push(low >= 65 && neutral);
+                if hi > 120 || !neutral {
+                    non_empty += 1;
+                }
+            }
+        }
+        let masks = pattern["masks"].as_array()?;
+        let strict = masks.iter().filter_map(Value::as_str).any(|mask| {
+            let expected = mask.bytes().filter(|&b| b == b'1').count();
+            let (hits, extra) = bits.iter().copied().zip(mask.bytes()).fold(
+                (0, 0),
+                |(hits, extra), (on, byte)| {
+                    (
+                        hits + usize::from(on && byte == b'1'),
+                        extra + usize::from(on && byte == b'0'),
+                    )
+                },
+            );
+            hits * 100 >= expected * 90 && extra * 4 <= (24 * 4).max(expected)
+        });
+        // At 720p or 1080p-downscaled captures, the thin muted-gray empty slot icons
+        // (especially the Accessory ring) anti-alias into low 65..74 and a 1px halo.
+        // Require the entire 36x36 slot to stay dark monochrome so occupied gear art
+        // never passes.
+        let soft = !strict
+            && non_empty <= 8
+            && masks.iter().filter_map(Value::as_str).any(|mask| {
                 let expected = mask.bytes().filter(|&b| b == b'1').count();
-                let (hits, extra) = bits.iter().copied().zip(mask.bytes()).fold(
+                let (hits, extra) = soft_bits.iter().copied().zip(mask.bytes()).fold(
                     (0, 0),
                     |(hits, extra), (on, byte)| {
                         (
@@ -1029,8 +1059,9 @@ fn empty_actors(pixels: Pixels<'_>, assets: &Assets, slot: GearSlot) -> Option<[
                         )
                     },
                 );
-                hits * 100 >= expected * 90 && extra * 4 <= (24 * 4).max(expected)
+                hits * 100 >= expected * 85 && extra <= expected.max(120) + 40
             });
+        *matched = strict || soft;
     }
     Some(result)
 }

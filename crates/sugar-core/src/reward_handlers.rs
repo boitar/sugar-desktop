@@ -872,6 +872,7 @@ impl RecipientState {
         }
         plan.commit.clear_queued_event_removal = view.permits_queued_removal(gear, paid);
         plan.commit.shop_purchase = paid;
+        plan.commit.shop_purchase_tx = (paid && gear).then_some(tx);
         plan.commit.gear_mark = mark_slot.map(|slot| (slot, tx));
         plan
     }

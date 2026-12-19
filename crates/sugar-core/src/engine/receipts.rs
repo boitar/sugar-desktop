@@ -312,6 +312,7 @@ impl Engine {
                     continue;
                 };
                 let Some(outcome) = reward.verify(&ReceiptCheck {
+                    transaction: transaction.token.transaction,
                     frame: *frame,
                     origin: pending.origin,
                     readback: view.evidence,

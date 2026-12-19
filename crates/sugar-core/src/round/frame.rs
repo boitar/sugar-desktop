@@ -286,6 +286,14 @@ impl Round {
         let mut readback = original.reward_readback.clone();
         readback.merge(&original.cards.readback);
         readback.merge(&original.recipient.readback);
+        if now_ms >= self.engine.now_ms()
+            && let Some(tx) = self
+                .routes
+                .shop
+                .purchase_confirmed(frame, &original.route.shop)
+        {
+            readback.shop_purchase_confirmed = Some(tx);
+        }
         if cause == Some(ModalCause::RemovalSkip) && modal_page {
             readback.removal_modal = Some(crate::reward_flow::RemovalModal::Skip);
         } else if source != Some(PageId::Removal)

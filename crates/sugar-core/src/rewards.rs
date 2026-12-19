@@ -512,7 +512,9 @@ impl RewardDomain {
             && report != DeliveryReport::NotSent
         {
             if commit.shop_purchase {
-                routes.shop.record_purchase_attempt();
+                routes
+                    .shop
+                    .record_purchase_attempt(commit.shop_purchase_tx.filter(|_| report == DeliveryReport::Sent));
             }
             if let Some((slot, tx)) = commit.gear_mark {
                 goals.await_gear_mark(slot, tx);

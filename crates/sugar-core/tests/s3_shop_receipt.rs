@@ -641,3 +641,219 @@ fn worn_receipt_can_resolve_an_uncertain_purchase_after_shop_echo() {
     assert!(!r.round.goals.progress_unknown());
     r.return_to_safety();
 }
+
+#[test]
+fn s5_paid_gear_direct_return_confirms_on_credits_drop_and_sold_slot() {
+    let setup = || {
+        let mut cfg = RoundConfig::default();
+        cfg.season.season = Season::S5;
+        cfg.season.farming = true;
+        cfg.routes.shop.enabled = true;
+        cfg.routes.safety.enabled = true;
+        cfg.recipient.enabled = true;
+        cfg.recipient.actor = GoalActor::Middle;
+        cfg.equipment.enabled = true;
+        cfg.equipment.actor = GoalActor::Middle;
+        let ledger = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Middle,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: false,
+            targets: vec![GoalTarget::collection(
+                GoalKind::Gear(GearSlot::Armor),
+                "堕落之冠",
+                vec!["堕落之冠".into()],
+                1,
+                true,
+            )],
+            quotas: Default::default(),
+        });
+        let mut r = Replay {
+            round: Round::new(EngineConfig::default(), cfg, ledger, 0),
+            seq: 0,
+        };
+        let mut shelf = RoundObservation::default();
+        shelf.route.shop.credits = Some(300);
+        shelf.route.shop.items = [ShopItem {
+            category: Some(ShelfCategory::Other),
+            margin: Some(ShelfMargin::Available),
+            ..Default::default()
+        }; 5];
+        shelf.route.shop.items[2].category = Some(ShelfCategory::Gear);
+        shelf.shop_item_names[2] = Some("堕落之冠".into());
+        r.send(
+            PageId::Shop,
+            &shelf,
+            ActionTag::ShopOpen,
+            DeliveryReport::Sent,
+        );
+        let mut detail = RoundObservation::default();
+        detail.equipment.recipient = GearEvidence {
+            name: Some("堕落之冠".into()),
+            identity: GearIdentity::Known,
+            slot: Some(GearSlot::Armor),
+            quality: Some(GearQuality::Legendary),
+            mark: EngravingRead::Blank,
+        };
+        r.send(
+            PageId::EquipmentRecipient,
+            &detail,
+            ActionTag::SelectCard,
+            DeliveryReport::Sent,
+        );
+        detail.recipient.selected = [Some(false), Some(true), Some(false)];
+        detail.recipient.paid_ready = Some(true);
+        detail.recipient.shop_preview = false;
+        (r, detail, shelf)
+    };
+
+    // Happy path: credits drop and slot becomes Unavailable on two consecutive Shop frames.
+    let (mut r, detail, mut shelf) = setup();
+    let buy = r.send(
+        PageId::EquipmentRecipient,
+        &detail,
+        ActionTag::PaidRewardConfirm,
+        DeliveryReport::Sent,
+    );
+    shelf.route.shop.credits = Some(150);
+    shelf.route.shop.items[2].margin = Some(ShelfMargin::Unavailable);
+    r.frame(PageId::Shop, &shelf);
+    let step = r.frame(PageId::Shop, &shelf);
+    assert!(
+        matches!(step.engine, EngineStep::Collected(token) if Some(token.transaction) == buy.transaction),
+        "expected PaidRewardConfirm collection on direct Shop return, got {:?}",
+        step.engine
+    );
+    assert_eq!(
+        r.round.goals.worn_gear(GearSlot::Armor).unwrap().name.as_str(),
+        "堕落之冠"
+    );
+    assert_eq!(
+        r.round
+            .goals
+            .target_receipt_count(GoalKind::Gear(GearSlot::Armor), &"堕落之冠".into()),
+        1
+    );
+    assert!(!r.round.goals.progress_unknown());
+
+    // Negative cases: unchanged credits, still-available slot, or NotSent must never credit.
+    for (report, credits_after, margin_after) in [
+        (DeliveryReport::Sent, Some(300), Some(ShelfMargin::Unavailable)),
+        (DeliveryReport::Sent, Some(150), Some(ShelfMargin::Available)),
+        (DeliveryReport::NotSent, Some(150), Some(ShelfMargin::Unavailable)),
+        (DeliveryReport::DeliveryUnknown, Some(150), Some(ShelfMargin::Unavailable)),
+    ] {
+        let (mut r, detail, mut shelf) = setup();
+        r.send(
+            PageId::EquipmentRecipient,
+            &detail,
+            ActionTag::PaidRewardConfirm,
+            report,
+        );
+        shelf.route.shop.credits = credits_after;
+        shelf.route.shop.items[2].margin = margin_after;
+        for _ in 0..3 {
+            r.frame(PageId::Shop, &shelf);
+        }
+        assert!(r.round.goals.worn_gear(GearSlot::Armor).is_none());
+        assert_eq!(
+            r.round
+                .goals
+                .target_receipt_count(GoalKind::Gear(GearSlot::Armor), &"堕落之冠".into()),
+            0
+        );
+    }
+}
+
+#[test]
+fn s5_tw_memory_notice_credits_memory_assignment() {
+    use sugar_core::MemoryIdentity;
+    for (tw_notice, canonical) in [
+        ("記憶：喪失", "丧失"),
+        ("記憶：金光", "金色"),
+        ("記憶：怨懟", "埋怨"),
+        ("記憶：強迫", "强制"),
+        ("记忆：丧失", "丧失"),
+    ] {
+        let mut cfg = RoundConfig::default();
+        cfg.season.season = Season::S5;
+        cfg.season.farming = true;
+        cfg.power.memory_enabled = true;
+        cfg.power.actor = Some(GoalActor::Middle);
+        cfg.recipient.enabled = true;
+        cfg.recipient.actor = GoalActor::Middle;
+        let ledger = GoalLedger::new(GoalConfig {
+            actor: GoalActor::Middle,
+            section: GoalSection::FullFlow,
+            opening_chapter: false,
+            linked_s3: false,
+            targets: vec![GoalTarget::memory(
+                format!("记忆：{canonical}"),
+                true,
+                MemoryIdentity::AnyOf(vec![canonical.into()]),
+            )],
+            quotas: Default::default(),
+        });
+        let mut r = Replay {
+            round: Round::new(EngineConfig::default(), cfg, ledger, 0),
+            seq: 0,
+        };
+        let mut offer = RoundObservation::default();
+        offer.power.cards_ready = Some(true);
+        for (c, name) in offer
+            .power
+            .candidates
+            .iter_mut()
+            .zip([Some("压抑"), Some(canonical), Some("渴望")])
+        {
+            c.title = name.map(Into::into);
+            c.recommended = Some(false);
+            c.refresh_available = Some(false);
+            c.refresh_remaining = Some(0);
+        }
+        r.send(
+            PageId::MemoryOffer,
+            &offer,
+            ActionTag::SelectCard,
+            DeliveryReport::Sent,
+        );
+        offer.power.confirmation_ready = Some(true);
+        offer.power.selected_center = Some(640);
+        r.send(
+            PageId::MemoryOffer,
+            &offer,
+            ActionTag::MemoryConfirm,
+            DeliveryReport::Sent,
+        );
+        let mut assign = RoundObservation::default();
+        assign.recipient.memory_title = Some(canonical.into());
+        r.send(
+            PageId::CardRecipient,
+            &assign,
+            ActionTag::SelectCard,
+            DeliveryReport::Sent,
+        );
+        assign.recipient.selected = [Some(false), Some(true), Some(false)];
+        assign.recipient.free_ready = Some(true);
+        let confirm = r.send(
+            PageId::CardRecipient,
+            &assign,
+            ActionTag::FreeRewardConfirm,
+            DeliveryReport::Sent,
+        );
+        let mut notice = RoundObservation::default();
+        notice.recipient.readback.notice_name = Some(tw_notice.into());
+        r.frame(PageId::Notice, &notice);
+        let step = r.frame(PageId::Notice, &notice);
+        assert!(
+            matches!(step.engine, EngineStep::Collected(token) if Some(token.transaction) == confirm.transaction),
+            "expected TW memory notice {tw_notice} to collect, got {:?}",
+            step.engine
+        );
+        assert_eq!(
+            r.round.goals.item(GoalKind::Memory).unwrap().remaining(),
+            0
+        );
+        assert!(!r.round.goals.progress_unknown());
+    }
+}

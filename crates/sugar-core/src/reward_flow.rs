@@ -41,6 +41,7 @@ pub struct RewardReadback {
     pub notice_name: Option<GoalName>,
     pub purchase_gear: Option<(crate::GearSlot, GoalName)>,
     pub shop_wear: Option<ShopWear>,
+    pub shop_purchase_confirmed: Option<crate::TransactionId>,
     pub removal_count: Option<u8>,
     pub removal_complete: bool,
     pub copy_notice: bool,
@@ -61,6 +62,9 @@ pub enum DesireReceipt {
 impl RewardReadback {
     pub fn merge(&mut self, evidence: &Self) {
         self.shop_wear = self.shop_wear.take().or_else(|| evidence.shop_wear.clone());
+        self.shop_purchase_confirmed = self
+            .shop_purchase_confirmed
+            .or(evidence.shop_purchase_confirmed);
         self.fact = self.fact.take().or_else(|| evidence.fact.clone());
         self.unread_equipped_mask_actor = self
             .unread_equipped_mask_actor
@@ -130,6 +134,7 @@ pub struct RewardCommit {
     pub reject_wrong_shop_engraving: bool,
     pub consume_opening: bool,
     pub shop_purchase: bool,
+    pub shop_purchase_tx: Option<crate::TransactionId>,
     pub gear_mark: Option<(crate::GearSlot, crate::TransactionId)>,
     pub assignment: Option<(crate::GoalKind, crate::TransactionId)>,
     /// Index in the configured card list, never in the shrinking list of missing copies.
@@ -230,6 +235,7 @@ pub(crate) enum ReceiptMatch {
 
 /// A single confirmed observation. No action or timer is owned by the reward rule.
 pub(crate) struct ReceiptCheck<'a> {
+    pub transaction: crate::TransactionId,
     pub frame: FrameSnapshot,
     pub origin: FrameKey,
     pub readback: &'a RewardReadback,
@@ -317,6 +323,12 @@ impl RewardFollowup {
             };
         }
         if self.proof == RewardProof::PaidPurchase {
+            if readback.shop_purchase_confirmed.is_some() {
+                return matches!(
+                    fact,
+                    GoalFact::Gear { .. } | GoalFact::WornEquipment { .. }
+                );
+            }
             return purchase_supports(fact, readback);
         }
         !matches!(self.proof, RewardProof::CopyReward(_))
@@ -414,11 +426,20 @@ impl RewardFollowup {
                 .then_some(Acknowledge);
             }
             RewardProof::PaidPurchase => {
-                matches!(page, Notice | ItemReceipt)
-                    && self
-                        .facts
-                        .iter()
-                        .any(|fact| purchase_supports(fact, readback))
+                (sent
+                    && page == Shop
+                    && readback.shop_purchase_confirmed == Some(check.transaction)
+                    && self.facts.iter().any(|fact| {
+                        matches!(
+                            fact,
+                            GoalFact::Gear { .. } | GoalFact::WornEquipment { unknown: false, .. }
+                        )
+                    }))
+                    || matches!(page, Notice | ItemReceipt)
+                        && self
+                            .facts
+                            .iter()
+                            .any(|fact| purchase_supports(fact, readback))
             }
             RewardProof::PaidEngravedGear => {
                 matches!(page, Notice | ItemReceipt)
@@ -644,9 +665,23 @@ pub(crate) struct VerifiedReward {
 
 pub(crate) fn memory_card_name(card: &GoalName) -> Option<&str> {
     let title = card.as_str();
-    title
+    let raw = title
         .strip_prefix("记忆：")
         .or_else(|| title.strip_prefix("记忆:"))
+        .or_else(|| title.strip_prefix("記憶："))
+        .or_else(|| title.strip_prefix("記憶:"))?;
+    Some(match raw {
+        "壓抑" => "压抑",
+        "王國" => "王国",
+        "金光" => "金色",
+        "怨懟" => "埋怨",
+        "貪婪" => "贪婪",
+        "萬花筒" => "万花筒",
+        "喪失" => "丧失",
+        "強迫" => "强制",
+        "約定" => "约定",
+        other => other,
+    })
 }
 
 fn fact_name(fact: &GoalFact) -> Option<&GoalName> {

@@ -565,6 +565,7 @@ impl Round {
         use crate::ActionTag::*;
         self.common.cancel_transaction(token.transaction);
         self.routes.shop.retire_refresh(token.transaction, true);
+        self.routes.shop.retire_purchase(token.transaction);
         match token.action {
             PaidRewardConfirm | FreeRewardConfirm => self
                 .rewards
@@ -590,6 +591,7 @@ impl Round {
             self.goals.cancel_assignment(id);
         }
         self.routes.shop.retire_refresh(id, expired);
+        self.routes.shop.retire_purchase(id);
         if let Some((token, visit)) = owned {
             self.rewards.power.ack(token);
             if expired {

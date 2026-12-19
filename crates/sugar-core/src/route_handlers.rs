@@ -506,6 +506,7 @@ impl Routes {
 
     pub fn acknowledge_receipt(&mut self, receipt: ReceiptEvidence) {
         self.shop.acknowledge_refresh(receipt);
+        self.shop.acknowledge_purchase(receipt);
     }
 }
 
