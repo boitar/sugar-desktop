@@ -1172,7 +1172,43 @@ impl<'a> Recognizer<'a> {
                             y: 490,
                             w: 160,
                             h: 60,
-                        });
+                        }) || (name == "resultNormalBestTW"
+                            && crate::entry_ocr::lines(
+                                pixels,
+                                ocr,
+                                crate::OcrSite::EntryList,
+                                Rect {
+                                    x: 70,
+                                    y: 120,
+                                    w: 96,
+                                    h: 48,
+                                },
+                            )
+                            .is_some_and(|lines| {
+                                lines
+                                    .iter()
+                                    .any(|line| line.text.to_ascii_lowercase().contains("mvp"))
+                            })
+                            && crate::entry_ocr::lines(
+                                pixels,
+                                ocr,
+                                crate::OcrSite::EntryList,
+                                Rect {
+                                    x: 700,
+                                    y: 120,
+                                    w: 540,
+                                    h: 170,
+                                },
+                            )
+                            .is_some_and(|lines| {
+                                let text: String = lines
+                                    .iter()
+                                    .map(|line| crate::item_ocr::normalize(&line.text))
+                                    .collect();
+                                text.contains("探索度")
+                                    || text.contains("每周进度")
+                                    || text.contains("卡厄思规模")
+                            }));
                         if !confirmed {
                             continue;
                         }

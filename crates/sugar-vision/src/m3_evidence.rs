@@ -764,6 +764,16 @@ impl Recognizer<'_> {
             {
                 ResultOutcome::Normal
             }
+            None if observation.page_id == PageId::ExplorationResult.raw()
+                && config.locale.as_deref() == Some("zh-TW") =>
+            {
+                context
+                    .and_then(|c| c.ocr)
+                    .filter(|provider| provider.available())
+                    .map_or(ResultOutcome::Unread, |provider| {
+                        exploration_result_outcome_tw(pixels, provider)
+                    })
+            }
             _ => ResultOutcome::Unread,
         };
         if observation.page_id == PageId::ExplorationResult.raw() {
@@ -1383,6 +1393,68 @@ fn result_button(pixels: Pixels<'_>) -> ResultButton {
         }
     }
     ResultButton::Obscured
+}
+
+fn exploration_result_outcome_tw(
+    pixels: Pixels<'_>,
+    provider: &dyn crate::OcrProvider,
+) -> ResultOutcome {
+    let read_norm = |area: Rect| -> Option<String> {
+        let lines = crate::entry_ocr::lines(pixels, provider, crate::OcrSite::EntryList, area)?;
+        let joined: String = lines
+            .iter()
+            .map(|line| crate::item_ocr::normalize(&line.text))
+            .collect();
+        (!joined.is_empty()).then_some(joined)
+    };
+    let header = read_norm(Rect {
+        x: 680,
+        y: 46,
+        w: 570,
+        h: 80,
+    });
+    let failure_band = read_norm(Rect {
+        x: 300,
+        y: 485,
+        w: 220,
+        h: 65,
+    });
+    let is_failure = |text: &str| {
+        text.contains("失败") || text.contains("撤退") || text.contains("撤离")
+    };
+    if header.as_deref().is_some_and(is_failure)
+        || failure_band.as_deref().is_some_and(is_failure)
+    {
+        return ResultOutcome::Failure;
+    }
+    if header.as_deref().is_some_and(|text| {
+        text.contains("探索结果") || text.contains("探索完成") || text.contains("探险结果")
+    }) {
+        return ResultOutcome::Normal;
+    }
+    // Page 2 of ExplorationResult replaces the "探索結果" title with "LV.60 MAX"
+    // while keeping the top-left MVP badge and right-side progress/scale panel.
+    let has_mvp = read_norm(Rect {
+        x: 70,
+        y: 120,
+        w: 96,
+        h: 48,
+    })
+    .is_some_and(|text| text.to_ascii_lowercase().contains("mvp"));
+    if has_mvp
+        && read_norm(Rect {
+            x: 700,
+            y: 120,
+            w: 540,
+            h: 170,
+        })
+        .is_some_and(|text| {
+            text.contains("探索度") || text.contains("每周进度") || text.contains("卡厄思规模")
+        })
+    {
+        return ResultOutcome::Normal;
+    }
+    ResultOutcome::Unread
 }
 
 fn final_checkpoint_exit_tw(pixels: Pixels<'_>, provider: &dyn crate::OcrProvider) -> bool {
@@ -2902,5 +2974,87 @@ mod event_tests {
         let pixels = frame.view(Rotation::Normal, None);
         assert!(auto_play_off(pixels));
         assert!(safety_controls_ready(pixels));
+    }
+
+    #[test]
+    fn tw_exploration_result_ocr_distinguishes_normal_pages_and_failure() {
+        struct ReadsByRect(Vec<(Rect, &'static str)>);
+        impl crate::OcrProvider for ReadsByRect {
+            fn recognize(&self, _: crate::OcrSite, crop: crate::Crop<'_>) -> Option<crate::OcrResult> {
+                self.0
+                    .iter()
+                    .find(|(rect, _)| *rect == crop.rect())
+                    .map(|(_, text)| {
+                        crate::OcrResult::Text(vec![crate::OcrLine {
+                            text: (*text).into(),
+                            rect: None,
+                        }])
+                    })
+            }
+        }
+        let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
+        let pixels = frame.view(Rotation::Normal, None);
+        let header = Rect {
+            x: 680,
+            y: 46,
+            w: 570,
+            h: 80,
+        };
+        let failure = Rect {
+            x: 300,
+            y: 485,
+            w: 220,
+            h: 65,
+        };
+        let mvp = Rect {
+            x: 70,
+            y: 120,
+            w: 96,
+            h: 48,
+        };
+        let panel = Rect {
+            x: 700,
+            y: 120,
+            w: 540,
+            h: 170,
+        };
+        assert_eq!(
+            exploration_result_outcome_tw(pixels, &ReadsByRect(vec![(header, "探索結果")])),
+            ResultOutcome::Normal
+        );
+        assert_eq!(
+            exploration_result_outcome_tw(
+                pixels,
+                &ReadsByRect(vec![
+                    (header, "LV.60 MAX"),
+                    (mvp, "MVP"),
+                    (panel, "每週進度 +285"),
+                ])
+            ),
+            ResultOutcome::Normal
+        );
+        assert_eq!(
+            exploration_result_outcome_tw(
+                pixels,
+                &ReadsByRect(vec![
+                    (header, "LV.60 MAX"),
+                    (mvp, "MVP"),
+                    (panel, "卡厄思規模 | 超大型"),
+                ])
+            ),
+            ResultOutcome::Normal
+        );
+        assert_eq!(
+            exploration_result_outcome_tw(pixels, &ReadsByRect(vec![(failure, "失敗")])),
+            ResultOutcome::Failure
+        );
+        assert_eq!(
+            exploration_result_outcome_tw(pixels, &ReadsByRect(vec![(header, "探索失敗")])),
+            ResultOutcome::Failure
+        );
+        assert_eq!(
+            exploration_result_outcome_tw(pixels, &ReadsByRect(vec![(header, "LV.60 MAX")])),
+            ResultOutcome::Unread
+        );
     }
 }
