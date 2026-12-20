@@ -383,6 +383,34 @@ fn boss_stunned_closely_spaced_and_ultra_low_hp_enemies_are_detected() {
         &mut empty_view,
     );
     assert_eq!(empty_view.enemies[0], Some(point(813 + 67, 317)));
+
+    // 4. Low-HP shielded enemy: slanted narrow pink fill (~12 px) + 2px white
+    // damage cap (landing on x+17 at y+3) + steel-blue shielded empty track
+    // (~RGB(42, 68, 122)) + standard red countdown diamond.
+    let mut shielded_raw = vec![0; FRAME_BYTES];
+    for (dy, shift) in [(0_usize, 0_usize), (1, 1), (2, 1), (3, 4), (4, 4)] {
+        let y = 257 + dy;
+        paint_rect(&mut shielded_raw, 814 + shift..=825 + shift, y..=y, [255, 86, 138]);
+        paint_rect(&mut shielded_raw, 826 + shift..=827 + shift, y..=y, WHITE);
+        paint_rect(&mut shielded_raw, 828 + shift..=940, y..=y, [42, 68, 122]);
+    }
+    // Standard red countdown diamond at (814 - 24, 257 + 7) = (790, 264)
+    for (dx, dy) in [(0_i32, -21), (-12, -9), (12, -9)] {
+        paint_rect(
+            &mut shielded_raw,
+            (790 + dx - 1) as usize..=(790 + dx + 1) as usize,
+            (264 + dy) as usize..=(264 + dy + 2) as usize,
+            [232, 37, 122],
+        );
+    }
+    let mut shielded_view = CombatView::default();
+    enemies(
+        RgbaFrame::new(shielded_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        &mut shielded_view,
+    );
+    assert_eq!(shielded_view.enemies[0], Some(point(814 + 67, 404)));
 }
 
 #[test]

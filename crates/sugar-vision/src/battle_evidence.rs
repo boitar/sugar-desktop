@@ -85,14 +85,25 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
         |[r, g, b]: [i32; 3]| r < 31 && (126..=173).contains(&g) && (191..=239).contains(&b);
     let empty_color = |[r, g, b]: [i32; 3]| {
         let (lo, hi) = (r.min(g).min(b), r.max(g).max(b));
-        lo >= 42 && hi <= 92 && hi - lo <= 16
+        let neutral = lo >= 42 && hi <= 92 && hi - lo <= 16;
+        // Shielded enemies tint the empty portion of the HP bar steel-blue
+        // (~RGB(42, 67, 121)) behind a cyan outer border.
+        let shielded = (34..=58).contains(&r)
+            && (58..=82).contains(&g)
+            && (108..=142).contains(&b)
+            && b >= g + 42
+            && g >= r + 18;
+        neutral || shielded
     };
     let pink = |x, y| pink_color(rgb(pixels, x, y));
     let boss_pink = |x, y| boss_pink_color(rgb(pixels, x, y));
     let shield = |x, y| shield_color(rgb(pixels, x, y));
     let empty = |x, y| empty_color(rgb(pixels, x, y));
-    let track = |x, y| pink(x, y) || empty(x, y);
-    let boss_track = |x, y| boss_pink(x, y) || empty(x, y);
+    let cap = |x, y| {
+        rgb(pixels, x, y).into_iter().min().unwrap_or(0) >= 220 && empty(x + 3, y)
+    };
+    let track = |x, y| pink(x, y) || empty(x, y) || cap(x, y);
+    let boss_track = |x, y| boss_pink(x, y) || empty(x, y) || cap(x, y);
     let mut used = 0;
     let mut last_x = 514;
     // Each eligible stripe has at least 13 pixels. Probe in strides, then
