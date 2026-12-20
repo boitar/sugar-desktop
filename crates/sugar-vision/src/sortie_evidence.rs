@@ -481,12 +481,24 @@ fn classify(
             && has("未知")
             && has("无法测定")
             && (has("战斗失败") || has("战斗胜利") || has("奖励"));
-        if run_summary || reward_summary || lv80_reward_summary {
+        let fail_tip_summary = !(has("探险结果") || has("探索结果"))
+            && labels
+                .iter()
+                .any(|label| label.text.eq_ignore_ascii_case("TIP"))
+            && (has("敌人资讯")
+                || has("战斗员潜力")
+                || joined.contains("干员获得更进一步的成长"));
+        if run_summary || reward_summary || lv80_reward_summary || fail_tip_summary {
             view.panel = Summary;
-            let confirm = button(&["确认"])
+            let primary = if fail_tip_summary {
+                &["下一步"][..]
+            } else {
+                &["确认"][..]
+            };
+            let confirm = button(primary)
                 .filter(|p| p.0[0] >= 1000 && p.0[1] >= 600)
                 .or_else(|| {
-                    unique(&["确认"])
+                    unique(primary)
                         .and_then(|label| label.point)
                         .filter(|&p| variables_enter_active(pixels, p))
                 });

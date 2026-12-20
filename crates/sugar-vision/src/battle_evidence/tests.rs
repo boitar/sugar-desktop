@@ -411,6 +411,26 @@ fn boss_stunned_closely_spaced_and_ultra_low_hp_enemies_are_detected() {
         &mut shielded_view,
     );
     assert_eq!(shielded_view.enemies[0], Some(point(814 + 67, 404)));
+
+    // 5. Top-anchored shielded Boss at x=714, y=34: cyan shield border at y=33/41,
+    // darkened magenta bar RGB(181..193, 31..37, 102..114) at y=34..40, and large
+    // countdown diamond centered at (681, 42) whose top apex dips to RGB(151, 39, 113).
+    let mut shielded_boss_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut shielded_boss_raw, 714..=920, 33..=33, [0, 119, 165]);
+    paint_rect(&mut shielded_boss_raw, 714..=920, 34..=40, [185, 33, 105]);
+    paint_rect(&mut shielded_boss_raw, 714..=920, 41..=41, [0, 144, 194]);
+    paint_rect(&mut shielded_boss_raw, 680..=682, 18..=19, [151, 39, 113]);
+    paint_rect(&mut shielded_boss_raw, 680..=682, 66..=67, [240, 68, 131]);
+    paint_rect(&mut shielded_boss_raw, 651..=653, 41..=43, [197, 51, 121]);
+    paint_rect(&mut shielded_boss_raw, 709..=711, 41..=43, [197, 50, 119]);
+    let mut shielded_boss_view = CombatView::default();
+    enemies(
+        RgbaFrame::new(shielded_boss_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        &mut shielded_boss_view,
+    );
+    assert_eq!(shielded_boss_view.enemies[0], Some(point(714 + 100, 317)));
 }
 
 #[test]

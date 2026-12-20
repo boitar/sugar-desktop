@@ -79,8 +79,16 @@ pub(super) fn read(pixels: Pixels<'_>, choice: bool) -> CombatView {
 fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
     let pink_color =
         |[r, g, b]: [i32; 3]| r > 223 && (66..=107).contains(&g) && (113..=163).contains(&b);
-    let boss_pink_color =
-        |[r, g, b]: [i32; 3]| r > 223 && (35..=65).contains(&g) && (113..=170).contains(&b);
+    let boss_pink_color = |[r, g, b]: [i32; 3]| {
+        (r > 223 && (35..=65).contains(&g) && (113..=170).contains(&b))
+            // Shielded Boss bars tint darker magenta (~RGB(181, 31, 102)..RGB(193, 42, 121))
+            // behind their cyan shield outline.
+            || ((170..=223).contains(&r)
+                && (26..=62).contains(&g)
+                && (96..=150).contains(&b)
+                && r >= g + 125
+                && b >= g + 58)
+    };
     let shield_color =
         |[r, g, b]: [i32; 3]| r < 31 && (126..=173).contains(&g) && (191..=239).contains(&b);
     let empty_color = |[r, g, b]: [i32; 3]| {
@@ -113,7 +121,8 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
     const LAST_STRIPE: i32 = 1137;
     while probe <= LAST_STRIPE + 7 && used < MAX_ENEMIES {
         // Adjacent samples along the upper border must share a colour.
-        for y in 36..=335 {
+        // Top-anchored Boss bars sit as high as y=33..34 under a 1 px cyan shield border.
+        for y in 32..=335 {
             let pixel = rgb(pixels, probe, y);
             let is_pink = pink_color(pixel);
             let is_boss = !is_pink && boss_pink_color(pixel);
@@ -198,6 +207,10 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
                 let [r, g, b] = rgb(pixels, px, py);
                 r >= 155 && g <= 92 && b >= 70 && r >= g + 105
             };
+            let boss_red = |px, py| {
+                let [r, g, b] = rgb(pixels, px, py);
+                r >= 145 && g <= 92 && b >= 68 && r >= g + 100
+            };
             let diamond =
                 |dx: i32, dy: i32| (0..=5).any(|offset| red(x - 24 + dx, y + 7 + dy + offset));
             // A wide hit banner can cross one scan line above a genuine
@@ -212,7 +225,7 @@ fn enemies(pixels: Pixels<'_>, view: &mut CombatView) {
                         && diamond(-12, -9 + offset)
                         && diamond(12, -9 + offset)
                 });
-            let boss = (is_boss || is_empty) && boss_diamond(&red, x, y);
+            let boss = (is_boss || is_empty) && boss_diamond(&boss_red, x, y);
             let stunned = if is_boss {
                 boss_stunned_diamond(pixels, x, y)
             } else {

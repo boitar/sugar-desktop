@@ -765,4 +765,32 @@ fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
     );
     assert_eq!(rew.panel, SortiePanel::Summary);
     assert_eq!(rew.button, Some([1192, 661].into()));
+
+    // 5. Lv.80 failure/retreat 4th page: TIP growth screen with violet 下一步 pill.
+    let (tip_frame, tip_provider) = labels(
+        &[
+            "TIP",
+            "Lv.80",
+            "敵人資訊",
+            "詳細資訊",
+            "可以透過以下方法讓幹員獲得更進一步的成長。",
+            "戰鬥員潛力",
+        ],
+        &[("下一步", 1182, 661, false)],
+    );
+    let mut tip_px = tip_frame.bytes().to_vec();
+    for y in 647..=675 {
+        for x in 962..=1137 {
+            let at = (y * 1280 + x) * 4;
+            tip_px[at..at + 3].copy_from_slice(&[138, 102, 198]);
+        }
+    }
+    let tip = read(
+        RgbaFrame::new(tip_px).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&tip_provider),
+        cfg80,
+    );
+    assert_eq!(tip.panel, SortiePanel::Summary);
+    assert_eq!(tip.button, Some([1182, 661].into()));
 }
