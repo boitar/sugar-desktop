@@ -1027,4 +1027,38 @@ fn lv80_variables_advances_to_formation_and_long_resume_preserves_manual_entry()
     step(&mut round, 1_610_300, PageId::Event, SortieEvidence::default());
     let in_event = step(&mut round, 1_610_600, PageId::Event, SortieEvidence::default());
     assert!(!matches!(in_event, EngineStep::HoldForUser(_)), "{in_event:?}");
+
+    // ExtremeConfirm is blocked when Detached, but auto-confirmed after Formation handoff/start.
+    let mut detached = fixture(1);
+    detached.config.combat.accept_entry_cost = false;
+    let extreme = SortieEvidence {
+        level: None,
+        button: Some([1199, 660].into()),
+        ..panel(ExtremeConfirm)
+    };
+    step(&mut detached, 100, PageId::Unknown, extreme);
+    assert_eq!(
+        step(&mut detached, 400, PageId::Unknown, extreme),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+
+    let mut authorized = fixture(1);
+    authorized.config.combat.accept_entry_cost = false;
+    authorized.config.combat.difficulty = Some(80);
+    step(&mut authorized, 100, PageId::Unknown, team80);
+    assert_eq!(
+        step(&mut authorized, 400, PageId::Unknown, team80),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+    authorized.control(1_000, EngineEvent::Resume);
+    send(
+        &mut authorized,
+        1_200,
+        PageId::Unknown,
+        extreme,
+        ActionTag::SortieContinue,
+    );
+    step(&mut authorized, 3_000, PageId::Event, SortieEvidence::default());
+    let entered = step(&mut authorized, 3_300, PageId::Event, SortieEvidence::default());
+    assert!(!matches!(entered, EngineStep::HoldForUser(_)), "{entered:?}");
 }

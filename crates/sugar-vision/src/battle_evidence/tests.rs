@@ -442,4 +442,18 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let c1 = hand[1].expect("Mental Breakdown Status card");
     assert_eq!(c1.kind, CardKind::Status);
     assert_eq!(c1.cost, None);
+
+    // Lowered dark-purple Curse (詛咒, e.g. 苦行 RGB(87, 33, 155)) at y + 69 is also Status.
+    let mut curse_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut curse_raw, 693..=705, 618..=630, [87, 33, 155]);
+    paint_rect(&mut curse_raw, 697..=701, 621..=627, [245; 3]);
+    paint_rect(&mut curse_raw, 679..=719, 639..=689, [85, 45, 95]);
+    paint_rect(&mut curse_raw, 689..=709, 649..=679, [200, 175, 210]);
+    let curse_hand = super::cards::hand(
+        RgbaFrame::new(curse_raw).unwrap().view(Rotation::Normal, None),
+        2,
+    );
+    let curse = curse_hand[1].expect("lowered dark-purple Curse Status card");
+    assert_eq!(curse.kind, CardKind::Status);
+    assert_eq!(curse.cost, None);
 }

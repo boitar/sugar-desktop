@@ -188,7 +188,7 @@ impl Pending {
         let old = &self.before.obs.combat;
         let new = &now.obs.combat;
         self.report.is_some()
-            && new.auto == Some(false)
+            && (new.auto == Some(false) || (old.manual_lock && new.manual_lock))
             && new.end_turn.is_some()
             && new.signature != 0
             && !now.obs.card_choice

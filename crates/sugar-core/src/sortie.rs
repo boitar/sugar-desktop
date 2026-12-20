@@ -46,6 +46,7 @@ pub enum SortiePanel {
     Command,
     Summary,
     Variables,
+    ExtremeConfirm,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -229,7 +230,12 @@ impl SortieState {
         let since = if paid_entry { now_ms } else { at };
         self.last_send = Some((target.tag, since, report != DeliveryReport::Sent));
         // A click cannot certify a run. Wait for a real in-game page, even on resume.
-        if target.tag == ActionTag::SortieStart || target.panel == SortiePanel::Resume {
+        if target.tag == ActionTag::SortieStart
+            || matches!(
+                target.panel,
+                SortiePanel::Resume | SortiePanel::ExtremeConfirm
+            )
+        {
             self.run = Run::Entering;
         }
     }
@@ -406,7 +412,10 @@ impl SortieState {
             return self.takeover("出击页面持续未推进，请手动接管");
         }
         if self.run == Run::InProgress
-            && matches!(view.panel, Lobby | Formation | Difficulty | Variables)
+            && matches!(
+                view.panel,
+                Lobby | Formation | Difficulty | Variables | ExtremeConfirm
+            )
         {
             return self.takeover("上次结果不明，请确认是否继续");
         }
@@ -446,6 +455,16 @@ impl SortieState {
                 view.button,
                 "沿用当前危险变数，前往编队",
             ),
+            ExtremeConfirm => {
+                if !matches!(self.run, Run::Entering | Run::ManualEntry) {
+                    return self.takeover("请先确认编队和入场费用后再继续");
+                }
+                (
+                    ActionTag::SortieContinue,
+                    view.button,
+                    "确认极限模式提示，进入出击",
+                )
+            }
             Formation => {
                 if !config.accept_entry_cost {
                     return self.handoff_entry(

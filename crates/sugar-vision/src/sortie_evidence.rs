@@ -422,8 +422,31 @@ fn classify(
         return;
     }
     if !matches!(page, PageId::Confirmation | PageId::NetworkDialog)
+        && has("极限模式")
+        && any(&[
+            "已启用",
+            "致命攻击",
+            "危险的未知区域",
+            "高危怪物激增",
+            "卡厄思核心决战",
+            "周内不再显示",
+        ])
+    {
+        view.panel = ExtremeConfirm;
+        view.button = button(&["确认"])
+            .filter(|p| p.0[0] >= 1000 && p.0[1] >= 600)
+            .or_else(|| {
+                unique(&["确认"])
+                    .and_then(|label| label.point)
+                    .filter(|&p| variables_enter_active(pixels, p))
+            });
+        return;
+    }
+    if !matches!(page, PageId::Confirmation | PageId::NetworkDialog)
         && (has("探险结果") || has("探索结果"))
-        && (has("出击记录") || has("出击纪录"))
+        && (has("出击记录")
+            || has("出击纪录")
+            || (has("最终分数") && any(&["难度及惩罚加成", "区域进行分数", "总计分数"])))
     {
         view.panel = match (has("完成"), has("失败")) {
             (true, false) => Won,
@@ -431,11 +454,18 @@ fn classify(
             _ => ResultUnread,
         };
         if view.panel != ResultUnread {
-            view.button = button(&["下一步"]).or_else(|| {
-                let LogicalPoint([rx, ry]) = unique(&["出击记录", "出击纪录"])?.point?;
-                button(&["确认"])
-                    .filter(|p| rx < 640 && p.0[0] > 640 && ry >= 500 && p.0[1].abs_diff(ry) <= 30)
-            });
+            view.button = button(&["下一步"])
+                .or_else(|| {
+                    unique(&["下一步"])
+                        .and_then(|label| label.point)
+                        .filter(|&p| variables_enter_active(pixels, p))
+                })
+                .or_else(|| {
+                    let LogicalPoint([rx, ry]) = unique(&["出击记录", "出击纪录"])?.point?;
+                    button(&["确认"]).filter(|p| {
+                        rx < 640 && p.0[0] > 640 && ry >= 500 && p.0[1].abs_diff(ry) <= 30
+                    })
+                });
         }
         return;
     }
@@ -447,9 +477,19 @@ fn classify(
         let reward_summary = (has("出击记录") || has("出击纪录"))
             && has("奖励")
             && !(has("探险结果") || has("探索结果"));
-        if run_summary || reward_summary {
+        let lv80_reward_summary = !(has("探险结果") || has("探索结果"))
+            && has("未知")
+            && has("无法测定")
+            && (has("战斗失败") || has("战斗胜利") || has("奖励"));
+        if run_summary || reward_summary || lv80_reward_summary {
             view.panel = Summary;
-            let confirm = button(&["确认"]).filter(|p| p.0[0] >= 1000 && p.0[1] >= 600);
+            let confirm = button(&["确认"])
+                .filter(|p| p.0[0] >= 1000 && p.0[1] >= 600)
+                .or_else(|| {
+                    unique(&["确认"])
+                        .and_then(|label| label.point)
+                        .filter(|&p| variables_enter_active(pixels, p))
+                });
             view.button = if reward_summary {
                 unique(&["出击记录", "出击纪录"])
                     .and_then(|label| label.point)

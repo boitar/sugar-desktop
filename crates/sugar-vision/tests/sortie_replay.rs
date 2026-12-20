@@ -704,4 +704,65 @@ fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
     assert_eq!(paid.panel, SortiePanel::Payment);
     assert_eq!(paid.button, None);
     assert_eq!(paid.entry_cost, None);
+
+    // 4. Extreme Mode launch confirmation modal & Lv.80 failure result/reward screens without 出擊紀錄.
+    let (ext_frame, ext_provider) = labels(
+        &["極限模式", "致命攻擊", "高危怪物激增", "週內不再顯示"],
+        &[("確認", 1199, 660, false)],
+    );
+    let mut ext_px = ext_frame.bytes().to_vec();
+    for y in 646..=674 {
+        for x in 979..=1154 {
+            let at = (y * 1280 + x) * 4;
+            ext_px[at..at + 3].copy_from_slice(&[138, 102, 198]);
+        }
+    }
+    let ext = read(
+        RgbaFrame::new(ext_px).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&ext_provider),
+        cfg80,
+    );
+    assert_eq!(ext.panel, SortiePanel::ExtremeConfirm);
+    assert_eq!(ext.button, Some([1199, 660].into()));
+
+    let (fail_frame, fail_provider) = labels(
+        &["探索結果", "失敗", "最終分數", "難度及懲罰加成", "戰鬥失敗"],
+        &[("下一步", 1182, 661, false)],
+    );
+    let mut fail_px = fail_frame.bytes().to_vec();
+    for y in 647..=675 {
+        for x in 962..=1137 {
+            let at = (y * 1280 + x) * 4;
+            fail_px[at..at + 3].copy_from_slice(&[138, 102, 198]);
+        }
+    }
+    let fail = read(
+        RgbaFrame::new(fail_px).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&fail_provider),
+        cfg80,
+    );
+    assert_eq!(fail.panel, SortiePanel::Lost);
+    assert_eq!(fail.button, Some([1182, 661].into()));
+
+    let (rew_frame, rew_provider) = labels(
+        &["LV.60", "未知", "無法測定", "Lv.80", "戰鬥失敗"],
+        &[("確認", 1192, 661, false)],
+    );
+    let mut rew_px = rew_frame.bytes().to_vec();
+    for y in 647..=675 {
+        for x in 972..=1147 {
+            let at = (y * 1280 + x) * 4;
+            rew_px[at..at + 3].copy_from_slice(&[138, 102, 198]);
+        }
+    }
+    let rew = read(
+        RgbaFrame::new(rew_px).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&rew_provider),
+        cfg80,
+    );
+    assert_eq!(rew.panel, SortiePanel::Summary);
+    assert_eq!(rew.button, Some([1192, 661].into()));
 }

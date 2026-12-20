@@ -61,13 +61,13 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
 }
 
 fn breakdown_backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
-    // Mental Breakdown (崩潰) cards have a vivid neon-purple square badge
-    // (~RGB(176, 51, 255) raised, dimmed proportionally at AP=0).
-    ((95..=215).contains(&r)
+    // Mental Breakdown (崩潰) and Curse (詛咒, e.g. 苦行 ~RGB(87, 33, 155) lowered)
+    // cards carry a vivid violet/purple square badge.
+    ((75..=215).contains(&r)
         && (20..=95).contains(&g)
-        && (145..=255).contains(&b)
-        && r > g + 55
-        && b > g + 100
+        && (135..=255).contains(&b)
+        && r > g + 45
+        && b > g + 95
         && b > r + 35)
         .then_some(CardKind::Status)
 }
