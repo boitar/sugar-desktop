@@ -34,6 +34,7 @@ pub fn read(
                 | Unknown
                 | Formation
                 | ExplorationResult
+                | PowerNotice
                 | Confirmation
                 | NetworkDialog
                 | Settlement
@@ -513,6 +514,9 @@ fn classify(
             };
             return;
         }
+    }
+    if page == PageId::PowerNotice {
+        return;
     }
 
     let recommended_level = |label: &Label| {

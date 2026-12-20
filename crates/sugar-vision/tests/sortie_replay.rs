@@ -787,10 +787,13 @@ fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
     }
     let tip = read(
         RgbaFrame::new(tip_px).unwrap().view(Rotation::Normal, None),
-        PageId::Unknown,
+        PageId::PowerNotice,
         Some(&tip_provider),
         cfg80,
     );
     assert_eq!(tip.panel, SortiePanel::Summary);
     assert_eq!(tip.button, Some([1182, 661].into()));
+    let tip_frame = tip.normalize(sugar_core::FrameSnapshot::known(1, PageId::PowerNotice));
+    assert_eq!(tip_frame.page, PageId::Sortie);
+    assert_eq!(tip_frame.subtype, Some(SortiePanel::Summary as u16));
 }

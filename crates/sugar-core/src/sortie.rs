@@ -77,6 +77,14 @@ impl SortieEvidence {
                     self.panel,
                     SortiePanel::Payment | SortiePanel::ChooseMember | SortiePanel::Unavailable
                 ))
+            || (frame.page == PageId::PowerNotice
+                && !matches!(
+                    self.panel,
+                    SortiePanel::Summary
+                        | SortiePanel::Payment
+                        | SortiePanel::ChooseMember
+                        | SortiePanel::Unavailable
+                ))
             || !matches!(
                 frame.page,
                 PageId::Unknown
@@ -87,6 +95,7 @@ impl SortieEvidence {
                     | PageId::HomeAlternate
                     | PageId::Formation
                     | PageId::ExplorationResult
+                    | PageId::PowerNotice
                     | PageId::Confirmation
                     | PageId::NetworkDialog
                     | PageId::Settlement
