@@ -29,6 +29,7 @@ pub enum OcrSite {
     CodexStorage,
     EntryTitle,
     EntryList,
+    SortieEnterButton,
     Difficulty,
     DestinyTitle,
     ItemTitle,

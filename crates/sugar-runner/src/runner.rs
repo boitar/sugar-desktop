@@ -863,14 +863,22 @@ impl<D: DeviceDriver> Actor<D> {
                 if matches!(
                     step.engine,
                     EngineStep::HoldForUser(PauseReason::BattleTakeover)
-                ) && self.round.combat.phase == sugar_core::combat::CombatPhase::Manual
-                    && !self.round.combat.reason.is_empty()
-                {
-                    let evidence = diagnosis
-                        .evidence
-                        .get_or_insert_with(|| Arc::new(serde_json::json!({})));
-                    Arc::make_mut(evidence)["combatReason"] =
-                        serde_json::json!(self.round.combat.reason);
+                ) {
+                    let reason = if step.domain == sugar_core::round::DecisionDomain::Sortie {
+                        Some(self.round.sortie.reason())
+                    } else if self.round.combat.phase == sugar_core::combat::CombatPhase::Manual
+                        && !self.round.combat.reason.is_empty()
+                    {
+                        Some(self.round.combat.reason.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        let evidence = diagnosis
+                            .evidence
+                            .get_or_insert_with(|| Arc::new(serde_json::json!({})));
+                        Arc::make_mut(evidence)["combatReason"] = serde_json::json!(reason);
+                    }
                 }
                 Some(Arc::new(FrameDecision {
                     sequence: diagnosis.frame.sequence,

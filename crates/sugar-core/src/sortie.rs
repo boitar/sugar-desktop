@@ -45,6 +45,7 @@ pub enum SortiePanel {
     Unavailable,
     Command,
     Summary,
+    Variables,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -178,6 +179,20 @@ impl SortieState {
 
     pub fn reason(&self) -> &'static str {
         self.reason.unwrap_or("出击待命")
+    }
+
+    pub fn resume(&mut self) {
+        // Reset per-panel stall timers and unconfirmed candidates while keeping
+        // proven run state (`ManualEntry`, `Entering`, `InProgress`) and the
+        // one-time entry spending guard intact.
+        self.panel = None;
+        self.lobby_level = None;
+        self.candidate = None;
+        self.offered = None;
+        self.pending = None;
+        self.last_send = None;
+        self.sent = 0;
+        self.entry_actions = 0;
     }
 
     pub fn dispatched(&mut self, intent: &ActionIntent) {
@@ -347,7 +362,8 @@ impl SortieState {
         }
         if ctx.frame.ends_run()
             || matches!(view.panel, Home | Command)
-            || (self.run == Run::ManualEntry && matches!(view.panel, Lobby | Difficulty))
+            || (self.run == Run::ManualEntry
+                && matches!(view.panel, Lobby | Difficulty | Variables))
         {
             self.run = Run::Detached;
         }
@@ -389,7 +405,9 @@ impl SortieState {
         if elapsed >= 10_000 || self.entry_actions >= ENTRY_LIMIT {
             return self.takeover("出击页面持续未推进，请手动接管");
         }
-        if self.run == Run::InProgress && matches!(view.panel, Lobby | Formation | Difficulty) {
+        if self.run == Run::InProgress
+            && matches!(view.panel, Lobby | Formation | Difficulty | Variables)
+        {
             return self.takeover("上次结果不明，请确认是否继续");
         }
         if view.panel == Payment {
@@ -423,6 +441,11 @@ impl SortieState {
                 )
             }
             Lobby => (ActionTag::SortieOpen, view.button, "前往出击准备"),
+            Variables => (
+                ActionTag::SortieOpen,
+                view.button,
+                "沿用当前危险变数，前往编队",
+            ),
             Formation => {
                 if !config.accept_entry_cost {
                     return self.handoff_entry(

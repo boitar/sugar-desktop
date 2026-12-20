@@ -12,6 +12,12 @@ const SCREEN: Rect = Rect {
     w: 1280,
     h: 720,
 };
+const FORMATION_ENTER_CROP: Rect = Rect {
+    x: 845,
+    y: 620,
+    w: 420,
+    h: 85,
+};
 
 pub fn read(
     pixels: Pixels<'_>,
@@ -61,7 +67,7 @@ pub fn read(
                 .into_iter()
                 .map(|line| Label::read(line, pixels))
                 .collect();
-            classify(pixels, &labels, page, config, view);
+            classify(pixels, &labels, page, config, provider, view);
         }
     };
     inspect(pixels, &mut evidence);
@@ -137,6 +143,7 @@ fn home_shortcut(pixels: Pixels<'_>) -> bool {
         })
 }
 
+#[derive(Clone)]
 struct Label {
     text: String,
     point: Option<LogicalPoint>,
@@ -279,6 +286,26 @@ fn lobby_enter(pixels: Pixels<'_>, point: LogicalPoint) -> bool {
     bright < 15 || dark < 100
 }
 
+fn variables_enter_active(pixels: Pixels<'_>, enter: LogicalPoint) -> bool {
+    let [x, y] = enter.0;
+    if x < 1050 || y < 600 {
+        return false;
+    }
+    let mut violet = 0;
+    let mut total = 0;
+    for dy in (-14..=14).step_by(2) {
+        for dx in (-220..=-45).step_by(4) {
+            if let Some([r, g, b]) = pixels.absolute(i32::from(x) + dx, i32::from(y) + dy) {
+                total += 1;
+                if b >= 65 && b >= g.saturating_add(10) && r >= g.saturating_add(4) {
+                    violet += 1;
+                }
+            }
+        }
+    }
+    total >= 100 && violet * 2 >= total
+}
+
 fn formation_enter_active(pixels: Pixels<'_>, enter: LogicalPoint) -> bool {
     let [x, y] = enter.0;
     if x < 825 || y < 510 {
@@ -322,6 +349,7 @@ fn classify(
     labels: &[Label],
     page: PageId,
     config: SortieConfig,
+    provider: &dyn OcrProvider,
     view: &mut SortieEvidence,
 ) {
     use SortiePanel::*;
@@ -380,13 +408,13 @@ fn classify(
     if any(&[
         "无法出击",
         "不足无法进入",
-        "变数列表",
         "查看出击记录",
         "查看出击纪录",
         "硬核模式说明",
         "极限模式说明",
         "出击的详细结果",
-    ]) {
+    ]) || (has("变数列表") && !any(&["危险变数", "危险变量"]))
+    {
         view.panel = Unavailable;
         return;
     }
@@ -479,6 +507,23 @@ fn classify(
 
     // The ordinary confirmation gateway retains ownership of every other dialog.
     if matches!(page, PageId::Confirmation | PageId::NetworkDialog) {
+        return;
+    }
+    if any(&["危险变数", "危险变量"]) && has("变数列表") {
+        view.panel = Variables;
+        if !has("确认")
+            && !has("取消")
+            && !joined.contains("以太")
+            && !joined.contains("埃忒耳")
+        {
+            view.button = button(&["进入"])
+                .filter(|p| p.0[0] >= 1050 && p.0[1] >= 600)
+                .or_else(|| {
+                    unique(&["进入"])
+                        .and_then(|label| label.point)
+                        .filter(|&p| variables_enter_active(pixels, p))
+                });
+        }
         return;
     }
     // The December mainland menu moved 出击 under 作战指挥. The left-hand
@@ -610,29 +655,121 @@ fn classify(
     view.button = match view.panel {
         Lobby => button(&["出击准备"]),
         Formation => {
-            let enter = button(&["进入", "进入10以太", "进入10埃忒耳"]).or_else(|| {
+            let mut merged_storage: Vec<Label>;
+            let mut formation_labels = labels;
+            let mut enter = button(&["进入", "进入10以太", "进入10埃忒耳"]).or_else(|| {
                 unique(&["进入"])
                     .and_then(|label| label.point)
                     .filter(|&p| formation_enter_active(pixels, p))
             });
+            if enter.is_none()
+                && formation_enter_active(pixels, LogicalPoint::new(920, 660))
+                && let Some(pill_provider) =
+                    entry_ocr::for_site(Some(provider), OcrSite::SortieEnterButton)
+                && let Some(pill_lines) = entry_ocr::lines(
+                    pixels,
+                    pill_provider,
+                    OcrSite::SortieEnterButton,
+                    FORMATION_ENTER_CROP,
+                )
+            {
+                let pill_labels: Vec<Label> = pill_lines
+                    .into_iter()
+                    .map(|mut line| {
+                        if let Some([l, t, r, b]) = line.rect {
+                            let (ox, oy) = (
+                                f64::from(FORMATION_ENTER_CROP.x),
+                                f64::from(FORMATION_ENTER_CROP.y),
+                            );
+                            line.rect = Some([l + ox, t + oy, r + ox, b + oy]);
+                        }
+                        Label::read(line, pixels)
+                    })
+                    .collect();
+                let pill_joined = pill_labels
+                    .iter()
+                    .map(|line| line.text.as_str())
+                    .collect::<String>();
+                if [
+                    "30以太",
+                    "以太30",
+                    "以太不足",
+                    "30埃忒耳",
+                    "埃忒耳30",
+                    "埃忒耳不足",
+                    "理性",
+                    "水晶",
+                    "购买",
+                    "兑换",
+                    "消耗",
+                    "支付",
+                    "补充",
+                ]
+                .iter()
+                .any(|key| pill_joined.contains(key))
+                {
+                    view.panel = Payment;
+                    view.button = None;
+                    view.entry_cost = None;
+                    return;
+                }
+                merged_storage = labels.to_vec();
+                for label in pill_labels {
+                    let duplicate = merged_storage.iter().any(|existing| {
+                        existing.text == label.text
+                            && match (existing.point, label.point) {
+                                (Some(a), Some(b)) => {
+                                    a.0[0].abs_diff(b.0[0]) <= 24 && a.0[1].abs_diff(b.0[1]) <= 24
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            }
+                    });
+                    if !duplicate {
+                        merged_storage.push(label);
+                    }
+                }
+                formation_labels = &merged_storage;
+                let find_unique = |names: &[&str]| {
+                    let mut found = formation_labels
+                        .iter()
+                        .filter(|label| names.contains(&label.text.as_str()));
+                    found.next().filter(|_| found.next().is_none())
+                };
+                enter = find_unique(&["进入", "进入10以太", "进入10埃忒耳"])
+                    .filter(|label| label.active)
+                    .and_then(|label| label.point)
+                    .or_else(|| {
+                        find_unique(&["进入"])
+                            .and_then(|label| label.point)
+                            .filter(|&p| formation_enter_active(pixels, p))
+                    });
+            }
             if let Some(LogicalPoint([x, y])) = enter
                 && x >= 825
                 && y >= 510
             {
-                let named_aether = labels
+                let has_label = |text: &str| formation_labels.iter().any(|line| line.text == text);
+                let unique_label = |names: &[&str]| {
+                    let mut found = formation_labels
+                        .iter()
+                        .filter(|label| names.contains(&label.text.as_str()));
+                    found.next().filter(|_| found.next().is_none())
+                };
+                let named_aether = formation_labels
                     .iter()
                     .filter(|label| label.text.contains("以太") || label.text.contains("埃忒耳"))
                     .count()
                     == 1
-                    && (has("进入10以太")
-                        || has("进入10埃忒耳")
-                        || unique(&["10以太", "以太10", "10埃忒耳", "埃忒耳10"])
+                    && (has_label("进入10以太")
+                        || has_label("进入10埃忒耳")
+                        || unique_label(&["10以太", "以太10", "10埃忒耳", "埃忒耳10"])
                             .and_then(|label| label.point)
                             .is_some_and(|p| {
                                 p.0[1].abs_diff(y) <= 26
                                     && (35..=320).contains(&p.0[0].saturating_sub(x))
                             }));
-                let pill_numbers: Vec<_> = labels
+                let pill_numbers: Vec<_> = formation_labels
                     .iter()
                     .filter(|label| {
                         !label.text.is_empty()

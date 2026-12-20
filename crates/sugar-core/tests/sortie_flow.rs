@@ -964,3 +964,67 @@ fn tw_three_page_sortie_ending_advances_summary_and_counts_only_won() {
     );
     assert_eq!((multi.sortie.completed(), multi.sortie.wins()), (1, 1));
 }
+
+#[test]
+fn lv80_variables_advances_to_formation_and_long_resume_preserves_manual_entry() {
+    use SortiePanel::*;
+    let mut round = fixture(1);
+    round.config.combat.accept_entry_cost = false;
+    round.config.combat.difficulty = Some(80);
+
+    // Lobby Lv.80 -> Variables -> Formation
+    send(
+        &mut round,
+        100,
+        PageId::Unknown,
+        SortieEvidence {
+            level: Some(80),
+            ..panel(Lobby)
+        },
+        ActionTag::SortieOpen,
+    );
+    send(
+        &mut round,
+        1_800,
+        PageId::Unknown,
+        SortieEvidence {
+            level: None,
+            button: Some([1196, 658].into()),
+            ..panel(Variables)
+        },
+        ActionTag::SortieOpen,
+    );
+    let team80 = SortieEvidence {
+        level: Some(80),
+        button: Some([922, 659].into()),
+        entry_cost: Some(10),
+        ..panel(Formation)
+    };
+    step(&mut round, 3_600, PageId::Unknown, team80);
+    assert_eq!(
+        step(&mut round, 3_900, PageId::Unknown, team80),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+    assert_eq!(
+        round.sortie.reason(),
+        "进入出击可能消耗 10 以太，本次未授权，请手动入场后继续"
+    );
+
+    // Resuming >10s later while still on Formation must NOT trip the 10s panel stall timeout.
+    round.control(1_600_000, EngineEvent::Resume);
+    step(&mut round, 1_600_300, PageId::Unknown, team80);
+    assert_eq!(
+        step(&mut round, 1_600_600, PageId::Unknown, team80),
+        EngineStep::HoldForUser(PauseReason::BattleTakeover)
+    );
+    assert_eq!(
+        round.sortie.reason(),
+        "进入出击可能消耗 10 以太，本次未授权，请手动入场后继续"
+    );
+
+    // After manual launch into Event, Resume carries ManualEntry into InProgress.
+    round.control(1_610_000, EngineEvent::Resume);
+    step(&mut round, 1_610_300, PageId::Event, SortieEvidence::default());
+    let in_event = step(&mut round, 1_610_600, PageId::Event, SortieEvidence::default());
+    assert!(!matches!(in_event, EngineStep::HoldForUser(_)), "{in_event:?}");
+}

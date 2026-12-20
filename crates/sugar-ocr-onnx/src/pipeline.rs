@@ -37,6 +37,25 @@ pub(crate) fn site_image(site: OcrSite, crop: Crop<'_>) -> RgbImage {
             *rgb = [if low < 173 && high - low > 24 { 0 } else { 255 }; 3];
         }
     }
+    if site == OcrSite::SortieEnterButton {
+        // High-difficulty magenta/violet sortie Formation pills can drop PP-OCRv5
+        // text detection on the white "進入" label. Only rewrite crops that
+        // genuinely contain a lit violet/magenta button surface.
+        let mut pill = 0usize;
+        let total = (image.width() * image.height()) as usize;
+        for &image::Rgb([r, g, b]) in image.pixels() {
+            if b >= 70 && b >= g.saturating_add(14) && r >= g.saturating_add(4) {
+                pill += 1;
+            }
+        }
+        if total > 0 && pill * 4 >= total {
+            for image::Rgb(rgb) in image.pixels_mut() {
+                let [r, g, b] = *rgb;
+                let ink = r.min(g).min(b) >= 165;
+                *rgb = if ink { [248, 248, 248] } else { [20, 20, 28] };
+            }
+        }
+    }
     if site == OcrSite::MemoryTitle {
         // Rare (blue) and Mythic (purple) memory titles carry a bright neon glow halo
         // that drops PP-OCR confidence below MIN_CONFIDENCE. Only rewrite crops that
@@ -393,6 +412,51 @@ mod tests {
         let mark = site_image(OcrSite::GearMarkEffect, crop);
         assert_eq!(mark.get_pixel(14, 16).0, [0; 3]);
         assert!(mark.get_pixel(14, 70).0[0] >= 200);
+    }
+
+    #[test]
+    fn sortie_enter_button_binarizes_lit_magenta_pills_and_leaves_gray_buttons_alone() {
+        let rect = Rect {
+            x: 845,
+            y: 620,
+            w: 120,
+            h: 60,
+        };
+        // Lit magenta pill with bright white glyph pixels.
+        let mut lit = vec![0; sugar_vision::FRAME_BYTES];
+        for y in 620..680 {
+            for x in 845..965 {
+                let i = (y * 1280 + x) * 4;
+                let rgb = if (870..910).contains(&x) && (640..660).contains(&y) {
+                    [242, 240, 245]
+                } else {
+                    [165, 45, 138]
+                };
+                lit[i..i + 3].copy_from_slice(&rgb);
+            }
+        }
+        let lit_frame = RgbaFrame::new(lit).unwrap();
+        let lit_img = site_image(
+            OcrSite::SortieEnterButton,
+            lit_frame.view(Rotation::Normal, None).crop(rect).unwrap(),
+        );
+        assert_eq!(lit_img.get_pixel(10, 10).0, [20, 20, 28]);
+        assert_eq!(lit_img.get_pixel(80, 60).0, [248, 248, 248]);
+
+        // Gray/disabled pill stays untouched.
+        let mut gray = vec![0; sugar_vision::FRAME_BYTES];
+        for y in 620..680 {
+            for x in 845..965 {
+                let i = (y * 1280 + x) * 4;
+                gray[i..i + 3].copy_from_slice(&[92, 92, 96]);
+            }
+        }
+        let gray_frame = RgbaFrame::new(gray).unwrap();
+        let gray_img = site_image(
+            OcrSite::SortieEnterButton,
+            gray_frame.view(Rotation::Normal, None).crop(rect).unwrap(),
+        );
+        assert_eq!(gray_img.get_pixel(10, 10).0, [92, 92, 96]);
     }
 
     const SITES: [(OcrSite, bool); 9] = [

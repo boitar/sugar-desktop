@@ -572,3 +572,136 @@ fn tw_formation_icon_price_empty_slot_choose_member_resume_and_summary() {
     assert_eq!(reward_summary.panel, SortiePanel::Summary);
     assert_eq!(reward_summary.button, Some([1193, 661].into()));
 }
+
+struct MultiSiteOcr {
+    full: Vec<OcrLine>,
+    pill: Vec<OcrLine>,
+}
+
+impl OcrProvider for MultiSiteOcr {
+    fn recognize(&self, site: OcrSite, _: Crop<'_>) -> Option<OcrResult> {
+        match site {
+            OcrSite::EntryList => Some(OcrResult::Text(self.full.clone())),
+            OcrSite::SortieEnterButton => Some(OcrResult::Text(self.pill.clone())),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
+    // 1. Lv.80 危險變數 / 變數列表 screen yields Variables with bottom-right dark-violet 進入.
+    let (frame, provider) = labels(
+        &["危險變數", "變數列表", "第0階段/30"],
+        &[("進入", 1196, 658, false)],
+    );
+    let mut pixels = frame.bytes().to_vec();
+    for y in 644..=672 {
+        for x in 976..=1151 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[95, 69, 112]);
+        }
+    }
+    let vars = read(
+        RgbaFrame::new(pixels).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&provider),
+        SortieConfig {
+            difficulty: Some(80),
+            ..config()
+        },
+    );
+    assert_eq!(vars.panel, SortiePanel::Variables);
+    assert_eq!(vars.button, Some([1196, 658].into()));
+    let RuleDecision::Offer(spec) = decide(vars) else {
+        panic!("Variables must offer SortieOpen: {vars:?}");
+    };
+    assert_eq!(spec.tag(), ActionTag::SortieOpen);
+    assert_eq!(spec.input_command(), &InputCommand::Tap([1196, 658].into()));
+
+    // 2. Lv.80 magenta Formation where full-screen OCR drops "進入" recovers via SortieEnterButton.
+    let (frame, full_provider) = labels(
+        &[
+            "戰鬥員配置",
+            "出擊",
+            "危險變數",
+            "可獲得戰利品",
+            "無法獲得存檔資料",
+        ],
+        &[
+            ("Lv.80", 905, 138, false),
+            ("建議", 904, 184, false),
+            ("LV.60", 1215, 184, false),
+            ("10", 1216, 660, false),
+        ],
+    );
+    let mut pixels = frame.bytes().to_vec();
+    for y in 640..=678 {
+        for x in 885..=1240 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[165, 45, 138]);
+        }
+    }
+    // Paint white glyph strokes inside the "進入" box (895..=949, 643..=675) so control() passes.
+    for y in 648..=668 {
+        for x in 902..=942 {
+            if (x + y) % 3 == 0 {
+                let at = (y * 1280 + x) * 4;
+                pixels[at..at + 3].copy_from_slice(&[245, 245, 245]);
+            }
+        }
+    }
+    // Paint cyan + violet Aether canister icon left of "10" (x=1148..=1200, y=642..=678).
+    for y in 648..=668 {
+        for x in 1158..=1168 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[120, 210, 235]);
+        }
+        for x in 1172..=1182 {
+            let at = (y * 1280 + x) * 4;
+            pixels[at..at + 3].copy_from_slice(&[170, 110, 225]);
+        }
+    }
+    let multi = MultiSiteOcr {
+        full: full_provider.data.clone(),
+        pill: vec![
+            OcrLine {
+                text: "進入".into(),
+                rect: Some([50.0, 23.5, 104.0, 55.0]),
+            },
+            OcrLine {
+                text: "10".into(),
+                rect: Some([356.5, 27.5, 384.0, 51.0]),
+            },
+        ],
+    };
+    let rgba = RgbaFrame::new(pixels).unwrap();
+    let cfg80 = SortieConfig {
+        difficulty: Some(80),
+        ..config()
+    };
+    let form = read(rgba.view(Rotation::Normal, None), PageId::Unknown, Some(&multi), cfg80);
+    assert_eq!(form.panel, SortiePanel::Formation);
+    assert_eq!(form.level, Some(80));
+    assert_eq!(form.entry_cost, Some(10));
+    assert!(form.button.is_some());
+
+    // 3. Payment blocker detected on the pill fallback immediately turns into Payment.
+    let blocked = MultiSiteOcr {
+        full: full_provider.data,
+        pill: vec![
+            OcrLine {
+                text: "進入".into(),
+                rect: Some([50.0, 23.5, 104.0, 55.0]),
+            },
+            OcrLine {
+                text: "30以太".into(),
+                rect: Some([320.0, 27.5, 390.0, 51.0]),
+            },
+        ],
+    };
+    let paid = read(rgba.view(Rotation::Normal, None), PageId::Unknown, Some(&blocked), cfg80);
+    assert_eq!(paid.panel, SortiePanel::Payment);
+    assert_eq!(paid.button, None);
+    assert_eq!(paid.entry_cost, None);
+}

@@ -688,6 +688,9 @@ impl Round {
             self.combat.pause();
             self.rewards.power.resume();
             self.entry.resume_run();
+            if self.config.combat.is_sortie() {
+                self.sortie.resume();
+            }
         }
         if let Some((id, owned)) = canceled
             && !matches!(step, EngineStep::Wait(crate::WaitReason::StaleInput))
