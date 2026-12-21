@@ -855,4 +855,28 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let tall2 = tall2_hand[0].expect("tall sparse lowered 2-cost Attack card");
     assert_eq!(tall2.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(tall2.cost, Some(2));
+
+    // Lowered prism-rose foil `2` (e.g. Dalia 承諾VOW ~RGB(178, 132, 158) over purple
+    // card frame ~RGB(131, 65, 196)) in a 2-card hand at slot 1 expected x=699, y=624.
+    let mut prism_rose_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut prism_rose_raw, 670..=692, 600..=630, [131, 65, 196]);
+    paint_rect(&mut prism_rose_raw, 697..=709, 619..=630, [184, 102, 132]);
+    paint_rect(&mut prism_rose_raw, 701..=705, 622..=627, [255, 250, 255]);
+    const PRISM_ROSE: [u8; 3] = [178, 132, 158];
+    paint_rect(&mut prism_rose_raw, 674..=688, 603..=605, PRISM_ROSE);
+    paint_rect(&mut prism_rose_raw, 686..=688, 605..=611, PRISM_ROSE);
+    paint_rect(&mut prism_rose_raw, 678..=685, 612..=614, PRISM_ROSE);
+    paint_rect(&mut prism_rose_raw, 674..=676, 615..=620, PRISM_ROSE);
+    paint_rect(&mut prism_rose_raw, 674..=688, 620..=622, PRISM_ROSE);
+    paint_rect(&mut prism_rose_raw, 685..=725, 642..=688, [110, 85, 130]);
+    paint_rect(&mut prism_rose_raw, 695..=715, 650..=678, [225, 200, 235]);
+    let prism_rose_hand = super::cards::hand(
+        RgbaFrame::new(prism_rose_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        2,
+    );
+    let prism_rose = prism_rose_hand[1].expect("lowered prism-rose foil 2-cost Attack card");
+    assert_eq!(prism_rose.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(prism_rose.cost, Some(2));
 }

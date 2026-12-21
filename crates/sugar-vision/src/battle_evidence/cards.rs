@@ -287,10 +287,11 @@ impl CostInk {
             }
             // Lowered/dimmed cost-increased numerals render in rose-red
             // (~RGB(141, 73, 83)), and over prism/gold/pastel foil shift across
-            // rose (~RGB(176, 121, 118)), salmon-coral (~RGB(190, 107, 95)), and
-            // amber-gold (~RGB(235, 175, 110)).
+            // rose-pink (~RGB(178, 132, 158)), salmon-coral (~RGB(190, 107, 95)),
+            // and amber-gold (~RGB(235, 175, 110)) while staying red-dominant
+            // (disjoint from violet/blue card frames where b >= r).
             Self::IncreasedRed { dimmed: true } => {
-                r >= 132 && g >= 50 && b <= 145 && r >= g + 35 && r >= b + 42
+                r >= 132 && g >= 50 && b <= 175 && r >= g + 35 && r >= b + 14
             }
         }
     }
