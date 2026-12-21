@@ -1533,3 +1533,60 @@ fn enemy_countdown_flicker_at_zero_ap_does_not_reset_end_turn_debounce_or_pause(
     // Once two frames settle again past 400 ms from t=300, End Turn fires immediately.
     action(frame(&mut r, 720, &flickered), BattleEndTurn);
 }
+
+#[test]
+fn card_play_triggering_long_wave_transition_and_opening_draw_waits_past_6s_and_advances() {
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(false));
+    o.common.battle.combat.manual_lock = true;
+    o.common.battle.combat.auto = None;
+    let play = action(warm(&mut r, &o), BattlePlay);
+    r.control(310, EngineEvent::Delivery(play.attempt, Sent));
+
+    // Wave 1 dies -> Wave 2 spawns -> `[唯一/開幕]` auto-activates while drawing `01/10`:
+    // `end_turn` stays `None` past the standard 6s input timeout (`f97c7436`).
+    let mut drawing = o.clone();
+    drawing.common.battle.combat.end_turn = None;
+    drawing.common.battle.combat.enemies = [None; 5];
+    drawing.common.battle.combat.hand = [None; 10];
+    drawing.common.battle.combat.hand_count = Some(1);
+    wait(frame(&mut r, 5_100, &drawing));
+    wait(frame(&mut r, 6_500, &drawing));
+    wait(frame(&mut r, 7_500, &drawing));
+
+    // Wave 2 finishes dealing a fresh 4-card hand (AP reset to 3, brand-new enemy)
+    // with one slot briefly unread; control returns and planning resumes cleanly.
+    let mut wave2 = o.clone();
+    wave2.common.battle.combat.hand_count = Some(4);
+    wave2.common.battle.combat.hand[0] = Some(CombatCard {
+        point: [390, 590].into(),
+        kind: Attack,
+        cost: Some(1),
+        identity: 0x1111_2222,
+    });
+    wave2.common.battle.combat.hand[1] = Some(CombatCard {
+        point: [520, 590].into(),
+        kind: Skill,
+        cost: Some(0),
+        identity: 0x3333_4444,
+    });
+    wave2.common.battle.combat.hand[2] = None;
+    wave2.common.battle.combat.hand[3] = Some(CombatCard {
+        point: [780, 590].into(),
+        kind: Attack,
+        cost: Some(2),
+        identity: 0x5555_6666,
+    });
+    // First frame advances pending (`AdvancedWithoutReceipt`), then two settled frames play.
+    wait(frame(&mut r, 8_200, &wave2));
+    let mut settled = wave2.clone();
+    settled.common.battle.combat.hand[2] = Some(CombatCard {
+        point: [650, 590].into(),
+        kind: Skill,
+        cost: Some(1),
+        identity: 0x7777_8888,
+    });
+    wait(frame(&mut r, 8_350, &settled));
+    wait(frame(&mut r, 8_500, &settled));
+    action(frame(&mut r, 8_650, &settled), BattlePlay);
+}

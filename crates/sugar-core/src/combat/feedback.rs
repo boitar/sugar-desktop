@@ -319,6 +319,13 @@ impl Pending {
             }
             Effect::Play(slot) => {
                 if manual
+                    && new.end_turn.is_none()
+                    && self.report == Some(DeliveryReport::Sent)
+                    && elapsed >= 1_100
+                {
+                    self.left_turn = true;
+                }
+                if manual
                     && new.end_turn.is_some()
                     && new.signature != 0
                     && let (Some(was), Some(is)) = (old.hand_count, new.hand_count)
@@ -366,7 +373,16 @@ impl Pending {
                             return AdvancedWithoutReceipt;
                         }
                     }
-                    spent_card && (is < was || paid || ap_gained)
+                    if spent_card && (is < was || paid || ap_gained) {
+                        true
+                    } else if self.left_turn
+                        && self.report == Some(DeliveryReport::Sent)
+                        && (old.ap != new.ap || !same_hand(old, new))
+                    {
+                        return AdvancedWithoutReceipt;
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 }
@@ -382,7 +398,7 @@ impl Pending {
         {
             return RetryDeclaration;
         }
-        let limit = if matches!(self.effect, Effect::End) {
+        let limit = if matches!(self.effect, Effect::End) || self.left_turn {
             28_000
         } else {
             INPUT_RESULT_MS
