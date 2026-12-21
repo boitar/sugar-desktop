@@ -452,10 +452,21 @@ impl CombatState {
         let had_settled = self.settled.is_some();
         let since = match self.settled {
             Some(prev) if prev.stable_with(&sample) => prev.at,
-            _ => {
+            prev => {
+                let keep_end_ready = prev.is_some_and(|p| {
+                    !p.obs.card_choice
+                        && !sample.obs.card_choice
+                        && p.obs.combat.ap == sample.obs.combat.ap
+                        && p.obs.combat.end_turn.zip(sample.obs.combat.end_turn).is_some_and(
+                            |(a, b)| super::feedback::near(a, b),
+                        )
+                        && super::feedback::same_hand(&p.obs.combat, &sample.obs.combat)
+                });
                 self.settled = Some(sample);
                 self.ego = EgoEvidence::default();
-                self.end_ready_since = None;
+                if !keep_end_ready {
+                    self.end_ready_since = None;
+                }
                 self.selected_slot = None;
                 if !had_settled {
                     // On the first frame back from an interrupt or long animation,
@@ -746,7 +757,9 @@ impl CombatState {
             Plan::End(point) => {
                 let since = *self.end_ready_since.get_or_insert(ctx.now_ms);
                 if ctx.now_ms.saturating_sub(since) < 400 {
-                    return self.waiting(ctx, cfg, "再看看有没有牌能打", UNREAD_MS);
+                    self.unread_since = None;
+                    self.describe("观察战场", "再看看有没有牌能打");
+                    return RuleDecision::Idle;
                 }
                 self.offer(
                     cfg,

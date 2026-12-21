@@ -104,7 +104,7 @@ fn selected_kind_cost_left(old: &CombatView, new: &CombatView, slot: usize) -> b
     before > after
 }
 
-fn same_hand(a: &CombatView, b: &CombatView) -> bool {
+pub(super) fn same_hand(a: &CombatView, b: &CombatView) -> bool {
     a.hand_count == b.hand_count && a.hand.iter().zip(&b.hand).all(|(&x, &y)| same_card(x, y))
 }
 

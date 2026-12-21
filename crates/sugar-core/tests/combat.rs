@@ -1495,3 +1495,25 @@ fn zero_cost_full_hand_play_that_replenishes_same_card_advances_on_slot_and_tena
     wait(frame(&mut r, 1650, &after));
     action(frame(&mut r, 1800, &after), BattlePlay);
 }
+
+#[test]
+fn enemy_countdown_flicker_at_zero_ap_does_not_reset_end_turn_debounce_or_pause() {
+    let mut r = run(CombatConfig {
+        auto_end_turn: true,
+        ..config(Strategy::Yuki)
+    });
+    let mut o = board(Some(false));
+    o.common.battle.combat.ap = Some(0);
+    o.common.battle.combat.hand[1].as_mut().unwrap().cost = Some(1);
+    o.common.battle.combat.enemy_counts[0] = Some(2);
+    wait(frame(&mut r, 0, &o));
+    wait(frame(&mut r, 150, &o));
+    // First settled Plan::End starts the 400 ms debounce.
+    wait(frame(&mut r, 300, &o));
+    // Swaying enemy flickers its countdown to None while hand/AP/end_turn stay identical.
+    let mut flickered = o.clone();
+    flickered.common.battle.combat.enemy_counts[0] = None;
+    wait(frame(&mut r, 500, &flickered));
+    // Once two frames settle again past 400 ms from t=300, End Turn fires immediately.
+    action(frame(&mut r, 720, &flickered), BattleEndTurn);
+}
