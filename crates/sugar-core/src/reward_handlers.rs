@@ -180,6 +180,7 @@ pub struct RecipientEvidence {
     pub shop_preview: bool,
     pub shop: Option<RecipientShop>,
     pub selected: [Option<bool>; 3],
+    pub actor_y_offset: i16,
     pub free_ready: Option<bool>,
     pub paid_ready: Option<bool>,
     pub free_leave_ready: bool,
@@ -424,7 +425,7 @@ impl RecipientState {
         match target? {
             Ok(mut target) => {
                 target.resolve_pending_memory(view, ledger);
-                let point = actor_point(gear, target.actor);
+                let point = actor_point(gear, target.actor, view.actor_y_offset);
                 self.active = Some(SelectedRecipient {
                     target,
                     gear_detail: view.gear_detail.clone(),
@@ -708,7 +709,7 @@ impl RecipientState {
             if !target.temporary && missed && choice.retries < if free_card { 1 } else { 3 } {
                 choice.retries += 1;
                 choice.selected_at = ctx.now_ms;
-                return same_page(actor_point(gear, target.actor));
+                return same_page(actor_point(gear, target.actor, view.actor_y_offset));
             }
             // Only the lower controls distinguish the shop from a free assignment.
             // While they are covered, allow the original selection to become visible.
@@ -886,11 +887,10 @@ pub(crate) fn actor_index(actor: GoalActor) -> usize {
     }
 }
 
-fn actor_point(gear: bool, actor: GoalActor) -> LogicalPoint {
-    LogicalPoint::new(
-        if gear { 807 } else { 832 },
-        [215, 375, 535][actor_index(actor)],
-    )
+fn actor_point(gear: bool, actor: GoalActor, y_offset: i16) -> LogicalPoint {
+    let base_y = [215i32, 375, 535][actor_index(actor)];
+    let shifted_y = (base_y + i32::from(y_offset)).clamp(0, 719) as u16;
+    LogicalPoint::new(if gear { 807 } else { 832 }, shifted_y)
 }
 
 pub(crate) fn wait() -> RewardPlan {

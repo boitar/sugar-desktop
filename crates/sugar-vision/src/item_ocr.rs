@@ -425,7 +425,19 @@ impl<'a> ItemReader<'a> {
             without_title_badge(pixels, area)?
         };
         let read = title_at(pixels, self.provider, area, shelf, true)?;
-        one(&self.catalog.gear, read.trim_end_matches(['🎆', '★', '✦'])).cloned()
+        self.lookup_gear(&read).cloned()
+    }
+
+    fn lookup_gear(self, read: &str) -> Option<&'a GearName> {
+        let trimmed = read.trim_end_matches(['🎆', '★', '✦']);
+        one(&self.catalog.gear, trimmed).or_else(|| {
+            // Sortie / Season 5 drops prepend a 2-char affix prefix before a colon
+            // (e.g. `變異：屍山血海`, `調節：循環之環`, `綻放：符文單元碼`).
+            let (prefix, base) = trimmed.split_once([':', ';'])?;
+            (!prefix.is_empty() && !base.is_empty())
+                .then(|| one(&self.catalog.gear, base))
+                .flatten()
+        })
     }
 
     pub(crate) fn shop_card(self, pixels: Pixels<'_>, area: Rect) -> Option<GoalName> {
@@ -472,7 +484,7 @@ impl<'a> ItemReader<'a> {
             }
             _ => return None,
         };
-        one(&self.catalog.gear, &name).map(|gear| gear.name.clone())
+        self.lookup_gear(&name).map(|gear| gear.name.clone())
     }
 
     fn compact_shop_gear(self, pixels: Pixels<'_>, band: Rect) -> Option<&'a GearName> {
@@ -482,7 +494,7 @@ impl<'a> ItemReader<'a> {
         }
         lines.sort_by(|a, b| a.rect.unwrap()[1].total_cmp(&b.rect.unwrap()[1]));
         let name = normalize(&lines.into_iter().map(|line| line.text).collect::<String>());
-        one(&self.catalog.gear, &name)
+        self.lookup_gear(&name)
     }
 
     fn shelf_title_lines(
@@ -1977,5 +1989,44 @@ mod tests {
             };
             assert_eq!(reader.card_receipt_heading(pixels), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn sortie_prefixed_tw_gear_names_resolve_to_base_catalog_item() {
+        let mut catalog = ItemCatalog::default();
+        for visible in ["尸山血海", "屍山血海"] {
+            register(
+                &mut catalog.gear,
+                visible,
+                GearName {
+                    name: "尸山血海".into(),
+                    slot: GearSlot::Weapon,
+                },
+            );
+        }
+        for visible in ["符文单元码", "符文單元碼"] {
+            register(
+                &mut catalog.gear,
+                visible,
+                GearName {
+                    name: "符文单元码".into(),
+                    slot: GearSlot::Accessory,
+                },
+            );
+        }
+        let provider = ReadsByCrop(vec![]);
+        let reader = ItemReader {
+            catalog: &catalog,
+            provider: &provider,
+        };
+        assert_eq!(
+            reader.lookup_gear(&normalize("變異：屍山血海")).map(|g| (g.name.as_str(), g.slot)),
+            Some(("尸山血海", GearSlot::Weapon))
+        );
+        assert_eq!(
+            reader.lookup_gear(&normalize("綻放：符文單元碼")).map(|g| (g.name.as_str(), g.slot)),
+            Some(("符文单元码", GearSlot::Accessory))
+        );
+        assert!(reader.lookup_gear(&normalize("變異：未知裝備")).is_none());
     }
 }

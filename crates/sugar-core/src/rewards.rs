@@ -429,9 +429,13 @@ impl RewardDomain {
                 return Some(plan.into_decision());
             }
             let original_gear = self.equipment.clone();
+            let mut equipment_config = view.config.equipment.clone();
+            if view.config.combat.is_sortie() {
+                equipment_config.allow_mythic_supplemental = true;
+            }
             if let Some(plan) = self.equipment.decide(
                 view.ctx,
-                &view.config.equipment,
+                &equipment_config,
                 &gear,
                 view.goals,
                 view.transaction,

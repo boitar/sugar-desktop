@@ -34,6 +34,7 @@ pub struct EquipmentConfig {
     pub enabled: bool,
     pub debug: bool,
     pub supplemental: bool,
+    pub allow_mythic_supplemental: bool,
     pub engraving_enabled: bool,
     pub s3_linked: bool,
     pub octopus_retry: bool,
@@ -47,6 +48,7 @@ impl Default for EquipmentConfig {
             enabled: false,
             debug: false,
             supplemental: false,
+            allow_mythic_supplemental: false,
             engraving_enabled: false,
             s3_linked: false,
             octopus_retry: false,
@@ -478,7 +480,7 @@ impl EquipmentState {
             return None;
         }
         if supplemental
-            && candidate.quality != Some(GearQuality::Mythic)
+            && (cfg.allow_mythic_supplemental || candidate.quality != Some(GearQuality::Mythic))
             && let Some(slot) = candidate.slot
         {
             let Some(empty) = view.empty_actors else {
@@ -624,9 +626,9 @@ impl EquipmentState {
             !candidate.other_octopus
                 && !candidate.excluded
                 && candidate.slot.is_some()
-                && candidate
-                    .quality
-                    .is_some_and(|quality| quality != GearQuality::Mythic)
+                && candidate.quality.is_some_and(|quality| {
+                    cfg.allow_mythic_supplemental || quality != GearQuality::Mythic
+                })
         });
         if cfg.supplemental
             && let Some((index, _)) = preview

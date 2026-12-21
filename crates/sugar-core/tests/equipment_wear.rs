@@ -2401,3 +2401,41 @@ fn covered_controls_do_not_authorize_payment_or_an_early_return() {
         }
     }
 }
+
+#[test]
+fn sortie_equips_mythic_supplemental_gear_and_honors_two_char_actor_y_offset() {
+    let mut obs = view("符文单元码", EngravingRead::Blank);
+    obs.equipment.recipient.slot = Some(GearSlot::Accessory);
+    obs.equipment.recipient.quality = Some(GearQuality::Mythic);
+    obs.equipment.empty_actors = Some([true, true, false]);
+    obs.recipient.actor_y_offset = 80;
+    obs.recipient.free_ready = Some(true);
+
+    // Farm mode still skips Mythic supplemental drops so Octopus slots stay clean.
+    let mut farm = game(false);
+    farm.config.equipment.supplemental = true;
+    assert_eq!(
+        step(&mut farm, 0, PageId::EquipmentRecipient, &obs, DeliveryReport::Sent),
+        None
+    );
+    assert_eq!(
+        step(&mut farm, 250, PageId::EquipmentRecipient, &obs, DeliveryReport::Sent),
+        None
+    );
+    assert_eq!(
+        step(&mut farm, 750, PageId::EquipmentRecipient, &obs, DeliveryReport::Sent),
+        Some(ActionTag::RefineFreeEquipment)
+    );
+
+    // Sortie mode equips Mythic drops onto empty slots and taps the +80px centered actor row.
+    let mut sortie = game(false);
+    sortie.config.equipment.supplemental = true;
+    sortie.config.equipment.allow_mythic_supplemental = true;
+    assert_eq!(
+        step(&mut sortie, 0, PageId::EquipmentRecipient, &obs, DeliveryReport::Sent),
+        None
+    );
+    let pick = act(&mut sortie, 250, PageId::EquipmentRecipient, &obs);
+    assert_eq!(pick.action, ActionTag::SelectCard);
+    assert_eq!(pick.input, point(807, 295));
+}

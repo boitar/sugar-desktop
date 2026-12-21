@@ -115,10 +115,13 @@ impl Recognizer<'_> {
                     return (equipment, recipient);
                 }
                 let paid = result.frame.subtype == Some(1);
+                let y_offset = equipment_actor_y_offset(pixels);
+                recipient.actor_y_offset = y_offset as i16;
                 equipment.recipient = gear(&mut models, assets, WEAR, paid, engraving_targets);
-                recipient.selected = [0, 1, 2].map(|actor| equipment_selected(pixels, actor));
+                recipient.selected =
+                    [0, 1, 2].map(|actor| equipment_selected_at(pixels, actor, y_offset));
                 if paid {
-                    read_shop_wear(pixels, assets, &equipment.recipient, &mut recipient);
+                    read_shop_wear(pixels, assets, &equipment.recipient, &mut recipient, y_offset);
                 }
                 equipment.refine_ready = matches!(result.frame.subtype, None | Some(0))
                     && refine_colors(pixels)
@@ -129,7 +132,7 @@ impl Recognizer<'_> {
                     equipment.empty_actors = equipment
                         .recipient
                         .slot
-                        .and_then(|slot| empty_actors(pixels, assets, slot));
+                        .and_then(|slot| empty_actors_at(pixels, assets, slot, y_offset));
                     equipment.refresh = equipment_refresh(pixels, None);
                 }
                 recipient.free_ready = crate::flash::confirm(pixels);
@@ -789,6 +792,7 @@ fn read_shop_wear(
     assets: &Assets,
     gear: &GearEvidence,
     view: &mut RecipientEvidence,
+    y_offset: i32,
 ) {
     let (GearIdentity::Known, Some(slot), Some(name)) = (gear.identity, gear.slot, &gear.name)
     else {
@@ -810,7 +814,7 @@ fn read_shop_wear(
         GearSlot::Armor => 1062,
         GearSlot::Accessory => 1152,
     };
-    let y = 231 + 160 * row as i32;
+    let y = 231 + y_offset + 160 * row as i32;
     // Occupied slots show a double arrow until the replacement actually lands.
     let swap = [-10, 0, 10].into_iter().all(|dx| {
         [-5, 4].into_iter().all(|dy| {
@@ -819,7 +823,7 @@ fn read_shop_wear(
                 .is_some_and(|[r, g, b]| r >= 230 && g >= 220 && b >= 155)
         })
     });
-    if swap || empty_actors(pixels, assets, slot).is_some_and(|empty| empty[row]) {
+    if swap || empty_actors_at(pixels, assets, slot, y_offset).is_some_and(|empty| empty[row]) {
         view.shop_preview = true;
         return;
     }
@@ -855,7 +859,49 @@ fn read_shop_wear(
     }
 }
 
+/// Detect vertically centered 2-character (+80 px) or 1-character (+160 px)
+/// Sortie actor lists on `EquipmentRecipient` using the crisp white portrait
+/// level numbers (`x = 786..=826`). Standard 3-character screens return `0`.
+fn equipment_actor_y_offset(pixels: Pixels<'_>) -> i32 {
+    let white_level_pixels = |y0: i32, y1: i32| {
+        let mut count = 0usize;
+        for y in y0..=y1 {
+            for x in 786..=826 {
+                if let Some([r, g, b]) = pixels.absolute(x, y) {
+                    let lo = r.min(g).min(b);
+                    let hi = r.max(g).max(b);
+                    if lo >= 190 && hi - lo <= 25 {
+                        count += 1;
+                    }
+                }
+            }
+        }
+        count
+    };
+    let top_3c = white_level_pixels(236, 272);
+    let bot_3c = white_level_pixels(556, 592);
+    if top_3c < 80 && bot_3c < 80 {
+        let row0_2c = white_level_pixels(316, 352);
+        let row1_2c = white_level_pixels(476, 512);
+        if row0_2c >= 150 && row1_2c >= 150 {
+            return 80;
+        }
+        if row0_2c < 80 && row1_2c < 80 && white_level_pixels(396, 432) >= 150 {
+            return 160;
+        }
+    }
+    0
+}
+
+#[cfg(test)]
 fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
+    equipment_selected_at(pixels, actor, 0)
+}
+
+fn equipment_selected_at(pixels: Pixels<'_>, actor: i32, y_offset: i32) -> Option<bool> {
+    if (y_offset == 80 && actor >= 2) || (y_offset == 160 && actor >= 1) {
+        return Some(false);
+    }
     let strict = |dx, dy| {
         for (x, y) in [
             (782, 147),
@@ -867,7 +913,7 @@ fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
             (1205, 277),
             (1202, 283),
         ] {
-            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + y_offset + 160 * actor)?;
             if r < 220 || g < 180 || b < 100 || r.saturating_sub(b) < 30 {
                 return Some(false);
             }
@@ -887,13 +933,13 @@ fn equipment_selected(pixels: Pixels<'_>, actor: i32) -> Option<bool> {
             (1205, 250),
             (1205, 277),
         ] {
-            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + y_offset + 160 * actor)?;
             if r < 195 || g < 175 || b < 100 || r.saturating_sub(b) < 28 {
                 return Some(false);
             }
         }
         for (x, y) in [(782, 147), (1202, 283)] {
-            let [r, g, b] = pixels.absolute(x + dx, y + dy + 160 * actor)?;
+            let [r, g, b] = pixels.absolute(x + dx, y + dy + y_offset + 160 * actor)?;
             if r < 145 || g < 130 || b < 85 || r.saturating_sub(b) < 20 {
                 return Some(false);
             }
@@ -996,7 +1042,12 @@ fn mandatory(pixels: Pixels<'_>, assets: &Assets, ready: Option<bool>) -> bool {
             ]))
 }
 
-fn empty_actors(pixels: Pixels<'_>, assets: &Assets, slot: GearSlot) -> Option<[bool; 3]> {
+fn empty_actors_at(
+    pixels: Pixels<'_>,
+    assets: &Assets,
+    slot: GearSlot,
+    y_offset: i32,
+) -> Option<[bool; 3]> {
     let part_name = match slot {
         GearSlot::Weapon => "武器",
         GearSlot::Armor => "防具",
@@ -1009,9 +1060,14 @@ fn empty_actors(pixels: Pixels<'_>, assets: &Assets, slot: GearSlot) -> Option<[
         .get(part_name)?;
     let num = |key| pattern[key].as_i64().map(|value| value as i32);
     let (x, y, w, h) = (num("x")?, num("y")?, num("w")?, num("h")?);
+    let max_actors = match y_offset {
+        80 => 2,
+        160 => 1,
+        _ => 3,
+    };
     let mut result = [false; 3];
-    for (actor, matched) in result.iter_mut().enumerate() {
-        let crop = pixels.crop(rect(x, y + 160 * actor as i32, w, h))?;
+    for (actor, matched) in result.iter_mut().enumerate().take(max_actors) {
+        let crop = pixels.crop(rect(x, y + y_offset + 160 * actor as i32, w, h))?;
         let mut bits = Vec::with_capacity((w * h) as usize);
         let mut soft_bits = Vec::with_capacity((w * h) as usize);
         let mut non_empty = 0usize;
@@ -1584,5 +1640,47 @@ mod tests {
         assert_eq!(equipment_selected(pixels, 1), Some(true));
         assert_eq!(equipment_selected(pixels, 2), Some(false));
         assert_eq!(part("飾品"), Some(GearSlot::Accessory));
+    }
+
+    #[test]
+    fn two_character_sortie_equipment_recipient_detects_y80_offset_and_selection() {
+        let mut rgba = vec![15u8; 1280 * 720 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut put = |x: usize, y: usize, rgb: [u8; 3]| {
+            let offset = (y * 1280 + x) * 4;
+            rgba[offset..offset + 3].copy_from_slice(&rgb);
+        };
+        // Paint crisp white level badges at 2-character centered rows (y=320..344, 480..504).
+        for y in 320..344 {
+            for x in 790..806 {
+                put(x, y, [240, 240, 240]);
+            }
+        }
+        for y in 480..504 {
+            for x in 790..806 {
+                put(x, y, [240, 240, 240]);
+            }
+        }
+        // Paint selected gold border on 2-character Actor 0 (y + 80).
+        for (x, y) in [
+            (782, 227),
+            (777, 260),
+            (777, 330),
+            (778, 357),
+            (1205, 260),
+            (1205, 330),
+            (1205, 357),
+            (1202, 363),
+        ] {
+            put(x, y, [240, 210, 140]);
+        }
+        let image = RgbaFrame::new(rgba).unwrap();
+        let pixels = image.view(Rotation::Normal, None);
+        assert_eq!(equipment_actor_y_offset(pixels), 80);
+        assert_eq!(equipment_selected_at(pixels, 0, 80), Some(true));
+        assert_eq!(equipment_selected_at(pixels, 1, 80), Some(false));
+        assert_eq!(equipment_selected_at(pixels, 2, 80), Some(false));
     }
 }
