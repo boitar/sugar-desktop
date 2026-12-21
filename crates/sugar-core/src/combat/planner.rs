@@ -150,7 +150,7 @@ pub fn plan(view: &CombatView, cfg: CombatConfig) -> Plan {
             all_costs_known = false;
             continue;
         };
-        if cost > ap {
+        if cost > ap || card.point.0[1] >= 645 {
             continue;
         }
         may_be_playable = true;

@@ -1590,3 +1590,38 @@ fn card_play_triggering_long_wave_transition_and_opening_draw_waits_past_6s_and_
     wait(frame(&mut r, 8_500, &settled));
     action(frame(&mut r, 8_650, &settled), BattlePlay);
 }
+
+#[test]
+fn lowered_condition_locked_card_at_remaining_ap_is_skipped_and_ends_turn() {
+    let mut r = run(CombatConfig {
+        auto_end_turn: true,
+        ..config(Strategy::Yuki)
+    });
+    let mut o = board(Some(false));
+    o.common.battle.combat.ap = Some(1);
+    o.common.battle.combat.hand_count = Some(3);
+    o.common.battle.combat.hand = [None; 10];
+    o.common.battle.combat.hand[0] = Some(CombatCard {
+        point: [318, 683].into(),
+        kind: Attack,
+        cost: Some(3),
+        identity: 0xAAAA_0001,
+    });
+    // Condition-locked 1-cost Skill (e.g. 劍之共鳴) lowered +69px to y=668 even at AP=1.
+    o.common.battle.combat.hand[1] = Some(CombatCard {
+        point: [462, 668].into(),
+        kind: Skill,
+        cost: Some(1),
+        identity: 0xBBBB_0002,
+    });
+    o.common.battle.combat.hand[2] = Some(CombatCard {
+        point: [606, 663].into(),
+        kind: Status,
+        cost: None,
+        identity: 0xCCCC_0003,
+    });
+    wait(frame(&mut r, 0, &o));
+    wait(frame(&mut r, 150, &o));
+    wait(frame(&mut r, 300, &o));
+    action(frame(&mut r, 750, &o), BattleEndTurn);
+}
