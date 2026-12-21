@@ -1467,3 +1467,31 @@ fn bottom_hand_discard_overlay_handles_optional_confirm_and_mandatory_two_step_s
     wait(frame(&mut r2, 3600, &resumed));
     action(frame(&mut r2, 3750, &resumed), BattlePlay);
 }
+
+#[test]
+fn zero_cost_full_hand_play_that_replenishes_same_card_advances_on_slot_and_tenacity_progress() {
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(false));
+    o.common.battle.combat.enemy_vitals[1].tenacity_percent = Some(100);
+    let play = action(warm(&mut r, &o), BattlePlay);
+    r.control(310, EngineEvent::Delivery(play.attempt, Sent));
+
+    // Playing 0-cost slot 1 drew/generated an identical copy into slot 0 while
+    // shifting slot 1 to a different (kind, cost) and dropping enemy tenacity 100 -> 96.
+    let mut after = o.clone();
+    after.common.battle.combat.enemy_vitals[1].tenacity_percent = Some(96);
+    let copy = o.common.battle.combat.hand[1].unwrap();
+    after.common.battle.combat.hand[0] = Some(CombatCard {
+        point: [420, 590].into(),
+        ..copy
+    });
+    after.common.battle.combat.hand[1] = Some(CombatCard {
+        point: [556, 590].into(),
+        kind: Attack,
+        cost: Some(2),
+        identity: 0x0A0A_0A0A,
+    });
+    wait(frame(&mut r, 1500, &after));
+    wait(frame(&mut r, 1650, &after));
+    action(frame(&mut r, 1800, &after), BattlePlay);
+}

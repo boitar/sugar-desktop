@@ -108,6 +108,28 @@ fn same_hand(a: &CombatView, b: &CombatView) -> bool {
     a.hand_count == b.hand_count && a.hand.iter().zip(&b.hand).all(|(&x, &y)| same_card(x, y))
 }
 
+fn field_progressed(old: &CombatView, new: &CombatView) -> bool {
+    old.enemies.iter().flatten().count() > new.enemies.iter().flatten().count()
+        || old.enemy_vitals.iter().zip(&new.enemy_vitals).any(|(a, b)| {
+            a.hp_percent.zip(b.hp_percent).is_some_and(|(x, y)| y < x)
+                || a.tenacity_percent
+                    .zip(b.tenacity_percent)
+                    .is_some_and(|(x, y)| y < x)
+                || a.shield.zip(b.shield).is_some_and(|(x, y)| y < x)
+        })
+        || old
+            .enemy_counts
+            .iter()
+            .zip(&new.enemy_counts)
+            .any(|(a, b)| a.zip(*b).is_some_and(|(x, y)| y < x))
+        || old.team_vitals.shield.unwrap_or(0) < new.team_vitals.shield.unwrap_or(0)
+        || old
+            .team_vitals
+            .hp
+            .zip(new.team_vitals.hp)
+            .is_some_and(|(x, y)| y > x)
+}
+
 fn stable_board(a: &CombatView, b: &CombatView) -> bool {
     a.auto == b.auto
         && a.manual_lock == b.manual_lock
@@ -315,9 +337,9 @@ impl Pending {
                     let spent_card = selected_copy_left(old, new, slot);
                     if is < was && !spent_card {
                         if self.report == Some(DeliveryReport::Sent)
-                            && paid
                             && elapsed >= 1_100
                             && selected_kind_cost_left(old, new, slot)
+                            && (paid || field_progressed(old, new))
                         {
                             return Verified;
                         }
@@ -325,12 +347,17 @@ impl Pending {
                             return VerifyShorterHand;
                         }
                     }
+                    let slot_replaced = old.hand[slot]
+                        .zip(new.hand[slot])
+                        .is_some_and(|(a, b)| a.kind != b.kind || a.cost != b.cost);
                     if is >= was
-                        && spent_card
-                        && !paid
-                        && !ap_gained
                         && elapsed >= 1_100
                         && new.hand.iter().take(is.into()).all(Option::is_some)
+                        && ((spent_card && !paid && !ap_gained)
+                            || (self.report == Some(DeliveryReport::Sent)
+                                && (field_progressed(old, new)
+                                    || slot_replaced
+                                    || ((paid || ap_gained) && !same_hand(old, new)))))
                     {
                         return AdvancedWithoutReceipt;
                     }
