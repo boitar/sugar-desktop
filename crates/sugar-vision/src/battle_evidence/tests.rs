@@ -905,4 +905,27 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let amber_bg = amber_bg_hand[1].expect("lowered amber-gold 2 over warm pink/tan art");
     assert_eq!(amber_bg.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(amber_bg.cost, Some(2));
+
+    // Lowered dimmed discounted emerald-green `2` on Status card (e.g. 教母之禮
+    // ~RGB(70, 120, 92) at slot 3 of 4-card hand expected x=875, y=555+11+69=635).
+    let mut dim_green_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut dim_green_raw, 863..=874, 630..=640, [68, 68, 68]);
+    paint_rect(&mut dim_green_raw, 867..=871, 633..=637, [245, 245, 245]);
+    const DIM_GREEN: [u8; 3] = [70, 120, 92];
+    paint_rect(&mut dim_green_raw, 842..=855, 612..=614, DIM_GREEN);
+    paint_rect(&mut dim_green_raw, 853..=856, 614..=620, DIM_GREEN);
+    paint_rect(&mut dim_green_raw, 845..=852, 621..=623, DIM_GREEN);
+    paint_rect(&mut dim_green_raw, 840..=843, 624..=630, DIM_GREEN);
+    paint_rect(&mut dim_green_raw, 840..=854, 630..=632, DIM_GREEN);
+    paint_rect(&mut dim_green_raw, 848..=888, 650..=690, [45, 35, 45]);
+    paint_rect(&mut dim_green_raw, 858..=878, 658..=682, [175, 165, 175]);
+    let dim_green_hand = super::cards::hand(
+        RgbaFrame::new(dim_green_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        4,
+    );
+    let dim_green = dim_green_hand[3].expect("lowered dimmed discounted-green Status card");
+    assert_eq!(dim_green.kind, sugar_core::combat::CardKind::Status);
+    assert_eq!(dim_green.cost, Some(2));
 }

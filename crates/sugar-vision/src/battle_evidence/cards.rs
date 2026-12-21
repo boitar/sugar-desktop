@@ -279,7 +279,15 @@ impl CostInk {
                 r >= 185 && g >= 240 && b >= 125 && g >= b + 35
             }
             Self::DiscountedGreen { dimmed: true } => {
-                r >= 135 && g >= 180 && b >= 90 && g >= b + 25
+                (r >= 135 && g >= 180 && b >= 90 && g >= b + 25)
+                    || (r >= 58
+                        && r <= 125
+                        && g >= 105
+                        && g <= 185
+                        && b >= 72
+                        && b <= 140
+                        && g >= r + 32
+                        && g >= b + 20)
             }
             // Lit/playable cost-increased numerals render with a bright peach-to-cream
             // core (~RGB(255, 174..255, 130..206)) inside a darker red halo (g<=145).
