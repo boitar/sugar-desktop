@@ -387,7 +387,18 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
     } else {
         COST_NORMAL
     };
-    cost_pass(pixels, x, y, large, primary, CostInk::White(214), -2..=2, -2..=2).or_else(|| {
+    cost_pass(
+        pixels,
+        x,
+        y,
+        large,
+        primary,
+        CostInk::White(214),
+        -2..=2,
+        -2..=2,
+        !dimmed,
+    )
+    .or_else(|| {
         if large {
             return None;
         }
@@ -420,7 +431,9 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         };
         for &ink in inks {
             for &geom in geoms {
-                if let Some(n) = cost_pass(pixels, x, y, false, geom, ink, -3..=3, -5..=4) {
+                if let Some(n) =
+                    cost_pass(pixels, x, y, false, geom, ink, -3..=3, -5..=4, !dimmed)
+                {
                     return Some(n);
                 }
             }
@@ -429,6 +442,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cost_pass(
     pixels: Pixels<'_>,
     x: i32,
@@ -438,6 +452,7 @@ fn cost_pass(
     ink: CostInk,
     dx_range: std::ops::RangeInclusive<i32>,
     dy_range: std::ops::RangeInclusive<i32>,
+    allow_zero: bool,
 ) -> Option<u8> {
     // The hand is a fan: each cost digit is tilted with its card.
     let tilt = if large { 0 } else { x - 640 };
@@ -479,6 +494,12 @@ fn cost_pass(
                 counts[n as usize] += 1;
             }
         }
+    }
+    // Lowered unplayable cards (`dimmed == true`, y + 69) can never have a 0 AP
+    // cost (0-cost cards stay raised even at 0 AP). Suppressing `0` stops bright
+    // golden borders (e.g. lowered `3 片鱗：明`) from closing into a fake `0` loop.
+    if !allow_zero {
+        counts[0] = 0;
     }
     let (value, &hits) = counts.iter().enumerate().max_by_key(|&(_, n)| n)?;
     (hits >= 3

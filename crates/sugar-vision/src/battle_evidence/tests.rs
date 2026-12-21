@@ -1093,4 +1093,27 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let bleed = bleed_hand[2].expect("lowered anti-aliased 1-cost Status card (出血)");
     assert_eq!(bleed.kind, sugar_core::combat::CardKind::Status);
     assert_eq!(bleed.cost, Some(1));
+
+    // Lowered golden-aura `3` (e.g. 片鱗：明 at slot 0 of 4-card hand, expected (347, 642)):
+    // bright yellow-orange card border touching the left of the `3` must NEVER close into
+    // a fake `0` on the lowered (y + 69) pass — `allow_zero: false` lets `3` win cleanly.
+    let mut gold3_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut gold3_raw, 342..=353, 636..=646, [185, 65, 80]);
+    paint_rect(&mut gold3_raw, 346..=350, 639..=643, [252, 245, 245]);
+    const GOLD_BORDER: [u8; 3] = [246, 184, 65];
+    const GOLD_THREE: [u8; 3] = [254, 178, 85];
+    paint_rect(&mut gold3_raw, 314..=318, 622..=640, GOLD_BORDER);
+    paint_rect(&mut gold3_raw, 319..=332, 622..=624, GOLD_THREE);
+    paint_rect(&mut gold3_raw, 330..=332, 624..=640, GOLD_THREE);
+    paint_rect(&mut gold3_raw, 322..=331, 630..=632, GOLD_THREE);
+    paint_rect(&mut gold3_raw, 319..=332, 638..=640, GOLD_THREE);
+    paint_rect(&mut gold3_raw, 326..=366, 656..=690, [95, 70, 35]);
+    paint_rect(&mut gold3_raw, 336..=356, 662..=684, [235, 200, 115]);
+    let gold3_hand = super::cards::hand(
+        RgbaFrame::new(gold3_raw).unwrap().view(Rotation::Normal, None),
+        4,
+    );
+    let gold3 = gold3_hand[0].expect("lowered golden-aura 3-cost Attack (片鱗：明)");
+    assert_eq!(gold3.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(gold3.cost, Some(3));
 }

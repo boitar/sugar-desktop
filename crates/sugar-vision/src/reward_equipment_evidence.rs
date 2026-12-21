@@ -1078,7 +1078,7 @@ fn empty_actors_at(
                 let hi = r.max(g).max(b);
                 let neutral = hi - low <= 25;
                 bits.push(low >= 75 && neutral);
-                soft_bits.push(low >= 65 && neutral);
+                soft_bits.push(low >= 52 && neutral);
                 if hi > 120 || !neutral {
                     non_empty += 1;
                 }

@@ -266,6 +266,33 @@ impl ItemCatalog {
                 }
             }
         }
+        // Register Global zh-TW localized equipment/card/desire names from target_names_tw.json
+        // (e.g. `烽烟蔽日 => 屍山血海`, `基拉克核心 => 祈勒核心`, `符文代码 => 符文單元碼`)
+        // so TW OCR reads resolve directly to their canonical CN catalog entries.
+        if let Some(Asset::TargetNames(tw_names)) = assets.entries.get("target_names_tw.json") {
+            for (cn_name, tw_name) in tw_names {
+                let cn_key = normalize(cn_name);
+                let tw_key = normalize(tw_name);
+                if tw_key.is_empty() || tw_key == cn_key {
+                    continue;
+                }
+                if let Some(gear) = one(&result.gear, &cn_key).cloned()
+                    && !result.gear.contains_key(&tw_key)
+                {
+                    register(&mut result.gear, tw_name, gear);
+                }
+                if let Some(card) = one(&result.card, &cn_key).cloned()
+                    && !result.card.contains_key(&tw_key)
+                {
+                    register(&mut result.card, tw_name, card);
+                }
+                if let Some(desire) = one(&result.desire, &cn_key).cloned()
+                    && !result.desire.contains_key(&tw_key)
+                {
+                    register(&mut result.desire, tw_name, desire);
+                }
+            }
+        }
         // Register extra card titles from the compiled text catalog only when no canonical
         // entry or alias already owns the normalized key (prevents TW-vs-CN set collisions).
         for name in TEXT.cards.iter().map(String::as_str) {
