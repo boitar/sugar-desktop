@@ -43,19 +43,20 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
         if attack_glow {
             return Some(CardKind::Attack);
         }
-        // Golden playable halo over a green Power badge brightens green into
-        // g=135..=215 while staying clearly green-dominant (disjoint from Skill/teal).
-        let power_glow = (25..=98).contains(&r)
-            && (135..=215).contains(&g)
-            && (68..=145).contains(&b)
-            && g > r + 70
-            && g > b + 45;
+        // Golden playable halo or lit emerald-teal Power (強化) badge shifts
+        // green/blue upward while keeping g >= r + 55 and b <= g + 16 (disjoint
+        // from Skill where b >= g + 20).
+        let power_glow = (25..=138).contains(&r)
+            && (115..=218).contains(&g)
+            && (68..=215).contains(&b)
+            && g >= r + 55
+            && b <= g + 16;
         if power_glow {
             return Some(CardKind::Power);
         }
         // Playable 0-cost / special / prism-foil cards shift the Skill square
         // across lavender-blue (r elevated), electric cyan (b up to 255), and
-        // teal-cyan (g elevated, b still >= g + 20, unlike Power where g > b).
+        // teal-cyan (g elevated, b still >= g + 20, unlike Power where b <= g + 16).
         let lavender_or_electric = (19..=168).contains(&r)
             && (72..=190).contains(&g)
             && (150..=255).contains(&b)
@@ -66,7 +67,7 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
             && (105..=215).contains(&g)
             && (155..=255).contains(&b)
             && g >= r + 40
-            && b >= r + 40;
+            && b >= g + 20;
         (lavender_or_electric || teal_foil).then_some(CardKind::Skill)
     })
 }
@@ -244,7 +245,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
-    IncreasedRed,
+    IncreasedRed { dimmed: bool },
 }
 
 impl CostInk {
@@ -260,11 +261,16 @@ impl CostInk {
             Self::DiscountedGreen { dimmed: true } => {
                 r >= 135 && g >= 180 && b >= 90 && g >= b + 25
             }
-            // Cost-increased (debuffed/taxed) numerals render in dimmed rose-red
+            // Lit/playable cost-increased numerals render with a bright peach-to-cream
+            // core (~RGB(255, 174..255, 130..206)) inside a darker red halo (g<=145).
+            Self::IncreasedRed { dimmed: false } => {
+                r >= 240 && g >= 162 && b >= 118 && r >= b + 45
+            }
+            // Lowered/dimmed cost-increased numerals render in rose-red
             // (~RGB(141, 73, 83)), and over prism/gold/pastel foil shift across
             // rose (~RGB(176, 121, 118)), salmon-coral (~RGB(190, 107, 95)), and
             // amber-gold (~RGB(235, 175, 110)).
-            Self::IncreasedRed => {
+            Self::IncreasedRed { dimmed: true } => {
                 r >= 132 && g >= 50 && b <= 145 && r >= g + 35 && r >= b + 42
             }
         }
@@ -336,7 +342,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         let inks = [
             CostInk::White(if dimmed { 152 } else { 214 }),
             CostInk::DiscountedGreen { dimmed },
-            CostInk::IncreasedRed,
+            CostInk::IncreasedRed { dimmed },
         ];
         for ink in inks {
             for &geom in geoms {

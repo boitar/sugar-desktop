@@ -569,4 +569,28 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let taxed = taxed_hand[1].expect("lowered cost-increased rose-red 2-cost Attack card");
     assert_eq!(taxed.kind, CardKind::Attack);
     assert_eq!(taxed.cost, Some(2));
+
+    // Lit emerald-teal Power (強化) badge (~RGB(76, 178, 180)) + lit cost-increased
+    // peach-to-cream `2` inside a red halo (~RGB(255, 100, 65)).
+    let mut lit_tax_raw = vec![0; FRAME_BYTES];
+    // 6-card hand slot 2 (raised) expected x=551, y=558
+    paint_rect(&mut lit_tax_raw, 545..=557, 552..=564, [76, 178, 180]);
+    paint_rect(&mut lit_tax_raw, 549..=553, 555..=561, [252, 254, 255]);
+    // Red halo behind digit area near (532, 547)
+    paint_rect(&mut lit_tax_raw, 524..=541, 537..=557, [255, 100, 65]);
+    // Peach-to-cream `2` core
+    paint_rect(&mut lit_tax_raw, 526..=538, 539..=541, [255, 180, 133]);
+    paint_rect(&mut lit_tax_raw, 535..=538, 541..=547, [255, 224, 160]);
+    paint_rect(&mut lit_tax_raw, 526..=538, 546..=548, [255, 240, 170]);
+    paint_rect(&mut lit_tax_raw, 526..=529, 548..=554, [255, 250, 180]);
+    paint_rect(&mut lit_tax_raw, 526..=538, 553..=555, [255, 255, 195]);
+    paint_rect(&mut lit_tax_raw, 531..=571, 572..=620, [95, 70, 115]);
+    paint_rect(&mut lit_tax_raw, 541..=561, 580..=610, [215, 200, 230]);
+    let lit_tax_hand = super::cards::hand(
+        RgbaFrame::new(lit_tax_raw).unwrap().view(Rotation::Normal, None),
+        6,
+    );
+    let lit_tax = lit_tax_hand[2].expect("lit emerald-teal Power card with lit red cost 2");
+    assert_eq!(lit_tax.kind, CardKind::Power);
+    assert_eq!(lit_tax.cost, Some(2));
 }
