@@ -1010,7 +1010,11 @@ impl<'a> Recognizer<'a> {
                     r > 210 && g > 85 && g < 180 && b < 90
                 })
             });
-        if m("battleCardChoiceLive", 220) || m("battleHandChoiceLive", 220) || task {
+        if m("battleCardChoiceLive", 220)
+            || m("battleHandChoiceLive", 220)
+            || task
+            || crate::battle_evidence::is_battle_choice_overlay(pixels)
+        {
             return Some(page(19, Some(1), "战斗自主选牌").mark("battleCardChoice", json!(true)));
         }
         if m("cardRemovalPreviewTitleLive", 190) && m("cardRemovalPreviewCancelLive", 190) {

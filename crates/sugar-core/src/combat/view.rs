@@ -30,6 +30,10 @@ pub struct CombatView {
     pub tactics: [CardTactic; 10],
     /// Separate full-size in-battle prompts (keep, activate, task).
     pub choices: [Option<CombatCard>; 4],
+    /// Actionable tap for a bottom-hand selection/discard overlay (the enabled
+    /// confirm `[✓]` circle, or a hand card / select-all pill while confirm is
+    /// still disabled).
+    pub choice_tap: Option<LogicalPoint>,
     /// Verified target anchors in screen order, with no synthetic centre fallback.
     pub enemies: [Option<LogicalPoint>; MAX_ENEMIES],
     /// Finite actions before a monster acts. Infinity and unread digits give

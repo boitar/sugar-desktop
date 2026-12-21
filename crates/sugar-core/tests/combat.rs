@@ -1403,3 +1403,67 @@ fn stealthed_target_bounceback_switches_to_another_enemy_same_turn() {
         switched.input
     );
 }
+
+#[test]
+fn bottom_hand_discard_overlay_handles_optional_confirm_and_mandatory_two_step_select() {
+    // 1. Optional discard (0/1, confirm `[✓]` already enabled) clears in 1 tap.
+    let mut r = run(config(Strategy::Yuki));
+    let o = board(Some(false));
+    let play = action(warm(&mut r, &o), BattlePlay);
+    r.control(310, EngineEvent::Delivery(play.attempt, Sent));
+
+    let mut overlay = RoundObservation::default();
+    overlay.common.battle.enemy_info = Some(false);
+    overlay.common.battle.card_choice = true;
+    overlay.common.battle.combat = CombatView {
+        hand_count: Some(7),
+        choice_tap: Some([1192, 636].into()),
+        signature: 111,
+        ..Default::default()
+    };
+    wait(frame(&mut r, 1000, &overlay));
+    wait(frame(&mut r, 1150, &overlay));
+    let confirm = action(frame(&mut r, 1300, &overlay), BattleCardChoice);
+    assert_eq!(confirm.input, InputCommand::Tap([1192, 636].into()));
+    r.control(1330, EngineEvent::Delivery(confirm.attempt, Sent));
+
+    let resumed = board(Some(false));
+    wait(frame(&mut r, 2100, &resumed));
+    wait(frame(&mut r, 2250, &resumed));
+    action(frame(&mut r, 2400, &resumed), BattlePlay);
+
+    // 2. Mandatory discard (confirm disabled -> tap hand card -> confirm lights up -> tap confirm),
+    // also verifying that `enemy_info = None` on an obscured overlay still completes cleanly.
+    let mut r2 = run(config(Strategy::Yuki));
+    let play2 = action(warm(&mut r2, &o), BattlePlay);
+    r2.control(310, EngineEvent::Delivery(play2.attempt, Sent));
+
+    let mut step1 = RoundObservation::default();
+    step1.common.battle.card_choice = true;
+    step1.common.battle.combat = CombatView {
+        hand_count: Some(7),
+        choice_tap: Some([640, 610].into()),
+        signature: 222,
+        ..Default::default()
+    };
+    wait(frame(&mut r2, 1000, &step1));
+    wait(frame(&mut r2, 1150, &step1));
+    wait(frame(&mut r2, 1300, &step1));
+    let select_card = action(frame(&mut r2, 1450, &step1), BattleCardChoice);
+    assert_eq!(select_card.input, InputCommand::Tap([640, 610].into()));
+    r2.control(1480, EngineEvent::Delivery(select_card.attempt, Sent));
+
+    let mut step2 = step1.clone();
+    step2.common.battle.combat.choice_tap = Some([1192, 636].into());
+    step2.common.battle.combat.signature = 333;
+    wait(frame(&mut r2, 2200, &step2));
+    wait(frame(&mut r2, 2350, &step2));
+    let confirm2 = action(frame(&mut r2, 2500, &step2), BattleCardChoice);
+    assert_eq!(confirm2.input, InputCommand::Tap([1192, 636].into()));
+    r2.control(2530, EngineEvent::Delivery(confirm2.attempt, Sent));
+
+    wait(frame(&mut r2, 3300, &resumed));
+    wait(frame(&mut r2, 3450, &resumed));
+    wait(frame(&mut r2, 3600, &resumed));
+    action(frame(&mut r2, 3750, &resumed), BattlePlay);
+}

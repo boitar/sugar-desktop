@@ -1128,7 +1128,10 @@ fn battle(
     if obs.battle.card_choice {
         return tap(
             BattleCardChoice,
-            LogicalPoint::new(560, 360),
+            obs.battle
+                .combat
+                .choice_tap
+                .unwrap_or_else(|| LogicalPoint::new(560, 360)),
             Completion::SamePage,
         );
     }

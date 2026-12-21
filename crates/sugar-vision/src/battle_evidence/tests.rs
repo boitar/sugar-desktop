@@ -627,3 +627,81 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     assert_eq!(prohib.kind, CardKind::Status);
     assert_eq!(prohib.cost, None);
 }
+
+#[test]
+fn bottom_hand_selection_overlay_detects_hide_pill_and_confirm_state() {
+    let mut raw = vec![0; FRAME_BYTES];
+    // Top-right `[隱藏 👁]` pill (y=74 & y=116 white border, dark interior, white eye glyph)
+    paint_rect(&mut raw, 1134..=1236, 74..=74, [255, 255, 255]);
+    paint_rect(&mut raw, 1134..=1236, 116..=116, [255, 255, 255]);
+    paint_rect(&mut raw, 1140..=1246, 77..=113, [55, 50, 42]);
+    for &(x, y) in &[(1228, 95), (1228, 84), (1228, 106), (1214, 95)] {
+        paint_rect(&mut raw, (x - 1)..=(x + 1), (y - 1)..=(y + 1), [228, 228, 228]);
+    }
+    // Top-left `[全選]` pill (y=74 & y=116 white border, dark interior)
+    paint_rect(&mut raw, 36..=140, 74..=74, [255, 255, 255]);
+    paint_rect(&mut raw, 36..=140, 116..=116, [255, 255, 255]);
+    paint_rect(&mut raw, 45..=135, 77..=113, [55, 50, 42]);
+    // Enabled bottom-right `[✓]` circle at (1192, 636): blue glow interior + white checkmark
+    paint_rect(&mut raw, 1170..=1220, 616..=660, [29, 59, 97]);
+    for &(dx, dy) in &[
+        (-14_i32, 0_i32),
+        (-10, 4),
+        (-6, 8),
+        (-1, 13),
+        (5, 8),
+        (10, 2),
+        (16, -4),
+        (21, -10),
+    ] {
+        paint_rect(
+            &mut raw,
+            (1192 + dx - 1) as usize..=(1192 + dx + 1) as usize,
+            (636 + dy - 1) as usize..=(636 + dy + 1) as usize,
+            [240, 245, 252],
+        );
+    }
+
+    let enabled_frame = RgbaFrame::new(raw.clone()).unwrap();
+    let enabled_px = enabled_frame.view(Rotation::Normal, None);
+    assert!(super::controls::hide_pill(enabled_px));
+    assert!(super::controls::select_all_pill(enabled_px));
+    let confirm_pt = super::controls::choice_confirm_enabled(enabled_px)
+        .expect("glowing blue confirm button should be enabled");
+    assert!((i32::from(confirm_pt.0[0]) - 1192).abs() <= 4);
+    assert!((i32::from(confirm_pt.0[1]) - 636).abs() <= 4);
+    let enabled_view = super::read(enabled_px, true);
+    assert_eq!(enabled_view.choice_tap, Some(confirm_pt));
+    assert_ne!(enabled_view.signature, 0);
+
+    // Dimmed/disabled confirm circle (neutral gray interior, no blue glow) falls back to `[全選]`
+    // when no hand cards are painted.
+    paint_rect(&mut raw, 1170..=1220, 616..=660, [52, 54, 56]);
+    for &(dx, dy) in &[
+        (-14_i32, 0_i32),
+        (-10, 4),
+        (-6, 8),
+        (-1, 13),
+        (5, 8),
+        (10, 2),
+        (16, -4),
+        (21, -10),
+    ] {
+        paint_rect(
+            &mut raw,
+            (1192 + dx - 1) as usize..=(1192 + dx + 1) as usize,
+            (636 + dy - 1) as usize..=(636 + dy + 1) as usize,
+            [130, 132, 134],
+        );
+    }
+    let disabled_frame = RgbaFrame::new(raw).unwrap();
+    let disabled_px = disabled_frame.view(Rotation::Normal, None);
+    assert_eq!(super::controls::choice_confirm_enabled(disabled_px), None);
+    assert!(super::controls::choice_confirm_present(disabled_px));
+    let disabled_view = super::read(disabled_px, true);
+    assert_eq!(
+        disabled_view.choice_tap,
+        Some(super::LogicalPoint::new(95, 95))
+    );
+    assert_ne!(disabled_view.signature, 0);
+}

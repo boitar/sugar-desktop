@@ -513,17 +513,27 @@ impl CombatState {
         }
         self.selected_slot = None;
         if obs.card_choice {
-            let Some((index, point)) = planner::choice(&self.view, cfg.priority) else {
-                return self.waiting(ctx, cfg, "等选牌框加载完成", UNREAD_MS);
-            };
-            return self.offer(
-                cfg,
-                sample,
-                Effect::Choice(index),
-                InputCommand::Tap(point),
-                &format!("选第 {} 张牌", index + 1),
-                "自主选牌，按可见卡位和当前偏好选择",
-            );
+            if let Some((index, point)) = planner::choice(&self.view, cfg.priority) {
+                return self.offer(
+                    cfg,
+                    sample,
+                    Effect::Choice(index),
+                    InputCommand::Tap(point),
+                    &format!("选第 {} 张牌", index + 1),
+                    "自主选牌，按可见卡位和当前偏好选择",
+                );
+            }
+            if let Some(point) = self.view.choice_tap {
+                return self.offer(
+                    cfg,
+                    sample,
+                    Effect::Choice(usize::MAX),
+                    InputCommand::Tap(point),
+                    "处理战斗选牌提示",
+                    "战斗手牌选择/弃牌界面，按当前确认状态操作",
+                );
+            }
+            return self.waiting(ctx, cfg, "等选牌框加载完成", UNREAD_MS);
         }
         if obs.enemy_info == Some(true) {
             return self.offer(

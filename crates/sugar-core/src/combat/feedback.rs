@@ -170,19 +170,23 @@ impl Sample {
         if self.sequence >= later.sequence
             || later.at.saturating_sub(self.at) > 900
             || a.card_choice != b.card_choice
-            || a.enemy_info != b.enemy_info
-            || a.declaration_needed.or(a.declaration_sample)
-                != b.declaration_needed.or(b.declaration_sample)
         {
             return false;
         }
         if a.card_choice {
-            return a
-                .combat
-                .choices
-                .iter()
-                .zip(b.combat.choices)
-                .all(|(&x, y)| same_card(x, y));
+            return a.combat.choice_tap == b.combat.choice_tap
+                && a.combat.signature == b.combat.signature
+                && a.combat
+                    .choices
+                    .iter()
+                    .zip(b.combat.choices)
+                    .all(|(&x, y)| same_card(x, y));
+        }
+        if a.enemy_info != b.enemy_info
+            || a.declaration_needed.or(a.declaration_sample)
+                != b.declaration_needed.or(b.declaration_sample)
+        {
+            return false;
         }
         if a.enemy_info == Some(true) {
             return true;
@@ -256,7 +260,7 @@ impl Pending {
             || self.effect == Effect::Auto(false) && self.report == Some(DeliveryReport::Sent))
             && !self.before.obs.card_choice
             && obs.card_choice
-            && new.choices.iter().flatten().count() >= 2
+            && (new.choices.iter().flatten().count() >= 2 || new.choice_tap.is_some())
         {
             return AdvancedWithoutReceipt;
         }
@@ -269,8 +273,15 @@ impl Pending {
                     || new.end_turn.is_some() && new.hand_count.is_some()
             }
             Effect::CloseInfo => obs.enemy_info == Some(false),
-            Effect::Choice(_) => {
-                !obs.card_choice && (new.auto.is_some() || new.hand_count.is_some())
+            Effect::Choice(slot) => {
+                (!obs.card_choice && (new.auto.is_some() || new.hand_count.is_some()))
+                    || (slot == usize::MAX
+                        && obs.card_choice
+                        && new.choice_tap.is_some()
+                        && (old.choice_tap != new.choice_tap
+                            || (old.signature != 0
+                                && new.signature != 0
+                                && old.signature != new.signature)))
             }
             Effect::Auto(on) => new.auto == Some(on),
             Effect::Speed => new.speed == Some(true),

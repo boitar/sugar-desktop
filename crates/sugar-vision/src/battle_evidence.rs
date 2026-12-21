@@ -35,10 +35,55 @@ impl crate::RgbaFrame {
     }
 }
 
+/// Language-independent detector for in-battle card-choice popups (2–4 centre
+/// cards) and bottom-hand selection/discard overlays (e.g. Global zh-TW
+/// `"請選擇最多1張想要丟棄的卡牌"`). Requires the top-right `[隱藏 👁]` pill
+/// paired with either centre choices or bottom-hand choice controls.
+pub(crate) fn is_battle_choice_overlay(pixels: Pixels<'_>) -> bool {
+    if !controls::hide_pill(pixels) {
+        return false;
+    }
+    if cards::choices(pixels).iter().flatten().count() >= 2 {
+        return true;
+    }
+    counters::hand_count(pixels).is_some()
+        && (controls::select_all_pill(pixels) || controls::choice_confirm_present(pixels))
+}
+
 pub(super) fn read(pixels: Pixels<'_>, choice: bool) -> CombatView {
     let mut view = CombatView::default();
     if choice {
         view.choices = cards::choices(pixels);
+        if view.choices.iter().all(Option::is_none) {
+            view.hand_count = counters::hand_count(pixels);
+            if let Some(confirm) = controls::choice_confirm_enabled(pixels) {
+                view.choice_tap = Some(confirm);
+            } else if let Some(count) = view.hand_count {
+                // Lifting a selected card out of the bottom fan leaves fewer
+                // cards in the lower row while the counter still reports the
+                // total hand size. Pick whichever fan count reads the most cards.
+                let mut best_hand = [None; 10];
+                let mut best_hits = 0usize;
+                for try_count in (count.saturating_sub(2).max(1)..=count).rev() {
+                    let candidate = cards::hand(pixels, try_count);
+                    let hits = candidate.iter().flatten().count();
+                    if hits > best_hits {
+                        best_hits = hits;
+                        best_hand = candidate;
+                    }
+                }
+                view.hand = best_hand;
+                view.choice_tap = view
+                    .hand
+                    .iter()
+                    .flatten()
+                    .max_by_key(|c| (c.cost.is_some(), c.cost.unwrap_or(0)))
+                    .map(|c| c.point)
+                    .or_else(|| controls::select_all_pill(pixels).then(|| point(95, 95)));
+            } else if controls::select_all_pill(pixels) {
+                view.choice_tap = Some(point(95, 95));
+            }
+        }
     } else {
         let Some(count) = counters::hand_count(pixels) else {
             return view;
@@ -62,6 +107,12 @@ pub(super) fn read(pixels: Pixels<'_>, choice: bool) -> CombatView {
             ((c.kind as u64 + 1) << 4) | u64::from(c.cost.unwrap_or(15))
         });
         signature = signature.wrapping_mul(257).wrapping_add(bits);
+    }
+    if let Some(tap) = view.choice_tap {
+        signature = signature
+            .wrapping_mul(257)
+            .wrapping_add((u64::from(tap.0[0]) << 10) | u64::from(tap.0[1]))
+            .max(1);
     }
     if !choice || signature != 0 {
         view.signature = signature

@@ -207,6 +207,132 @@ pub(super) fn end_turn(pixels: Pixels<'_>) -> Option<LogicalPoint> {
     (last - first <= 6).then(|| point((first + last) / 2, 624))
 }
 
+fn pill_white([r, g, b]: [i32; 3]) -> bool {
+    r.min(g).min(b) >= 185 && r.max(g).max(b) - r.min(g).min(b) <= 22
+}
+
+fn pill_dark([r, g, b]: [i32; 3]) -> bool {
+    r.max(g).max(b) <= 120
+}
+
+/// Top-right `[隱藏 👁]` / `[隐藏 👁]` pill shared by both center card-choice
+/// popups and bottom-hand selection/discard overlays across CN and Global zh-TW.
+pub(super) fn hide_pill(pixels: Pixels<'_>) -> bool {
+    let border = [1140, 1180, 1220].into_iter().all(|x| {
+        (-1..=1).any(|dy| pill_white(rgb(pixels, x, 74 + dy)))
+            && (-1..=1).any(|dy| pill_white(rgb(pixels, x, 116 + dy)))
+    });
+    if !border {
+        return false;
+    }
+    let interior = [1155, 1180, 1205]
+        .into_iter()
+        .all(|x| pill_dark(rgb(pixels, x, 79)) && pill_dark(rgb(pixels, x, 111)));
+    if !interior {
+        return false;
+    }
+    // White eye glyph (`👁`) on the right half of the pill: iris centre,
+    // upper/lower eyelids, left corner, and dark sclera gaps flanking the iris.
+    let eye_white = |x, y| (-1..=1).any(|dx| (-1..=1).any(|dy| pill_white(rgb(pixels, x + dx, y + dy))));
+    eye_white(1228, 95)
+        && eye_white(1228, 84)
+        && eye_white(1228, 106)
+        && eye_white(1214, 95)
+        && pill_dark(rgb(pixels, 1222, 95))
+        && pill_dark(rgb(pixels, 1242, 95))
+}
+
+/// Top-left `[全選]` / `[取消全選]` pill shown on bottom-hand selection/discard overlays.
+pub(super) fn select_all_pill(pixels: Pixels<'_>) -> bool {
+    [46, 86, 124].into_iter().all(|x| {
+        (-1..=1).any(|dy| pill_white(rgb(pixels, x, 74 + dy)))
+            && (-1..=1).any(|dy| pill_white(rgb(pixels, x, 116 + dy)))
+    }) && [65, 105]
+        .into_iter()
+        .all(|x| pill_dark(rgb(pixels, x, 79)) && pill_dark(rgb(pixels, x, 111)))
+}
+
+/// Bottom-right circular `[✓]` confirm button on bottom-hand selection overlays.
+/// Returns `Some(point)` only when the button is enabled (glowing cyan-blue disc
+/// behind the white checkmark), never when dimmed/disabled.
+pub(super) fn choice_confirm_enabled(pixels: Pixels<'_>) -> Option<LogicalPoint> {
+    let lit = |x, y| {
+        let [r, g, b] = rgb(pixels, x, y);
+        r >= 185 && g >= 198 && b >= 212
+    };
+    let near_lit = |x, y| (-1..=1).any(|dx| (-1..=1).any(|dy| lit(x + dx, y + dy)));
+    let blue = |x, y| {
+        let [r, _, b] = rgb(pixels, x, y);
+        b >= 85 && b >= r + 38
+    };
+    for cy in 628..=644 {
+        for cx in 1184..=1200 {
+            let check = [
+                (-14, 0),
+                (-10, 4),
+                (-6, 8),
+                (-1, 13),
+                (5, 8),
+                (10, 2),
+                (16, -4),
+                (21, -10),
+            ]
+            .into_iter()
+            .all(|(dx, dy)| near_lit(cx + dx, cy + dy));
+            if !check {
+                continue;
+            }
+            let gaps = [(0, -2), (0, -10), (-10, 12), (12, 10)]
+                .into_iter()
+                .all(|(dx, dy)| !lit(cx + dx, cy + dy));
+            if !gaps {
+                continue;
+            }
+            let blue_hits = [(0, -2), (0, -10), (0, 18), (-10, 12), (12, 10)]
+                .into_iter()
+                .filter(|&(dx, dy)| blue(cx + dx, cy + dy))
+                .count();
+            if blue_hits >= 3 {
+                return Some(point(cx, cy));
+            }
+        }
+    }
+    None
+}
+
+/// True when the bottom-right `[✓]` confirm button is visible in either enabled
+/// (blue glow) or disabled (dim gray) state.
+pub(super) fn choice_confirm_present(pixels: Pixels<'_>) -> bool {
+    if choice_confirm_enabled(pixels).is_some() {
+        return true;
+    }
+    let stroke = |x, y| {
+        let [r, g, b] = rgb(pixels, x, y);
+        r.min(g).min(b) >= 90 && r.max(g).max(b) - r.min(g).min(b) <= 35
+    };
+    let near_stroke = |x, y| (-1..=1).any(|dx| (-1..=1).any(|dy| stroke(x + dx, y + dy)));
+    let dark = |x, y| rgb(pixels, x, y).into_iter().max().unwrap_or(255) <= 75;
+    (628..=644).any(|cy| {
+        (1184..=1200).any(|cx| {
+            [
+                (-14, 0),
+                (-10, 4),
+                (-6, 8),
+                (-1, 13),
+                (5, 8),
+                (10, 2),
+                (16, -4),
+                (21, -10),
+            ]
+            .into_iter()
+            .all(|(dx, dy)| near_stroke(cx + dx, cy + dy))
+                && [(0, -2), (0, -10), (-10, 12), (12, 10)]
+                    .into_iter()
+                    .all(|(dx, dy)| dark(cx + dx, cy + dy))
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
