@@ -487,9 +487,41 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let c0 = hand[0].expect("golden-haloed Power card");
     assert_eq!(c0.kind, CardKind::Power);
     assert_eq!(c0.cost, Some(0));
-    let c1 = hand[1].expect("Mental Breakdown Status card");
-    assert_eq!(c1.kind, CardKind::Status);
-    assert_eq!(c1.cost, None);
+    let c1 = hand[1].expect("raised playable Mental Breakdown card");
+    assert_eq!(c1.kind, CardKind::Skill);
+    assert_eq!(c1.cost, Some(0));
+
+    // Raised purple card carrying a `⊘` prohibition icon stays unplayable Status.
+    let mut raised_prohib_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut raised_prohib_raw, 693..=705, 549..=561, [176, 51, 255]);
+    paint_rect(&mut raised_prohib_raw, 697..=701, 552..=558, [250; 3]);
+    for &(dx, dy) in &[
+        (0_i32, -7_i32),
+        (0, 7),
+        (-7, 0),
+        (7, 0),
+        (-3, 3),
+        (0, 0),
+        (3, -3),
+    ] {
+        paint_rect(
+            &mut raised_prohib_raw,
+            (678 + dx - 1) as usize..=(678 + dx + 1) as usize,
+            (543 + dy - 1) as usize..=(543 + dy + 1) as usize,
+            [170, 170, 170],
+        );
+    }
+    paint_rect(&mut raised_prohib_raw, 679..=719, 570..=620, [110, 70, 140]);
+    paint_rect(&mut raised_prohib_raw, 689..=709, 580..=610, [230, 190, 240]);
+    let raised_prohib_hand = super::cards::hand(
+        RgbaFrame::new(raised_prohib_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        2,
+    );
+    let raised_prohib = raised_prohib_hand[1].expect("raised ⊘ purple Curse card");
+    assert_eq!(raised_prohib.kind, CardKind::Status);
+    assert_eq!(raised_prohib.cost, None);
 
     // Lowered dark-purple Curse (詛咒, e.g. 苦行 RGB(87, 33, 155)) at y + 69 is also Status.
     let mut curse_raw = vec![0; FRAME_BYTES];

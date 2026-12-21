@@ -85,11 +85,29 @@ fn breakdown_backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
         .then_some(CardKind::Status)
 }
 
-fn breakdown_card(pixels: Pixels<'_>, x: i32, y: i32) -> Option<CombatCard> {
-    let (anchor_x, anchor_y, kind) = badge_with(pixels, x, y, false, breakdown_backing, 8)?;
+fn breakdown_card(
+    pixels: Pixels<'_>,
+    x: i32,
+    y: i32,
+    dense: bool,
+    lowered: bool,
+) -> Option<CombatCard> {
+    let (anchor_x, anchor_y, _) = badge_with(pixels, x, y, false, breakdown_backing, 8)?;
+    // Raised Mental Breakdown recovery cards (e.g. 自暴自棄 +0/5 崩潰) are playable
+    // to cure Mental Breakdown (+33% max HP & deck unlock); they display a +X/5
+    // progress counter instead of an AP numeral (0 AP) unless a cost digit is shown.
+    // Lowered cards (y + 69) or cards carrying a `⊘` prohibition icon (e.g. 苦行 詛咒)
+    // remain unplayable Status cards so planner still ends the turn cleanly.
+    let (kind, card_cost) =
+        if lowered || unplayable_prohibition_icon(pixels, anchor_x, anchor_y, dense) {
+            (CardKind::Status, None)
+        } else {
+            let num_cost = cost(pixels, anchor_x, anchor_y, false, dense, false);
+            (CardKind::Skill, Some(num_cost.unwrap_or(0)))
+        };
     Some(CombatCard {
         point: point(anchor_x - 5, anchor_y + 33),
-        cost: None,
+        cost: card_cost,
         kind,
         identity: identity(pixels, anchor_x, anchor_y, false),
     })
@@ -517,8 +535,9 @@ pub(super) fn hand(pixels: Pixels<'_>, count: u8) -> [Option<CombatCard>; 10] {
                     .or_else(|| status_card(pixels, x, y + 69, count >= 6, true))
             })
             .or_else(|| {
-                // Mental Breakdown (崩潰) cards carry a neon-purple badge and 0/5 counter.
-                breakdown_card(pixels, x, y).or_else(|| breakdown_card(pixels, x, y + 69))
+                // Mental Breakdown (崩潰) and Curse (詛咒) cards carry a violet badge.
+                breakdown_card(pixels, x, y, count >= 6, false)
+                    .or_else(|| breakdown_card(pixels, x, y + 69, count >= 6, true))
             });
     }
     cards
