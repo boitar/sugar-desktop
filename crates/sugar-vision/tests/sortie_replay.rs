@@ -812,4 +812,58 @@ fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
         &[("獲得", 1074, 278, false)],
     );
     assert_eq!(mid_boss_settlement.panel, SortiePanel::Absent);
+
+    // 7. Full-squad run Summary screen skips full-screen 1280x720 OCR via
+    // targeted header + confirm crops when `[Share] [確認]` is visible.
+    struct FastSummaryOcr;
+    impl OcrProvider for FastSummaryOcr {
+        fn recognize(&self, site: OcrSite, crop: Crop<'_>) -> Option<OcrResult> {
+            match (site, crop.width(), crop.height()) {
+                (OcrSite::EntryList, 660, 235) => Some(OcrResult::Text(vec![
+                    OcrLine { text: "Lv.80".into(), rect: None },
+                    OcrLine { text: "危險變數".into(), rect: None },
+                    OcrLine { text: "所需時間".into(), rect: None },
+                    OcrLine { text: "完成時間".into(), rect: None },
+                    OcrLine { text: "分數".into(), rect: None },
+                    OcrLine { text: "外圍".into(), rect: None },
+                ])),
+                (OcrSite::SortieEnterButton, 280, 90) => Some(OcrResult::Text(vec![OcrLine {
+                    text: "確認".into(),
+                    // Crop-local rect around (195, 41) -> screen (1185, 666)
+                    rect: Some([145.0, 27.0, 245.0, 55.0]),
+                }])),
+                other => panic!("unexpected full-screen or unknown OCR crop: {other:?}"),
+            }
+        }
+    }
+    let mut sum_px = vec![0; FRAME_BYTES];
+    // Violet confirm pill at bottom-right (x=965..1245, y=645..688)
+    for y in 645..=688 {
+        for x in 965..=1245 {
+            let at = (y * 1280 + x) * 4;
+            let rgb = if x >= 1135 && x <= 1235 && x % 5 < 2 && y >= 652 && y <= 680 {
+                [245, 245, 250]
+            } else {
+                [168, 105, 218]
+            };
+            sum_px[at..at + 3].copy_from_slice(&rgb);
+        }
+    }
+    // White share icon strokes inside x=934..970, y=646..682 (~250 bright pixels)
+    for y in 652..=676 {
+        for x in 942..=962 {
+            if (x - 942) % 2 == 0 {
+                let at = (y * 1280 + x) * 4;
+                sum_px[at..at + 3].copy_from_slice(&[235, 235, 240]);
+            }
+        }
+    }
+    let fast_sum = read(
+        RgbaFrame::new(sum_px).unwrap().view(Rotation::Normal, None),
+        PageId::Unknown,
+        Some(&FastSummaryOcr),
+        cfg80,
+    );
+    assert_eq!(fast_sum.panel, SortiePanel::Summary);
+    assert_eq!(fast_sum.button, Some([1185, 666].into()));
 }

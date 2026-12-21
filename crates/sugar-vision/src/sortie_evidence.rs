@@ -18,6 +18,18 @@ const FORMATION_ENTER_CROP: Rect = Rect {
     w: 420,
     h: 85,
 };
+const SUMMARY_HEADER_CROP: Rect = Rect {
+    x: 0,
+    y: 0,
+    w: 660,
+    h: 235,
+};
+const SUMMARY_CONFIRM_CROP: Rect = Rect {
+    x: 990,
+    y: 625,
+    w: 280,
+    h: 90,
+};
 
 pub fn read(
     pixels: Pixels<'_>,
@@ -60,6 +72,16 @@ pub fn read(
     if page == Home && home_shortcut(pixels) {
         evidence.panel = SortiePanel::Home;
         evidence.button = Some(LogicalPoint::new(1150, 192));
+        return evidence;
+    }
+    // The full-squad run Summary screen lists 15–40+ card names in the middle
+    // band; full-screen 1280x720 OCR routinely exceeds the 1500 ms budget.
+    // When the unique `[Share] [Confirm]` footer is visible on Unknown, scan
+    // only the top-left stats header and the bottom-right confirm button.
+    if page == Unknown
+        && summary_layout(pixels)
+        && try_fast_summary(pixels, page, config, provider, &mut evidence)
+    {
         return evidence;
     }
     let inspect = |pixels, view: &mut SortieEvidence| {
@@ -305,6 +327,108 @@ fn variables_enter_active(pixels: Pixels<'_>, enter: LogicalPoint) -> bool {
         }
     }
     total >= 100 && violet * 2 >= total
+}
+
+fn summary_layout(pixels: Pixels<'_>) -> bool {
+    let mut orange = 0;
+    let mut total = 0;
+    for y in (652..=680).step_by(2) {
+        for x in (1005..=1235).step_by(4) {
+            if let Some([r, g, b]) = pixels.absolute(x, y) {
+                total += 1;
+                if r >= 180 && g >= 78 && b.saturating_add(52) < r {
+                    orange += 1;
+                }
+            }
+        }
+    }
+    let active_pill = variables_enter_active(pixels, LogicalPoint::new(1185, 666))
+        || (total >= 100 && orange * 2 >= total);
+    if !active_pill {
+        return false;
+    }
+    let mut share_bright = 0;
+    let mut share_colored = 0;
+    for y in 646..=682 {
+        for x in 934..=970 {
+            if let Some([r, g, b]) = pixels.absolute(x, y) {
+                if r.min(g).min(b) >= 205 {
+                    share_bright += 1;
+                } else if r >= 180 && g >= 78 && b.saturating_add(52) < r {
+                    share_colored += 1;
+                }
+            }
+        }
+    }
+    if !(120..=700).contains(&share_bright) || share_colored > 20 {
+        return false;
+    }
+    // Reject adjacent left-hand buttons such as Formation's `進入` (x≈921) or
+    // Result's `出擊紀錄` (x≈912): Summary has empty footer space left of the share icon.
+    let mut left_bright = 0;
+    for y in 648..=680 {
+        for x in 870..=920 {
+            if let Some([r, g, b]) = pixels.absolute(x, y)
+                && r.min(g).min(b) >= 205
+            {
+                left_bright += 1;
+            }
+        }
+    }
+    left_bright < 15
+}
+
+fn try_fast_summary(
+    pixels: Pixels<'_>,
+    page: PageId,
+    config: SortieConfig,
+    provider: &dyn OcrProvider,
+    view: &mut SortieEvidence,
+) -> bool {
+    let Some(confirm_provider) = entry_ocr::for_site(Some(provider), OcrSite::SortieEnterButton)
+    else {
+        return false;
+    };
+    let Some(header_lines) =
+        entry_ocr::lines(pixels, provider, OcrSite::EntryList, SUMMARY_HEADER_CROP)
+    else {
+        return false;
+    };
+    let Some(confirm_lines) = entry_ocr::lines(
+        pixels,
+        confirm_provider,
+        OcrSite::SortieEnterButton,
+        SUMMARY_CONFIRM_CROP,
+    ) else {
+        return false;
+    };
+    let mut labels: Vec<Label> = header_lines
+        .into_iter()
+        .map(|line| Label::read(line, pixels))
+        .collect();
+    for mut line in confirm_lines {
+        if let Some([l, t, r, b]) = line.rect {
+            let (ox, oy) = (
+                f64::from(SUMMARY_CONFIRM_CROP.x),
+                f64::from(SUMMARY_CONFIRM_CROP.y),
+            );
+            line.rect = Some([l + ox, t + oy, r + ox, b + oy]);
+        }
+        labels.push(Label::read(line, pixels));
+    }
+    let mut probe = SortieEvidence {
+        rotation: view.rotation,
+        ..SortieEvidence::default()
+    };
+    classify(pixels, &labels, page, config, provider, &mut probe);
+    if probe.panel == SortiePanel::Payment
+        || (probe.panel == SortiePanel::Summary && probe.button.is_some())
+    {
+        *view = probe;
+        true
+    } else {
+        false
+    }
 }
 
 fn formation_enter_active(pixels: Pixels<'_>, enter: LogicalPoint) -> bool {
