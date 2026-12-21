@@ -45,12 +45,14 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
             return Some(CardKind::Attack);
         }
         // Golden playable halo or white-sheen emerald-teal Power (強化) badge shifts
-        // green/blue upward (~RGB(115, 149, 150)) while keeping g >= r + 24 and
-        // b <= g + 16 (disjoint from Skill where b >= g + 20 and Status where |r - g| <= 10).
+        // green/blue upward (~RGB(115, 149, 150)) while keeping g >= r + 24,
+        // b >= r + 15 (cool emerald-teal, disjoint from yellow-lime discounted `0`-cost
+        // halos ~RGB(120, 220, 82) where r > b), and b <= g + 16 (disjoint from Skill).
         let power_glow = (25..=145).contains(&r)
             && (115..=220).contains(&g)
             && (68..=215).contains(&b)
             && g >= r + 24
+            && b >= r + 15
             && b <= g + 16;
         if power_glow {
             return Some(CardKind::Power);
@@ -264,6 +266,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
+    IncreasedLitCore,
     IncreasedCoralFoil,
     IncreasedRed { dimmed: bool },
     IncreasedRoseFoil,
@@ -291,7 +294,12 @@ impl CostInk {
                         && g >= b + 20)
             }
             // Lit/playable cost-increased numerals render with a bright peach-to-cream
-            // core (~RGB(255, 174..255, 130..206)) inside a darker red halo (g<=145).
+            // core (~RGB(255, 184..255, 134..195), g >= b + 46) inside a warmer pink-red
+            // halo (~RGB(255, 176..182, 139..150), g - b <= 42). Try the strict core
+            // pass first so halo bleed cannot fill the hollow gaps of `2`.
+            Self::IncreasedLitCore => {
+                r >= 245 && g >= 183 && b >= 125 && r >= b + 48 && g >= b + 46
+            }
             Self::IncreasedRed { dimmed: false } => {
                 r >= 240 && g >= 162 && b >= 118 && r >= b + 45
             }
@@ -397,6 +405,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
             &[
                 CostInk::White(214),
                 CostInk::DiscountedGreen { dimmed: false },
+                CostInk::IncreasedLitCore,
                 CostInk::IncreasedRed { dimmed: false },
             ]
         };

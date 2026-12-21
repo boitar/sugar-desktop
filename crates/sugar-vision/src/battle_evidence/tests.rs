@@ -952,4 +952,53 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let coral_foil = coral_foil_hand[0].expect("lowered coral-foil 2 over rose-pink art");
     assert_eq!(coral_foil.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(coral_foil.cost, Some(2));
+
+    // Discounted 0-cost lime-green aura (~RGB(120, 220, 82)) beside an Attack badge
+    // must NEVER hijack `power_glow` into `CardKind::Power` (e.g. 黑暗斬擊 in 7-card hand slot 1).
+    let mut aura_atk_raw = vec![0; FRAME_BYTES];
+    // Yellow-lime 0-cost aura immediately left of real Attack badge at (407, 570)
+    paint_rect(&mut aura_atk_raw, 386..=400, 556..=576, [120, 220, 82]);
+    paint_rect(&mut aura_atk_raw, 388..=395, 560..=570, [255, 255, 200]);
+    // Real Attack badge slightly warm-tinted by the aura (~RGB(190, 127, 79)) at (407, 570)
+    paint_rect(&mut aura_atk_raw, 402..=412, 565..=575, [190, 127, 79]);
+    paint_rect(&mut aura_atk_raw, 405..=409, 568..=572, [255, 255, 255]);
+    // Lime-green `0` centered around (388, 558)
+    paint_rect(&mut aura_atk_raw, 382..=394, 550..=552, [215, 255, 155]);
+    paint_rect(&mut aura_atk_raw, 382..=394, 564..=566, [215, 255, 155]);
+    paint_rect(&mut aura_atk_raw, 382..=384, 552..=564, [215, 255, 155]);
+    paint_rect(&mut aura_atk_raw, 392..=394, 552..=564, [215, 255, 155]);
+    paint_rect(&mut aura_atk_raw, 390..=426, 590..=635, [90, 65, 80]);
+    paint_rect(&mut aura_atk_raw, 400..=418, 598..=626, [225, 185, 195]);
+    let aura_atk_hand = super::cards::hand(
+        RgbaFrame::new(aura_atk_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        7,
+    );
+    let aura_atk = aura_atk_hand[1].expect("0-cost Attack with bright lime aura");
+    assert_eq!(aura_atk.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(aura_atk.cost, Some(0));
+
+    // Raised lit cost-increased `2` (~RGB(255, 188..255, 136..194)) inside a bright
+    // pink-peach halo (~RGB(255, 180, 145)) in a 7-card hand slot 2 expected (506, 560).
+    let mut lit_halo_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut lit_halo_raw, 480..=500, 542..=562, [255, 180, 145]);
+    paint_rect(&mut lit_halo_raw, 503..=515, 557..=567, [210, 62, 74]);
+    paint_rect(&mut lit_halo_raw, 507..=511, 560..=564, [255, 255, 255]);
+    paint_rect(&mut lit_halo_raw, 484..=494, 544..=546, [255, 187, 136]);
+    paint_rect(&mut lit_halo_raw, 492..=495, 546..=552, [255, 224, 158]);
+    paint_rect(&mut lit_halo_raw, 486..=492, 552..=554, [255, 250, 175]);
+    paint_rect(&mut lit_halo_raw, 484..=486, 554..=560, [255, 255, 185]);
+    paint_rect(&mut lit_halo_raw, 484..=496, 559..=561, [255, 255, 194]);
+    paint_rect(&mut lit_halo_raw, 490..=528, 582..=630, [110, 55, 65]);
+    paint_rect(&mut lit_halo_raw, 500..=520, 592..=620, [235, 175, 165]);
+    let lit_halo_hand = super::cards::hand(
+        RgbaFrame::new(lit_halo_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        7,
+    );
+    let lit_halo = lit_halo_hand[2].expect("raised lit cost-increased 2 inside bright peach halo");
+    assert_eq!(lit_halo.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(lit_halo.cost, Some(2));
 }
