@@ -68,6 +68,42 @@ fn selected_copy_left(old: &CombatView, new: &CombatView, slot: usize) -> bool {
     before > possible_after
 }
 
+/// Fan-angle shifts between adjacent copies of the same card can push their
+/// 32-bit art hashes slightly past `same_art`'s 4-bit ceiling (`before = 1`,
+/// `possible_after = 1`). When the hand genuinely shrank, every remaining slot
+/// is read, and the exact non-zero AP cost was spent, a drop in `(kind, cost)`
+/// count confirms the played copy left the hand.
+fn selected_kind_cost_left(old: &CombatView, new: &CombatView, slot: usize) -> bool {
+    let (Some(was), Some(is), Some(selected)) = (old.hand_count, new.hand_count, old.hand[slot])
+    else {
+        return false;
+    };
+    if is >= was
+        || usize::from(is) > new.hand.len()
+        || new.hand.iter().skip(is.into()).any(Option::is_some)
+        || !new.hand.iter().take(is.into()).all(Option::is_some)
+    {
+        return false;
+    }
+    let matches_selected =
+        |card: CombatCard| card.kind == selected.kind && card.cost == selected.cost;
+    let before = old
+        .hand
+        .iter()
+        .take(was.into())
+        .flatten()
+        .filter(|&&card| matches_selected(card))
+        .count();
+    let after = new
+        .hand
+        .iter()
+        .take(is.into())
+        .flatten()
+        .filter(|&&card| matches_selected(card))
+        .count();
+    before > after
+}
+
 fn same_hand(a: &CombatView, b: &CombatView) -> bool {
     a.hand_count == b.hand_count && a.hand.iter().zip(&b.hand).all(|(&x, &y)| same_card(x, y))
 }
@@ -266,8 +302,17 @@ impl Pending {
                         .zip(new.ap)
                         .is_some_and(|(before, after)| after > before);
                     let spent_card = selected_copy_left(old, new, slot);
-                    if is < was && !spent_card && elapsed < INPUT_RESULT_MS {
-                        return VerifyShorterHand;
+                    if is < was && !spent_card {
+                        if self.report == Some(DeliveryReport::Sent)
+                            && paid
+                            && elapsed >= 1_100
+                            && selected_kind_cost_left(old, new, slot)
+                        {
+                            return Verified;
+                        }
+                        if elapsed < INPUT_RESULT_MS {
+                            return VerifyShorterHand;
+                        }
                     }
                     if is >= was
                         && spent_card

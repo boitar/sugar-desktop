@@ -861,6 +861,57 @@ fn an_identical_copy_in_the_hand_does_not_hide_a_verified_single_play() {
 }
 
 #[test]
+fn duplicate_copy_with_fan_tilt_hash_drift_verifies_when_hand_shrinks_and_ap_paid() {
+    use sugar_core::combat::CardKind;
+    let mut r = run(config(Strategy::Yuki));
+    let mut o = board(Some(false));
+    let hand = &mut o.common.battle.combat.hand;
+    // Two 1-cost attacks whose fan-angle art hashes differ by 5 bits (>4),
+    // while after slot 0 leaves, slot 1 shifts into slot 0 and drifts within 4 bits.
+    hand[0] = Some(CombatCard {
+        point: [341, 605].into(),
+        cost: Some(1),
+        kind: CardKind::Attack,
+        identity: 0x00FF_0000,
+    });
+    hand[1] = Some(CombatCard {
+        point: [517, 590].into(),
+        cost: Some(1),
+        kind: CardKind::Attack,
+        identity: 0x00FF_001F, // 5 bits away from hand[0]
+    });
+    hand[2] = Some(CombatCard {
+        point: [693, 590].into(),
+        cost: Some(1),
+        kind: CardKind::Skill,
+        identity: 0xAA00_0000,
+    });
+    hand[3] = Some(CombatCard {
+        point: [869, 605].into(),
+        cost: Some(1),
+        kind: CardKind::Skill,
+        identity: 0x5500_0000,
+    });
+    o.common.battle.combat.ap = Some(2);
+    let played = action(warm(&mut r, &o), BattlePlay);
+    r.control(310, EngineEvent::Delivery(played.attempt, Sent));
+    let view = &mut o.common.battle.combat;
+    view.ap = Some(1);
+    view.hand_count = Some(3);
+    view.hand[0] = Some(CombatCard {
+        point: [429, 596].into(),
+        cost: Some(1),
+        kind: CardKind::Attack,
+        identity: 0x00FF_000F, // 4 bits away from old hand[0] -> selected_copy_left is false
+    });
+    view.hand[1] = view.hand[2];
+    view.hand[2] = view.hand[3].take();
+    wait(frame(&mut r, 960, &o));
+    wait(frame(&mut r, 1500, &o));
+    assert_eq!(r.combat.cards_played, 1);
+}
+
+#[test]
 fn stopping_then_starting_the_same_battle_cannot_repeat_an_unconfirmed_swipe() {
     let mut r = run(config(Strategy::Yuki));
     let mut o = board(Some(false));
