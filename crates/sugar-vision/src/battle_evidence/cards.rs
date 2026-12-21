@@ -490,7 +490,24 @@ pub(super) fn hand(pixels: Pixels<'_>, count: u8) -> [Option<CombatCard>; 10] {
         *entry = card(pixels, x, y, false, count >= 6, false)
             .or_else(|| {
                 // Lowered unplayable cards settle +68..+70 px below the playable curve.
-                card(pixels, x, y + 69, false, count >= 6, true).filter(|c| c.cost.is_some())
+                // Cards carrying an explicit `⊘` prohibition icon (e.g. passive held
+                // tokens like Roswita's 劍穗) are unplayable regardless of badge colour,
+                // so mark them `CardKind::Status` so planner still ends turn cleanly.
+                card(pixels, x, y + 69, false, count >= 6, true).and_then(|mut c| {
+                    if c.cost.is_some() {
+                        Some(c)
+                    } else if unplayable_prohibition_icon(
+                        pixels,
+                        i32::from(c.point.0[0]) + 5,
+                        i32::from(c.point.0[1]) - 33,
+                        count >= 6,
+                    ) {
+                        c.kind = CardKind::Status;
+                        Some(c)
+                    } else {
+                        None
+                    }
+                })
             })
             .or_else(|| {
                 // Status/curse cards (e.g. Bleed / Wound / 狀態異常) carry a dark gray

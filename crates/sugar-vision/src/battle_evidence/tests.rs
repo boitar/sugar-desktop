@@ -593,4 +593,37 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let lit_tax = lit_tax_hand[2].expect("lit emerald-teal Power card with lit red cost 2");
     assert_eq!(lit_tax.kind, CardKind::Power);
     assert_eq!(lit_tax.cost, Some(2));
+
+    // Lowered unplayable passive Skill card with `⊘` prohibition icon (e.g. Roswita's 劍穗):
+    // 10-card hand slot 7 expected x=788, y=558+7+69=634.
+    let mut prohib_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut prohib_raw, 784..=796, 627..=639, [29, 86, 156]);
+    paint_rect(&mut prohib_raw, 788..=792, 630..=636, [245, 245, 250]);
+    // Prohibition circle `⊘` centered at (771, 621) over dark background
+    const RING: [u8; 3] = [170, 170, 170];
+    for &(dx, dy) in &[
+        (0_i32, -7_i32),
+        (0, 7),
+        (-7, 0),
+        (7, 0),
+        (-3, 3),
+        (0, 0),
+        (3, -3),
+    ] {
+        paint_rect(
+            &mut prohib_raw,
+            (771 + dx - 1) as usize..=(771 + dx + 1) as usize,
+            (621 + dy - 1) as usize..=(621 + dy + 1) as usize,
+            RING,
+        );
+    }
+    paint_rect(&mut prohib_raw, 770..=810, 648..=690, [40, 35, 55]);
+    paint_rect(&mut prohib_raw, 780..=800, 656..=682, [175, 165, 195]);
+    let prohib_hand = super::cards::hand(
+        RgbaFrame::new(prohib_raw).unwrap().view(Rotation::Normal, None),
+        10,
+    );
+    let prohib = prohib_hand[7].expect("lowered ⊘ unplayable passive Skill card");
+    assert_eq!(prohib.kind, CardKind::Status);
+    assert_eq!(prohib.cost, None);
 }
