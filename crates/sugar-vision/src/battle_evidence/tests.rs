@@ -718,4 +718,24 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     paint_rect(&mut raw, 636..=644, 668..=672, [184, 183, 189]);
     let frame = RgbaFrame::new(raw).unwrap();
     assert_eq!(super::counters::actions(frame.view(Rotation::Normal, None)), Some(0));
+
+    // Lowered cyan-foil rose-pink Attack badge (e.g. 光之劍路 ~RGB(187,103,145)) in a 6-card hand:
+    // slot 2 expected x=551, y=558+0+69=627.
+    let mut foil_atk_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut foil_atk_raw, 548..=560, 622..=631, [187, 103, 145]);
+    paint_rect(&mut foil_atk_raw, 552..=556, 625..=629, [240, 240, 245]);
+    // Dimmed numeral `1` at (532, 616)
+    paint_rect(&mut foil_atk_raw, 529..=535, 608..=610, [175, 175, 178]);
+    paint_rect(&mut foil_atk_raw, 532..=535, 608..=624, [175, 175, 178]);
+    paint_rect(&mut foil_atk_raw, 533..=573, 645..=690, [40, 120, 155]);
+    paint_rect(&mut foil_atk_raw, 543..=563, 653..=680, [190, 225, 240]);
+    let foil_hand = super::cards::hand(
+        RgbaFrame::new(foil_atk_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        6,
+    );
+    let foil_atk = foil_hand[2].expect("lowered cyan-foil rose-pink Attack card");
+    assert_eq!(foil_atk.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(foil_atk.cost, Some(1));
 }
