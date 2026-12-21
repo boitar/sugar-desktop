@@ -796,4 +796,20 @@ fn tw_lv80_variables_and_magenta_formation_pill_fallback() {
     let tip_frame = tip.normalize(sugar_core::FrameSnapshot::known(1, PageId::PowerNotice));
     assert_eq!(tip_frame.page, PageId::Sortie);
     assert_eq!(tip_frame.subtype, Some(SortiePanel::Tip as u16));
+
+    // 6. Mid-run Outer Boss Settlement screen lists an optional rationality loot row
+    // ("額外戰利品" + "消耗1個理性兌換獎勵") alongside "繼續進行" and must stay Absent.
+    let mid_boss_settlement = replay(
+        PageId::Settlement,
+        &[
+            "結算",
+            "戰利品",
+            "額外戰利品",
+            "消耗1個理性兌換獎勵",
+            "暫時返回",
+            "繼續進行",
+        ],
+        &[("獲得", 1074, 278, false)],
+    );
+    assert_eq!(mid_boss_settlement.panel, SortiePanel::Absent);
 }

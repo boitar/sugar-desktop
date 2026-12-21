@@ -45,12 +45,12 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
             return Some(CardKind::Attack);
         }
         // Golden playable halo or lit emerald-teal Power (強化) badge shifts
-        // green/blue upward while keeping g >= r + 55 and b <= g + 16 (disjoint
-        // from Skill where b >= g + 20).
+        // green/blue upward while keeping g >= r + 42 and b <= g + 16 (disjoint
+        // from Skill where b >= g + 20 and Status where |r - g| <= 10).
         let power_glow = (25..=138).contains(&r)
             && (115..=218).contains(&g)
             && (68..=215).contains(&b)
-            && g >= r + 55
+            && g >= r + 42
             && b <= g + 16;
         if power_glow {
             return Some(CardKind::Power);

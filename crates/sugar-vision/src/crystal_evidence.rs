@@ -211,6 +211,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
                 stripped_hide,
                 "还有可获得的额外战利品是否确定不使用战利品验证卡继续进行游戏"
                     | "尚有可获得的额外战利品不使用战利品认证卡牌直接继续吗"
+                    | "有可领取的奖励是否跳过奖励并继续进行"
             ) {
                 return Some((ModalMeaning::SettlementSkipValidation, point));
             }
@@ -466,6 +467,13 @@ mod tests {
         let skip = |lines: &[OcrLine]| confirm_as(lines, ModalMeaning::SettlementSkipValidation);
         assert_eq!(skip(&lines), Some(LogicalPoint::new(853, 456)));
         assert_eq!(skip(&lines[..4]), None);
+        let tw_sortie_lines = [
+            line("有可領取的獎勵。", Some([270., 120., 460., 152.])),
+            line("是否跳過獎勵並繼續進行？", Some([210., 150., 520., 182.])),
+            line("取消", Some([148., 292., 203., 326.])),
+            line("確認", Some([555., 293., 610., 327.])),
+        ];
+        assert_eq!(skip(&tw_sortie_lines), Some(LogicalPoint::new(853, 456)));
         for altered in [
             "是否确定使用战利品验证卡，继续进行游戏？",
             "是否确定不使用战利品验证卡，但支付水晶继续进行游戏？",

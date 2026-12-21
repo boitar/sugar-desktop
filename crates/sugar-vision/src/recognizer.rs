@@ -1619,9 +1619,7 @@ impl<'a> Recognizer<'a> {
         if let Some(frame) = self.safety(pixels, &mut eval, config, ocr) {
             return frame;
         }
-        if config.season == Some(5)
-            && let Some(frame) = self.s5_boss(pixels, config, ocr)
-        {
+        if let Some(frame) = self.s5_boss(pixels, config, ocr) {
             return frame;
         }
         if ocr.supports(crate::OcrSite::ItemTitle)

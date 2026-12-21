@@ -413,6 +413,24 @@ impl ModalTrigger {
 }
 
 const MODAL_CAUSE_WINDOW_MS: u64 = 3_000;
+// Non-spending confirmations (skipping rewards, free equipment refine, settlement
+// continue, event confirm) tolerate a single 1500 ms OCR timeout during fade-in.
+const FREE_MODAL_CAUSE_WINDOW_MS: u64 = 4_500;
+
+impl ModalCause {
+    const fn window_ms(self) -> u64 {
+        match self {
+            Self::CardSkip
+            | Self::Refine
+            | Self::MemorySkip
+            | Self::RemovalSkip
+            | Self::SettlementContinue
+            | Self::EventConfirm
+            | Self::Continue => FREE_MODAL_CAUSE_WINDOW_MS,
+            _ => MODAL_CAUSE_WINDOW_MS,
+        }
+    }
+}
 
 // A delivered right-button choice can be retried on this prompt only.
 // It is not a new trigger and never authorizes a transaction.
@@ -447,7 +465,12 @@ impl ModalTracker {
                         && engine.business_visit() == Some(trigger.source_visit)))
                 && match trigger.bound_visit {
                     Some((visit, until)) => visit == engine.visit() && now_ms <= until,
-                    None => now_ms.saturating_sub(trigger.at_ms) <= MODAL_CAUSE_WINDOW_MS,
+                    None => {
+                        let window = trigger
+                            .cause()
+                            .map_or(MODAL_CAUSE_WINDOW_MS, ModalCause::window_ms);
+                        now_ms.saturating_sub(trigger.at_ms) <= window
+                    }
                 }
                 && (source == Some(trigger.source) || crate::is_interrupt_page(trigger.source))
         })

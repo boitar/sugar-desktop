@@ -372,6 +372,13 @@ fn classify(
         .collect::<String>();
     let any = |keys: &[&str]| keys.iter().any(|key| joined.contains(key));
 
+    // Mid-run boss settlement (`結算`) lists an optional extra-loot row
+    // ("消耗1個理性兌換獎勵") alongside `繼續進行` and `暫時返回`. Leaving via
+    // `繼續進行` never spends rationality, so do not hijack `Settlement` as `Payment`.
+    if has("结算") && has("额外战利品") && has("继续进行") && !has("确认") {
+        return;
+    }
+
     if any(&[
         "理性不足",
         "理性兑换奖励",

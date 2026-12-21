@@ -90,7 +90,7 @@ impl Recognizer<'_> {
                 break;
             }
         }
-        if config.season == Some(5) && page == Some(PageId::BossChoice) {
+        if page == Some(PageId::BossChoice) {
             evidence.s5.boss_ready = result
                 .frame
                 .markers

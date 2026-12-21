@@ -749,4 +749,23 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
         super::counters::actions(one_frame.view(Rotation::Normal, None)),
         Some(1)
     );
+
+    // Warm-golden-halo emerald Power badge (e.g. Cassius Pop Eyed P ~RGB(95,141,152)) in 7-card hand:
+    // slot 1 expected x=401, y=558+(401-610)^2/4470=567.
+    let mut cassius_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut cassius_raw, 402..=412, 566..=575, [95, 141, 152]);
+    paint_rect(&mut cassius_raw, 405..=409, 568..=572, [255, 255, 255]);
+    paint_rect(&mut cassius_raw, 383..=388, 552..=554, [255, 255, 255]);
+    paint_rect(&mut cassius_raw, 386..=388, 552..=570, [255, 255, 255]);
+    paint_rect(&mut cassius_raw, 388..=428, 590..=640, [145, 95, 65]);
+    paint_rect(&mut cassius_raw, 398..=418, 598..=630, [235, 215, 175]);
+    let cassius_hand = super::cards::hand(
+        RgbaFrame::new(cassius_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        7,
+    );
+    let cassius_pwr = cassius_hand[1].expect("warm-halo emerald Power card");
+    assert_eq!(cassius_pwr.kind, sugar_core::combat::CardKind::Power);
+    assert_eq!(cassius_pwr.cost, Some(1));
 }

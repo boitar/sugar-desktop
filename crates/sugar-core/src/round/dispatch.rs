@@ -67,7 +67,13 @@ impl Round {
                     output.domain = DecisionDomain::Entry;
                     return decision;
                 }
-                let season_config = config.run_season_config();
+                let mut season_config = config.run_season_config();
+                if config.combat.is_sortie() && context.frame.page == PageId::BossChoice {
+                    let mut sortie_boss = season_config.into_owned();
+                    sortie_boss.season = Season::S5;
+                    sortie_boss.s5.boss = crate::season_s5::BossPreference::Auto;
+                    season_config = std::borrow::Cow::Owned(sortie_boss);
+                }
                 output.began_new_run =
                     round.sync_run(context.frame, input.original, config, &season_config);
                 // Leaving Removal after a safe skip or manual cancel ends the pending
