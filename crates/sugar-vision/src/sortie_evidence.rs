@@ -490,7 +490,7 @@ fn classify(
                 || has("战斗员潜力")
                 || joined.contains("干员获得更进一步的成长"));
         if run_summary || reward_summary || lv80_reward_summary || fail_tip_summary {
-            view.panel = Summary;
+            view.panel = if fail_tip_summary { Tip } else { Summary };
             let primary = if fail_tip_summary {
                 &["下一步"][..]
             } else {

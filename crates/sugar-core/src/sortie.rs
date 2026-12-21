@@ -47,6 +47,7 @@ pub enum SortiePanel {
     Summary,
     Variables,
     ExtremeConfirm,
+    Tip,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -80,7 +81,8 @@ impl SortieEvidence {
             || (frame.page == PageId::PowerNotice
                 && !matches!(
                     self.panel,
-                    SortiePanel::Summary
+                    SortiePanel::Tip
+                        | SortiePanel::Summary
                         | SortiePanel::Payment
                         | SortiePanel::ChooseMember
                         | SortiePanel::Unavailable
@@ -535,7 +537,7 @@ impl SortieState {
                     "出击结果已核对，前往下一步",
                 )
             }
-            Summary => (
+            Summary | Tip => (
                 ActionTag::SortieContinue,
                 view.button,
                 "确认出击详情，前往下一步",
