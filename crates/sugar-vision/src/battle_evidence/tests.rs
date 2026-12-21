@@ -705,3 +705,17 @@ fn bottom_hand_selection_overlay_detects_hide_pill_and_confirm_state() {
     );
     assert_ne!(disabled_view.signature, 0);
 }
+
+#[test]
+fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
+    let mut raw = vec![0; FRAME_BYTES];
+    // Flat RGB(170,170,170) strokes of the zero AP numeral at (640, 670)
+    paint_rect(&mut raw, 628..=652, 655..=659, [170, 170, 170]);
+    paint_rect(&mut raw, 628..=652, 681..=685, [170, 170, 170]);
+    paint_rect(&mut raw, 628..=632, 659..=681, [170, 170, 170]);
+    paint_rect(&mut raw, 648..=652, 659..=681, [170, 170, 170]);
+    // Brighter neutral gray card art showing through (640, 670) inside the hollow center
+    paint_rect(&mut raw, 636..=644, 668..=672, [184, 183, 189]);
+    let frame = RgbaFrame::new(raw).unwrap();
+    assert_eq!(super::counters::actions(frame.view(Rotation::Normal, None)), Some(0));
+}

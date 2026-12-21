@@ -229,11 +229,27 @@ pub(super) fn actions(pixels: Pixels<'_>) -> Option<u8> {
         };
         gray(x, y) && (v != -3 || gray(x, y + 1))
     };
+    let flat_zero_ink = |u: i32, v: i32| {
+        let x = 640 + (u * 13) / 10;
+        let y = 670 + (v * 17) / 10;
+        let flat = |px, py| {
+            let [r, g, b] = rgb(pixels, px, py);
+            let lo = r.min(g).min(b);
+            let hi = r.max(g).max(b);
+            lo >= 164 && hi <= 178 && hi - lo <= 8
+        };
+        flat(x, y) && (v != -3 || flat(x, y + 1))
+    };
     // Zero AP is neutral gray (around 170), other numbers are bright white over
     // a blue glow. Requiring low chroma stops warm card art behind a 3-card
-    // hand from filling the hollow center of 0.
+    // hand from filling the hollow center of 0, and `flat_zero_ink` also
+    // isolates exact RGB(170,170,170) strokes from brighter neutral card art
+    // (e.g. RGB(184,183,189)) visible through the hollow center.
     let value = numeral(|u, v| ink(u, v, 244));
     value.or_else(|| {
-        (numeral(|u, v| ink(u, v, 165)) == Some(0) || numeral(zero_ink) == Some(0)).then_some(0)
+        (numeral(|u, v| ink(u, v, 165)) == Some(0)
+            || numeral(zero_ink) == Some(0)
+            || numeral(flat_zero_ink) == Some(0))
+        .then_some(0)
     })
 }
