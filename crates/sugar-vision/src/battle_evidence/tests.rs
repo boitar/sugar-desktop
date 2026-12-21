@@ -928,4 +928,28 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let dim_green = dim_green_hand[3].expect("lowered dimmed discounted-green Status card");
     assert_eq!(dim_green.kind, sugar_core::combat::CardKind::Status);
     assert_eq!(dim_green.cost, Some(2));
+
+    // Lowered glowing coral-foil `2` (~RGB(255, 136, 115)) over bright rose-pink foil art
+    // (~RGB(230, 114, 121) where g < b, e.g. 掠食者之刃 in a 2-card hand slot 0).
+    let mut coral_foil_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut coral_foil_raw, 486..=506, 604..=628, [230, 114, 121]);
+    paint_rect(&mut coral_foil_raw, 513..=524, 621..=632, [211, 55, 77]);
+    paint_rect(&mut coral_foil_raw, 517..=521, 624..=629, [255, 255, 255]);
+    const CORAL_FOIL: [u8; 3] = [255, 136, 115];
+    paint_rect(&mut coral_foil_raw, 488..=500, 606..=608, CORAL_FOIL);
+    paint_rect(&mut coral_foil_raw, 498..=501, 608..=615, CORAL_FOIL);
+    paint_rect(&mut coral_foil_raw, 492..=498, 615..=618, CORAL_FOIL);
+    paint_rect(&mut coral_foil_raw, 488..=491, 618..=624, CORAL_FOIL);
+    paint_rect(&mut coral_foil_raw, 488..=502, 624..=626, CORAL_FOIL);
+    paint_rect(&mut coral_foil_raw, 498..=538, 642..=688, [120, 45, 70]);
+    paint_rect(&mut coral_foil_raw, 508..=528, 650..=678, [235, 175, 190]);
+    let coral_foil_hand = super::cards::hand(
+        RgbaFrame::new(coral_foil_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        2,
+    );
+    let coral_foil = coral_foil_hand[0].expect("lowered coral-foil 2 over rose-pink art");
+    assert_eq!(coral_foil.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(coral_foil.cost, Some(2));
 }

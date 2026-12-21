@@ -264,6 +264,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
+    IncreasedCoralFoil,
     IncreasedRed { dimmed: bool },
     IncreasedRoseFoil,
 }
@@ -293,6 +294,12 @@ impl CostInk {
             // core (~RGB(255, 174..255, 130..206)) inside a darker red halo (g<=145).
             Self::IncreasedRed { dimmed: false } => {
                 r >= 240 && g >= 162 && b >= 118 && r >= b + 45
+            }
+            // Lowered coral/amber foil numerals over bright red-magenta foil art
+            // (~RGB(255, 136, 115) strokes vs ~RGB(230, 114, 121) gaps where g <= b).
+            // Requiring g >= b + 12 cleanly isolates warm orange/amber numerals from pink art.
+            Self::IncreasedCoralFoil => {
+                r >= 220 && g >= 115 && b <= 135 && r >= g + 55 && g >= b + 12
             }
             // Lowered/dimmed cost-increased numerals render in rose-red
             // (~RGB(141, 73, 83)), salmon-coral (~RGB(190, 107, 95)), or
@@ -382,6 +389,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
             &[
                 CostInk::White(152),
                 CostInk::DiscountedGreen { dimmed: true },
+                CostInk::IncreasedCoralFoil,
                 CostInk::IncreasedRed { dimmed: true },
                 CostInk::IncreasedRoseFoil,
             ]
