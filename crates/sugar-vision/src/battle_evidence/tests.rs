@@ -833,4 +833,26 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let sheen_atk = sheen_hand[2].expect("white-sheen rose-pink Attack card");
     assert_eq!(sheen_atk.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(sheen_atk.cost, Some(2));
+
+    // Tall sparse (2-card hand) lowered cost-increased `2` (21px tall, 16px wide,
+    // e.g. 暗黑之刃 at slot 0 expected x=523, y=557+69=626): top bar y=606..608,
+    // bottom bar y=624..626 (15px vertical hollow gap needs COST_TALL h=12).
+    let mut tall2_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut tall2_raw, 511..=523, 621..=632, [154, 36, 50]);
+    paint_rect(&mut tall2_raw, 515..=519, 624..=629, [252, 250, 250]);
+    const TALL_RED: [u8; 3] = [141, 73, 83];
+    paint_rect(&mut tall2_raw, 488..=501, 606..=608, TALL_RED);
+    paint_rect(&mut tall2_raw, 499..=501, 608..=614, TALL_RED);
+    paint_rect(&mut tall2_raw, 492..=498, 615..=617, TALL_RED);
+    paint_rect(&mut tall2_raw, 487..=489, 619..=624, TALL_RED);
+    paint_rect(&mut tall2_raw, 488..=502, 624..=626, TALL_RED);
+    paint_rect(&mut tall2_raw, 498..=538, 642..=688, [60, 45, 85]);
+    paint_rect(&mut tall2_raw, 508..=528, 650..=678, [180, 165, 200]);
+    let tall2_hand = super::cards::hand(
+        RgbaFrame::new(tall2_raw).unwrap().view(Rotation::Normal, None),
+        2,
+    );
+    let tall2 = tall2_hand[0].expect("tall sparse lowered 2-cost Attack card");
+    assert_eq!(tall2.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(tall2.cost, Some(2));
 }

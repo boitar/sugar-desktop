@@ -322,6 +322,12 @@ const COST_WIDE: CostGeom = CostGeom {
     ox: 22,
     oy: 10,
 };
+const COST_TALL: CostGeom = CostGeom {
+    w: 8,
+    h: 12,
+    ox: 22,
+    oy: 11,
+};
 const COST_DENSE: CostGeom = CostGeom {
     w: 7,
     h: 9,
@@ -356,7 +362,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         let geoms: &[CostGeom] = if dense {
             &[COST_DENSE, COST_NORMAL, COST_DENSE_TALL]
         } else {
-            &[COST_NORMAL, COST_WIDE]
+            &[COST_NORMAL, COST_WIDE, COST_TALL]
         };
         let inks = [
             CostInk::White(if dimmed { 152 } else { 214 }),
