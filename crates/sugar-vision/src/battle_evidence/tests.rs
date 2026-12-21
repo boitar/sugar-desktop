@@ -738,4 +738,15 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let foil_atk = foil_hand[2].expect("lowered cyan-foil rose-pink Attack card");
     assert_eq!(foil_atk.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(foil_atk.cost, Some(1));
+
+    // AP = 1 with bright white card-art sparkle sitting at (649, 660) (`u=+7, v=-6`):
+    let mut one_glint_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut one_glint_raw, 639..=643, 656..=686, [255, 255, 255]);
+    paint_rect(&mut one_glint_raw, 633..=638, 656..=658, [255, 255, 255]);
+    paint_rect(&mut one_glint_raw, 648..=655, 654..=666, [255, 255, 255]);
+    let one_frame = RgbaFrame::new(one_glint_raw).unwrap();
+    assert_eq!(
+        super::counters::actions(one_frame.view(Rotation::Normal, None)),
+        Some(1)
+    );
 }

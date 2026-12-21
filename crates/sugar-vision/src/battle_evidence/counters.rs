@@ -245,7 +245,34 @@ pub(super) fn actions(pixels: Pixels<'_>) -> Option<u8> {
     // hand from filling the hollow center of 0, and `flat_zero_ink` also
     // isolates exact RGB(170,170,170) strokes from brighter neutral card art
     // (e.g. RGB(184,183,189)) visible through the hollow center.
-    let value = numeral(|u, v| ink(u, v, 244));
+    let value = numeral(|u, v| ink(u, v, 244)).or_else(|| {
+        // Bright card-art glints at x=649 (`u=+7`) can collide with `numeral`'s
+        // wide `!ink(7, -6)` guard for `1` while the immediate margins right beside
+        // the vertical stem (`x=645` and `x=635, y=683`) remain dark/blue.
+        let one_stem = [
+            (0, -8),
+            (-4, -8),
+            (0, -4),
+            (0, 0),
+            (0, 5),
+            (0, 8),
+        ]
+        .into_iter()
+        .all(|(u, v)| ink(u, v, 244));
+        let margins_clear = [
+            (645, 657),
+            (645, 664),
+            (645, 670),
+            (645, 678),
+            (645, 683),
+            (631, 670),
+            (631, 680),
+            (635, 683),
+        ]
+        .into_iter()
+        .all(|(x, y)| min_rgb(x, y) < 244);
+        (one_stem && margins_clear).then_some(1)
+    });
     value.or_else(|| {
         (numeral(|u, v| ink(u, v, 165)) == Some(0)
             || numeral(zero_ink) == Some(0)
