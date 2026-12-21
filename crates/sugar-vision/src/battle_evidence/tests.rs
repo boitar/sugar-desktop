@@ -527,4 +527,25 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let foil = foil_hand[2].expect("lowered prism/gold-foil 2-cost Attack card");
     assert_eq!(foil.kind, CardKind::Attack);
     assert_eq!(foil.cost, Some(2));
+
+    // Lowered salmon-coral 2-cost foil Attack card (~RGB(190, 107, 95)) in a 5-card hand.
+    let mut coral_raw = vec![0; FRAME_BYTES];
+    // 5-card hand slot 2 expected x=611, y=558 + 69 = 627
+    paint_rect(&mut coral_raw, 606..=618, 624..=636, [245, 110, 79]);
+    paint_rect(&mut coral_raw, 610..=614, 627..=633, [252, 250, 245]);
+    const CORAL: [u8; 3] = [192, 107, 96];
+    paint_rect(&mut coral_raw, 583..=598, 611..=613, CORAL);
+    paint_rect(&mut coral_raw, 595..=598, 613..=619, CORAL);
+    paint_rect(&mut coral_raw, 583..=598, 619..=621, CORAL);
+    paint_rect(&mut coral_raw, 583..=586, 621..=627, CORAL);
+    paint_rect(&mut coral_raw, 583..=598, 626..=629, CORAL);
+    paint_rect(&mut coral_raw, 591..=631, 645..=690, [110, 95, 70]);
+    paint_rect(&mut coral_raw, 601..=621, 653..=680, [200, 180, 155]);
+    let coral_hand = super::cards::hand(
+        RgbaFrame::new(coral_raw).unwrap().view(Rotation::Normal, None),
+        5,
+    );
+    let coral = coral_hand[2].expect("lowered salmon-coral 2-cost Attack card");
+    assert_eq!(coral.kind, CardKind::Attack);
+    assert_eq!(coral.cost, Some(2));
 }

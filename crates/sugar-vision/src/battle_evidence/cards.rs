@@ -243,7 +243,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
-    GoldFoil,
+    WarmTint,
 }
 
 impl CostInk {
@@ -259,44 +259,83 @@ impl CostInk {
             Self::DiscountedGreen { dimmed: true } => {
                 r >= 135 && g >= 180 && b >= 90 && g >= b + 25
             }
-            // Prism/gold-foil cards tint cost numerals warm amber-gold
-            // (~RGB(185..255, 115..210, 85..140)), dropping blue below White(152).
-            Self::GoldFoil => r >= 185 && g >= 115 && b <= 145 && r >= g + 35 && g >= b + 20,
+            // Prism/gold-foil and cost-increased cards tint lowered cost digits
+            // amber-gold (~RGB(235, 175, 110)) or salmon-coral (~RGB(190, 107, 95)),
+            // dropping blue below White(152).
+            Self::WarmTint => r >= 170 && g >= 95 && b <= 145 && r >= g + 35 && r >= b + 65,
         }
     }
 }
 
+#[derive(Clone, Copy)]
+struct CostGeom {
+    w: i32,
+    h: i32,
+    ox: i32,
+    oy: i32,
+}
+
+const COST_LARGE: CostGeom = CostGeom {
+    w: 16,
+    h: 20,
+    ox: 40,
+    oy: 24,
+};
+const COST_NORMAL: CostGeom = CostGeom {
+    w: 8,
+    h: 10,
+    ox: 21,
+    oy: 12,
+};
+const COST_DENSE: CostGeom = CostGeom {
+    w: 7,
+    h: 9,
+    ox: 19,
+    oy: 11,
+};
+const COST_DENSE_TALL: CostGeom = CostGeom {
+    w: 7,
+    h: 10,
+    ox: 19,
+    oy: 11,
+};
+
 fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bool) -> Option<u8> {
-    cost_pass(pixels, x, y, large, dense, CostInk::White(214), -2..=2).or_else(|| {
+    let primary = if large {
+        COST_LARGE
+    } else if dense {
+        COST_DENSE
+    } else {
+        COST_NORMAL
+    };
+    cost_pass(pixels, x, y, large, primary, CostInk::White(214), -2..=2).or_else(|| {
         if large {
             return None;
         }
         // Global zh-TW / 1080p->720p dense cards shift cost digits up ~3 px,
         // unplayable lowered cards dim white cost numerals to ~170, 6-card
-        // hands can still render full-width (8x10) hollow `0` numerals,
-        // discounted costs render in bright lime-green, and prism/gold-foil
-        // cards tint lowered cost digits amber-gold.
-        let white = CostInk::White(if dimmed { 152 } else { 214 });
-        let green = CostInk::DiscountedGreen { dimmed };
-        let gold = CostInk::GoldFoil;
-        cost_pass(pixels, x, y, false, dense, white, -5..=4)
-            .or_else(|| {
-                dense
-                    .then(|| cost_pass(pixels, x, y, false, false, white, -5..=4))
-                    .flatten()
-            })
-            .or_else(|| cost_pass(pixels, x, y, false, dense, green, -5..=4))
-            .or_else(|| {
-                dense
-                    .then(|| cost_pass(pixels, x, y, false, false, green, -5..=4))
-                    .flatten()
-            })
-            .or_else(|| cost_pass(pixels, x, y, false, dense, gold, -5..=4))
-            .or_else(|| {
-                dense
-                    .then(|| cost_pass(pixels, x, y, false, false, gold, -5..=4))
-                    .flatten()
-            })
+        // hands can render either full-width (8x10) or tall-narrow (7x10)
+        // numerals, discounted costs render in bright lime-green, and
+        // prism/gold-foil or cost-increased cards tint lowered digits
+        // amber-gold or salmon-coral.
+        let geoms: &[CostGeom] = if dense {
+            &[COST_DENSE, COST_NORMAL, COST_DENSE_TALL]
+        } else {
+            &[COST_NORMAL]
+        };
+        let inks = [
+            CostInk::White(if dimmed { 152 } else { 214 }),
+            CostInk::DiscountedGreen { dimmed },
+            CostInk::WarmTint,
+        ];
+        for ink in inks {
+            for &geom in geoms {
+                if let Some(n) = cost_pass(pixels, x, y, false, geom, ink, -5..=4) {
+                    return Some(n);
+                }
+            }
+        }
+        None
     })
 }
 
@@ -305,34 +344,15 @@ fn cost_pass(
     x: i32,
     y: i32,
     large: bool,
-    dense: bool,
+    geom: CostGeom,
     ink: CostInk,
     dy_range: std::ops::RangeInclusive<i32>,
 ) -> Option<u8> {
     // The hand is a fan: each cost digit is tilted with its card.
     let tilt = if large { 0 } else { x - 640 };
-    let (w, h) = if large {
-        (16, 20)
-    } else if dense {
-        (7, 9)
-    } else {
-        (8, 10)
-    };
-    let center_x = x - if large {
-        40
-    } else if dense {
-        19
-    } else {
-        21
-    } + tilt / 240;
-    let center_y =
-        y - if large {
-            24
-        } else if dense {
-            11
-        } else {
-            12
-        } - tilt / 150;
+    let (w, h) = (geom.w, geom.h);
+    let center_x = x - geom.ox + tilt / 240;
+    let center_y = y - geom.oy - tilt / 150;
     let mut counts = [0_u8; 10];
     for dy in dy_range {
         for dx in -2..=2 {
