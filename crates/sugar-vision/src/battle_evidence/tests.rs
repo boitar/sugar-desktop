@@ -768,4 +768,37 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let cassius_pwr = cassius_hand[1].expect("warm-halo emerald Power card");
     assert_eq!(cassius_pwr.kind, sugar_core::combat::CardKind::Power);
     assert_eq!(cassius_pwr.cost, Some(1));
+
+    // White-foil-sheen pale rose-pink Attack badge (e.g. 骰子詭計 ~RGB(174,120,151))
+    // and white-sheen emerald Power badge (~RGB(115,149,150)) in a 9-card hand:
+    // slot 1 expected x=377, y=570; slot 2 expected x=455, y=563.
+    let mut sheen_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut sheen_raw, 376..=388, 568..=577, [115, 149, 150]);
+    paint_rect(&mut sheen_raw, 380..=384, 570..=574, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 357..=362, 554..=556, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 360..=362, 554..=572, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 362..=402, 592..=640, [145, 95, 65]);
+    paint_rect(&mut sheen_raw, 372..=392, 600..=630, [235, 215, 175]);
+
+    paint_rect(&mut sheen_raw, 452..=464, 561..=570, [174, 120, 151]);
+    paint_rect(&mut sheen_raw, 456..=460, 563..=567, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 433..=445, 547..=549, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 442..=445, 549..=555, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 433..=445, 554..=556, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 433..=436, 556..=562, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 433..=445, 561..=563, [255, 255, 255]);
+    paint_rect(&mut sheen_raw, 438..=478, 585..=635, [90, 45, 70]);
+    paint_rect(&mut sheen_raw, 448..=468, 595..=625, [225, 190, 210]);
+    let sheen_hand = super::cards::hand(
+        RgbaFrame::new(sheen_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        9,
+    );
+    let sheen_pwr = sheen_hand[1].expect("white-sheen emerald Power card");
+    assert_eq!(sheen_pwr.kind, sugar_core::combat::CardKind::Power);
+    assert_eq!(sheen_pwr.cost, Some(1));
+    let sheen_atk = sheen_hand[2].expect("white-sheen rose-pink Attack card");
+    assert_eq!(sheen_atk.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(sheen_atk.cost, Some(2));
 }

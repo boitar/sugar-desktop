@@ -32,25 +32,25 @@ fn backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
 
 fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
     backing([r, g, b]).or_else(|| {
-        // Golden/prism/pastel/cyan-foil shifts an Attack square into coral-orange
-        // (~RGB(250, 144, 75)) or rose-pink (~RGB(187, 103, 145) under cyan foil)
+        // Golden/prism/pastel/cyan-foil sheen shifts an Attack square into coral-orange
+        // (~RGB(250, 144, 75)) or pale rose-pink (~RGB(174, 120, 151) / (204, 154, 182))
         // while staying clearly red-dominant (disjoint from Skill/Breakdown where b > r,
-        // Power where g > r, and Status where |r - g| <= 10).
+        // Power where g >= r + 24, and Status where |r - g| <= 10).
         let attack_glow = (162..=255).contains(&r)
-            && (54..=160).contains(&g)
-            && (45..=165).contains(&b)
-            && r >= g + 65
-            && r >= b + 30;
+            && (54..=165).contains(&g)
+            && (45..=185).contains(&b)
+            && r >= g + 48
+            && r >= b + 16;
         if attack_glow {
             return Some(CardKind::Attack);
         }
-        // Golden playable halo or lit emerald-teal Power (強化) badge shifts
-        // green/blue upward while keeping g >= r + 42 and b <= g + 16 (disjoint
-        // from Skill where b >= g + 20 and Status where |r - g| <= 10).
-        let power_glow = (25..=138).contains(&r)
-            && (115..=218).contains(&g)
+        // Golden playable halo or white-sheen emerald-teal Power (強化) badge shifts
+        // green/blue upward (~RGB(115, 149, 150)) while keeping g >= r + 24 and
+        // b <= g + 16 (disjoint from Skill where b >= g + 20 and Status where |r - g| <= 10).
+        let power_glow = (25..=145).contains(&r)
+            && (115..=220).contains(&g)
             && (68..=215).contains(&b)
-            && g >= r + 42
+            && g >= r + 24
             && b <= g + 16;
         if power_glow {
             return Some(CardKind::Power);
