@@ -548,4 +548,25 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let coral = coral_hand[2].expect("lowered salmon-coral 2-cost Attack card");
     assert_eq!(coral.kind, CardKind::Attack);
     assert_eq!(coral.cost, Some(2));
+
+    // Lowered debuffed/taxed rose-red 2-cost normal Attack card (~RGB(141, 73, 83))
+    // in a 3-card hand (slot 1 expected x=611, y=555+69=624).
+    let mut taxed_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut taxed_raw, 604..=616, 619..=631, [154, 37, 52]);
+    paint_rect(&mut taxed_raw, 608..=612, 622..=628, [252, 250, 250]);
+    const TAX_RED: [u8; 3] = [141, 73, 83];
+    paint_rect(&mut taxed_raw, 581..=595, 605..=607, TAX_RED);
+    paint_rect(&mut taxed_raw, 592..=595, 607..=613, TAX_RED);
+    paint_rect(&mut taxed_raw, 581..=595, 613..=615, TAX_RED);
+    paint_rect(&mut taxed_raw, 581..=584, 615..=621, TAX_RED);
+    paint_rect(&mut taxed_raw, 581..=595, 621..=624, TAX_RED);
+    paint_rect(&mut taxed_raw, 588..=628, 640..=688, [60, 45, 85]);
+    paint_rect(&mut taxed_raw, 598..=618, 648..=678, [180, 165, 200]);
+    let taxed_hand = super::cards::hand(
+        RgbaFrame::new(taxed_raw).unwrap().view(Rotation::Normal, None),
+        3,
+    );
+    let taxed = taxed_hand[1].expect("lowered cost-increased rose-red 2-cost Attack card");
+    assert_eq!(taxed.kind, CardKind::Attack);
+    assert_eq!(taxed.cost, Some(2));
 }

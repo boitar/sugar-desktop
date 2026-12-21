@@ -32,13 +32,14 @@ fn backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
 
 fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
     backing([r, g, b]).or_else(|| {
-        // Golden/prism foil shifts an Attack square into fiery coral-orange
-        // (~RGB(220..255, 108..155, 65..95)) with r > 226 and g > 106.
-        let attack_glow = (175..=255).contains(&r)
+        // Golden/prism/pastel foil shifts an Attack square into coral-orange
+        // (~RGB(250, 144, 75)) or rose-tint (~RGB(174, 96, 106)) while staying
+        // clearly red-dominant (disjoint from Skill, Power, Status, Breakdown).
+        let attack_glow = (162..=255).contains(&r)
             && (65..=160).contains(&g)
-            && (45..=115).contains(&b)
-            && r >= g + 80
-            && r >= b + 110;
+            && (45..=135).contains(&b)
+            && r >= g + 68
+            && r >= b + 62;
         if attack_glow {
             return Some(CardKind::Attack);
         }
@@ -243,7 +244,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
-    WarmTint,
+    IncreasedRed,
 }
 
 impl CostInk {
@@ -259,10 +260,13 @@ impl CostInk {
             Self::DiscountedGreen { dimmed: true } => {
                 r >= 135 && g >= 180 && b >= 90 && g >= b + 25
             }
-            // Prism/gold-foil and cost-increased cards tint lowered cost digits
-            // amber-gold (~RGB(235, 175, 110)) or salmon-coral (~RGB(190, 107, 95)),
-            // dropping blue below White(152).
-            Self::WarmTint => r >= 170 && g >= 95 && b <= 145 && r >= g + 35 && r >= b + 65,
+            // Cost-increased (debuffed/taxed) numerals render in dimmed rose-red
+            // (~RGB(141, 73, 83)), and over prism/gold/pastel foil shift across
+            // rose (~RGB(176, 121, 118)), salmon-coral (~RGB(190, 107, 95)), and
+            // amber-gold (~RGB(235, 175, 110)).
+            Self::IncreasedRed => {
+                r >= 132 && g >= 50 && b <= 145 && r >= g + 35 && r >= b + 42
+            }
         }
     }
 }
@@ -286,6 +290,12 @@ const COST_NORMAL: CostGeom = CostGeom {
     h: 10,
     ox: 21,
     oy: 12,
+};
+const COST_WIDE: CostGeom = CostGeom {
+    w: 9,
+    h: 11,
+    ox: 22,
+    oy: 10,
 };
 const COST_DENSE: CostGeom = CostGeom {
     w: 7,
@@ -315,18 +325,18 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         // Global zh-TW / 1080p->720p dense cards shift cost digits up ~3 px,
         // unplayable lowered cards dim white cost numerals to ~170, 6-card
         // hands can render either full-width (8x10) or tall-narrow (7x10)
-        // numerals, discounted costs render in bright lime-green, and
-        // prism/gold-foil or cost-increased cards tint lowered digits
-        // amber-gold or salmon-coral.
+        // numerals, sparse (<=4 card) hands render wider (9x11) numerals,
+        // discounted costs render in bright lime-green, and cost-increased or
+        // prism-foil cards tint lowered digits rose-red/coral/amber-gold.
         let geoms: &[CostGeom] = if dense {
             &[COST_DENSE, COST_NORMAL, COST_DENSE_TALL]
         } else {
-            &[COST_NORMAL]
+            &[COST_NORMAL, COST_WIDE]
         };
         let inks = [
             CostInk::White(if dimmed { 152 } else { 214 }),
             CostInk::DiscountedGreen { dimmed },
-            CostInk::WarmTint,
+            CostInk::IncreasedRed,
         ];
         for ink in inks {
             for &geom in geoms {
