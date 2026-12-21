@@ -1041,6 +1041,15 @@ fn lv80_variables_advances_to_formation_and_long_resume_preserves_manual_entry()
         step(&mut detached, 400, PageId::Unknown, extreme),
         EngineStep::HoldForUser(PauseReason::BattleTakeover)
     );
+    // After the player manually confirms ExtremeConfirm and enters Event, resuming
+    // transitions cleanly into InProgress instead of rejecting with "未从出击入口进入".
+    detached.control(1_000, EngineEvent::Resume);
+    step(&mut detached, 1_300, PageId::Event, SortieEvidence::default());
+    let after_manual_extreme = step(&mut detached, 1_600, PageId::Event, SortieEvidence::default());
+    assert!(
+        !matches!(after_manual_extreme, EngineStep::HoldForUser(_)),
+        "{after_manual_extreme:?}"
+    );
 
     let mut authorized = fixture(1);
     authorized.config.combat.accept_entry_cost = false;

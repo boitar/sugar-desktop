@@ -468,6 +468,15 @@ impl SortieState {
             ),
             ExtremeConfirm => {
                 if !matches!(self.run, Run::Entering | Run::ManualEntry) {
+                    // ExtremeConfirm is an unambiguous Sortie-only launch confirmation
+                    // screen. Still pause for manual confirmation when reached from
+                    // Detached (e.g. empty TW Formation where the player selected a
+                    // starter and pressed Enter before resuming), but record ManualEntry
+                    // so resuming once inside the sortie transitions into InProgress.
+                    if view.button.is_some() {
+                        self.run = Run::ManualEntry;
+                        self.entry_spent = true;
+                    }
                     return self.takeover("请先确认编队和入场费用后再继续");
                 }
                 (
