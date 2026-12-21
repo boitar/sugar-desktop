@@ -1001,4 +1001,36 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let lit_halo = lit_halo_hand[2].expect("raised lit cost-increased 2 inside bright peach halo");
     assert_eq!(lit_halo.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(lit_halo.cost, Some(2));
+
+    // Neutral-green Power badge (~RGB(131, 177, 127) e.g. 凱爾肯的使徒) at slot 5 and
+    // lit cost-increased `1` whose upper stem starts at peach-orange (~RGB(255, 144, 118)
+    // e.g. 飄散的火花) at slot 1 in an 8-card hand (stride 92).
+    let mut eight_raw = vec![0; FRAME_BYTES];
+    // Slot 5 expected x=749, y=562
+    paint_rect(&mut eight_raw, 744..=755, 556..=566, [131, 177, 127]);
+    paint_rect(&mut eight_raw, 748..=751, 559..=563, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 725..=737, 543..=545, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 725..=737, 557..=559, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 725..=727, 545..=557, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 735..=737, 545..=557, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 730..=768, 582..=630, [95, 75, 115]);
+    paint_rect(&mut eight_raw, 740..=758, 592..=620, [225, 200, 235]);
+    // Slot 1 expected x=381, y=569 (Skill badge + peach-to-cream lit `1`)
+    paint_rect(&mut eight_raw, 376..=387, 563..=573, [45, 115, 210]);
+    paint_rect(&mut eight_raw, 380..=383, 566..=570, [255, 255, 255]);
+    paint_rect(&mut eight_raw, 360..=366, 553..=555, [255, 148, 118]);
+    paint_rect(&mut eight_raw, 364..=366, 555..=561, [255, 168, 130]);
+    paint_rect(&mut eight_raw, 364..=366, 561..=570, [255, 215, 160]);
+    paint_rect(&mut eight_raw, 362..=400, 588..=636, [60, 95, 155]);
+    paint_rect(&mut eight_raw, 372..=390, 598..=626, [195, 220, 245]);
+    let eight_hand = super::cards::hand(
+        RgbaFrame::new(eight_raw).unwrap().view(Rotation::Normal, None),
+        8,
+    );
+    let pwr5 = eight_hand[5].expect("neutral-green 0-cost Power card (凱爾肯的使徒)");
+    assert_eq!(pwr5.kind, sugar_core::combat::CardKind::Power);
+    assert_eq!(pwr5.cost, Some(0));
+    let skl1 = eight_hand[1].expect("lit peach-orange 1-cost Skill card (飄散的火花)");
+    assert_eq!(skl1.kind, sugar_core::combat::CardKind::Skill);
+    assert_eq!(skl1.cost, Some(1));
 }

@@ -45,14 +45,14 @@ fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
             return Some(CardKind::Attack);
         }
         // Golden playable halo or white-sheen emerald-teal Power (強化) badge shifts
-        // green/blue upward (~RGB(115, 149, 150)) while keeping g >= r + 24,
-        // b >= r + 15 (cool emerald-teal, disjoint from yellow-lime discounted `0`-cost
-        // halos ~RGB(120, 220, 82) where r > b), and b <= g + 16 (disjoint from Skill).
+        // green/blue upward (~RGB(115, 149, 150) or ~RGB(131, 177, 127) on 凱爾肯的使徒)
+        // while keeping g >= r + 24, b + 12 >= r (disjoint from yellow-lime discounted
+        // `0`-cost halos ~RGB(120, 220, 82) where r - b >= 35), and b <= g + 16.
         let power_glow = (25..=145).contains(&r)
             && (115..=220).contains(&g)
             && (68..=215).contains(&b)
             && g >= r + 24
-            && b >= r + 15
+            && b + 12 >= r
             && b <= g + 16;
         if power_glow {
             return Some(CardKind::Power);
@@ -301,7 +301,7 @@ impl CostInk {
                 r >= 245 && g >= 183 && b >= 125 && r >= b + 48 && g >= b + 46
             }
             Self::IncreasedRed { dimmed: false } => {
-                r >= 240 && g >= 162 && b >= 118 && r >= b + 45
+                r >= 240 && g >= 140 && b >= 112 && r >= b + 45
             }
             // Lowered coral/amber foil numerals over bright red-magenta foil art
             // (~RGB(255, 136, 115) strokes vs ~RGB(230, 114, 121) gaps where g <= b).
@@ -378,7 +378,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
     } else {
         COST_NORMAL
     };
-    cost_pass(pixels, x, y, large, primary, CostInk::White(214), -2..=2).or_else(|| {
+    cost_pass(pixels, x, y, large, primary, CostInk::White(214), -2..=2, -2..=2).or_else(|| {
         if large {
             return None;
         }
@@ -411,7 +411,7 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         };
         for &ink in inks {
             for &geom in geoms {
-                if let Some(n) = cost_pass(pixels, x, y, false, geom, ink, -5..=4) {
+                if let Some(n) = cost_pass(pixels, x, y, false, geom, ink, -3..=3, -5..=4) {
                     return Some(n);
                 }
             }
@@ -427,6 +427,7 @@ fn cost_pass(
     large: bool,
     geom: CostGeom,
     ink: CostInk,
+    dx_range: std::ops::RangeInclusive<i32>,
     dy_range: std::ops::RangeInclusive<i32>,
 ) -> Option<u8> {
     // The hand is a fan: each cost digit is tilted with its card.
@@ -436,7 +437,7 @@ fn cost_pass(
     let center_y = y - geom.oy - tilt / 150;
     let mut counts = [0_u8; 10];
     for dy in dy_range {
-        for dx in -2..=2 {
+        for dx in dx_range.clone() {
             let read = |u: i32, v: i32| {
                 let px = center_x + dx + (u * w - v * h * tilt / 3000) / 10;
                 let py = center_y + dy + (v * h + u * w * tilt / 3000) / 10;
