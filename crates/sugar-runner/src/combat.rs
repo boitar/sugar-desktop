@@ -32,6 +32,9 @@ impl crate::RunConfiguration {
             independent.routes.shop.enabled = true;
             independent.recipient.enabled = true;
             independent.equipment.enabled = true;
+            independent.equipment.supplemental =
+                config.is_sortie() || self.rules.equipment.supplemental;
+            independent.equipment.allow_mythic_supplemental = config.is_sortie();
             self.rules = independent;
             self.goals = GoalLedger::new(GoalConfig {
                 actor: GoalActor::Top,
@@ -183,5 +186,64 @@ impl BattleReport {
                 })
                 .collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sugar_core::{
+        EngineConfig, EventQuotas, GoalActor, GoalConfig, GoalLedger, GoalSection,
+        combat::{CombatConfig, Strategy, TaskMode},
+        round::RoundConfig,
+    };
+    use sugar_vision::Config;
+
+    use crate::RunConfiguration;
+
+    fn sample_config() -> RunConfiguration {
+        RunConfiguration {
+            engine: EngineConfig::default(),
+            rules: RoundConfig::default(),
+            goals: GoalLedger::new(GoalConfig {
+                actor: GoalActor::Top,
+                section: GoalSection::FullFlow,
+                opening_chapter: false,
+                linked_s3: false,
+                targets: Vec::new(),
+                quotas: EventQuotas::default(),
+            }),
+            vision: Config::default(),
+        }
+    }
+
+    #[test]
+    fn sortie_enables_supplemental_and_mythic_equipment_wear() {
+        let mut cfg = sample_config();
+        assert!(!cfg.rules.equipment.supplemental);
+        assert!(!cfg.rules.equipment.allow_mythic_supplemental);
+        cfg.set_combat(CombatConfig {
+            mode: TaskMode::Sortie,
+            strategy: Strategy::Yuki,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.rules.equipment.enabled);
+        assert!(cfg.rules.equipment.supplemental);
+        assert!(cfg.rules.equipment.allow_mythic_supplemental);
+    }
+
+    #[test]
+    fn current_preserves_supplemental_and_keeps_mythic_off() {
+        let mut cfg = sample_config();
+        cfg.rules.equipment.supplemental = true;
+        cfg.set_combat(CombatConfig {
+            mode: TaskMode::Current,
+            strategy: Strategy::Yuki,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(cfg.rules.equipment.enabled);
+        assert!(cfg.rules.equipment.supplemental);
+        assert!(!cfg.rules.equipment.allow_mythic_supplemental);
     }
 }
