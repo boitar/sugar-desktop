@@ -1494,6 +1494,22 @@ fn zero_cost_full_hand_play_that_replenishes_same_card_advances_on_slot_and_tena
     wait(frame(&mut r, 1500, &after));
     wait(frame(&mut r, 1650, &after));
     action(frame(&mut r, 1800, &after), BattlePlay);
+
+    // Direct battlefield progress (enemy HP/tenacity drop) also advances when an
+    // unrelated passive token slot (e.g. Roswita's 劍穗) flashes unread (`None`).
+    let mut r2 = run(config(Strategy::Yuki));
+    let mut o2 = board(Some(false));
+    o2.common.battle.combat.enemy_vitals[1].hp_percent = Some(80);
+    let play2 = action(warm(&mut r2, &o2), BattlePlay);
+    r2.control(310, EngineEvent::Delivery(play2.attempt, Sent));
+    let mut flashing = o2.clone();
+    flashing.common.battle.combat.enemy_vitals[1].hp_percent = Some(62);
+    flashing.common.battle.combat.hand[2] = None;
+    wait(frame(&mut r2, 1500, &flashing));
+    wait(frame(&mut r2, 1650, &flashing));
+    let settled = board(Some(false));
+    wait(frame(&mut r2, 1800, &settled));
+    action(frame(&mut r2, 1950, &settled), BattlePlay);
 }
 
 #[test]

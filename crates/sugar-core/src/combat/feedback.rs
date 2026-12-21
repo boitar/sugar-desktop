@@ -336,12 +336,15 @@ impl Pending {
                         .is_some_and(|(before, after)| after > before);
                     let spent_card = selected_copy_left(old, new, slot);
                     if is < was && !spent_card {
-                        if self.report == Some(DeliveryReport::Sent)
-                            && elapsed >= 1_100
-                            && selected_kind_cost_left(old, new, slot)
-                            && (paid || field_progressed(old, new))
-                        {
-                            return Verified;
+                        if self.report == Some(DeliveryReport::Sent) && elapsed >= 1_100 {
+                            if selected_kind_cost_left(old, new, slot)
+                                && (paid || field_progressed(old, new))
+                            {
+                                return Verified;
+                            }
+                            if field_progressed(old, new) {
+                                return AdvancedWithoutReceipt;
+                            }
                         }
                         if elapsed < INPUT_RESULT_MS {
                             return VerifyShorterHand;
@@ -350,16 +353,18 @@ impl Pending {
                     let slot_replaced = old.hand[slot]
                         .zip(new.hand[slot])
                         .is_some_and(|(a, b)| a.kind != b.kind || a.cost != b.cost);
-                    if is >= was
-                        && elapsed >= 1_100
-                        && new.hand.iter().take(is.into()).all(Option::is_some)
-                        && ((spent_card && !paid && !ap_gained)
-                            || (self.report == Some(DeliveryReport::Sent)
-                                && (field_progressed(old, new)
-                                    || slot_replaced
-                                    || ((paid || ap_gained) && !same_hand(old, new)))))
-                    {
-                        return AdvancedWithoutReceipt;
+                    if is >= was && elapsed >= 1_100 {
+                        if self.report == Some(DeliveryReport::Sent) && field_progressed(old, new) {
+                            return AdvancedWithoutReceipt;
+                        }
+                        if new.hand.iter().take(is.into()).all(Option::is_some)
+                            && ((spent_card && !paid && !ap_gained)
+                                || (self.report == Some(DeliveryReport::Sent)
+                                    && (slot_replaced
+                                        || ((paid || ap_gained) && !same_hand(old, new)))))
+                        {
+                            return AdvancedWithoutReceipt;
+                        }
                     }
                     spent_card && (is < was || paid || ap_gained)
                 } else {
