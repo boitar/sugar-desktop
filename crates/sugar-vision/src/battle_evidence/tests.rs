@@ -1056,4 +1056,21 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let cyan_rose = cyan_rose_hand[5].expect("lowered cyan-tinted rose 3-cost Attack (片鱗：暗)");
     assert_eq!(cyan_rose.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(cyan_rose.cost, Some(3));
+
+    // Lowered Curse (`詛咒`, e.g. 苦行 at slot 2 of a 5-card hand, expected (611, 627)):
+    // dark violet `(87, 33, 155)` badge whose thin white skull glyph blends down to
+    // ~RGB(165, 137, 201) (only 6 pixels >= 173, 16 pixels >= 130).
+    let mut curse_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut curse_raw, 602..=612, 625..=635, [87, 33, 155]);
+    paint_rect(&mut curse_raw, 605..=609, 628..=631, [165, 137, 201]);
+    paint_rect(&mut curse_raw, 607..=608, 630..=631, [252, 250, 254]);
+    paint_rect(&mut curse_raw, 592..=628, 648..=688, [65, 55, 75]);
+    paint_rect(&mut curse_raw, 600..=620, 656..=680, [185, 175, 195]);
+    let curse_hand = super::cards::hand(
+        RgbaFrame::new(curse_raw).unwrap().view(Rotation::Normal, None),
+        5,
+    );
+    let curse = curse_hand[2].expect("lowered dimmed-skull Curse card (苦行)");
+    assert_eq!(curse.kind, sugar_core::combat::CardKind::Status);
+    assert_eq!(curse.cost, None);
 }

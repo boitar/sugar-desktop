@@ -94,7 +94,11 @@ fn breakdown_card(
     dense: bool,
     lowered: bool,
 ) -> Option<CombatCard> {
-    let (anchor_x, anchor_y, _) = badge_with(pixels, x, y, false, breakdown_backing, 8)?;
+    // Lowered/dimmed Curse (`詛咒`, e.g. 苦行) badges blend their thin white skull
+    // glyph with the dark violet `(87, 33, 155)` backing down to ~RGB(162, 133, 200),
+    // still ~100 units above the backing's green channel (`33`).
+    let min_light = if lowered { 130 } else { 173 };
+    let (anchor_x, anchor_y, _) = badge_with(pixels, x, y, false, breakdown_backing, 8, min_light)?;
     // Raised Mental Breakdown recovery cards (e.g. 自暴自棄 +0/5 崩潰) are playable
     // to cure Mental Breakdown (+33% max HP & deck unlock); they display a +X/5
     // progress counter instead of an AP numeral (0 AP) unless a cost digit is shown.
@@ -161,7 +165,7 @@ fn status_card(
     dense: bool,
     dimmed: bool,
 ) -> Option<CombatCard> {
-    let (anchor_x, anchor_y, kind) = badge_with(pixels, x, y, false, status_backing, 8)?;
+    let (anchor_x, anchor_y, kind) = badge_with(pixels, x, y, false, status_backing, 8, 173)?;
     let num_cost = cost(pixels, anchor_x, anchor_y, false, dense, dimmed);
     if num_cost.is_none() && !unplayable_prohibition_icon(pixels, anchor_x, anchor_y, dense) {
         return None;
@@ -180,9 +184,9 @@ fn badge(
     expected_y: i32,
     large: bool,
 ) -> Option<(i32, i32, CardKind)> {
-    badge_with(pixels, expected_x, expected_y, large, backing, 7).or_else(|| {
+    badge_with(pixels, expected_x, expected_y, large, backing, 7, 173).or_else(|| {
         (!large)
-            .then(|| badge_with(pixels, expected_x, expected_y, false, backing_glow, 9))
+            .then(|| badge_with(pixels, expected_x, expected_y, false, backing_glow, 9, 173))
             .flatten()
     })
 }
@@ -194,6 +198,7 @@ fn badge_with(
     large: bool,
     classify: fn([i32; 3]) -> Option<CardKind>,
     min_border: usize,
+    min_light: i32,
 ) -> Option<(i32, i32, CardKind)> {
     let (rx, ry, scale) = if large { (3, 3, 2) } else { (12, 12, 1) };
     let mut best = None;
@@ -235,7 +240,7 @@ fn badge_with(
             for dy in -4..=4 {
                 for dx in -4..=4 {
                     let [r, g, b] = at(dx, dy);
-                    if r.min(g).min(b) >= 173 {
+                    if r.min(g).min(b) >= min_light {
                         light += 1;
                     }
                 }
