@@ -316,10 +316,11 @@ impl CostInk {
             Self::IncreasedRed { dimmed: true } => {
                 r >= 132 && g >= 50 && b <= 145 && r >= g + 45 && r >= b + 48
             }
-            // Fallback for lowered prism-rose foil numerals (e.g. 承諾VOW ~RGB(178, 132, 158)
-            // over violet frames where b > r) when the stricter red/amber pass returns None.
+            // Fallback for lowered prism-rose / cyan-glow tinted rose numerals (e.g.
+            // 承諾VOW ~RGB(178, 132, 158) over violet frames where b > r + 50, or
+            // 片鱗：暗 ~RGB(210, 170, 205) over cyan glow where r < g) when stricter passes fail.
             Self::IncreasedRoseFoil => {
-                r >= 160 && g >= 92 && b <= 175 && r >= g + 40 && r >= b + 14
+                r >= 160 && g >= 92 && r >= g + 34 && r + 8 >= b
             }
         }
     }

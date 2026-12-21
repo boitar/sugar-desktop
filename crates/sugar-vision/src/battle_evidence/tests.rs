@@ -1033,4 +1033,27 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let skl1 = eight_hand[1].expect("lit peach-orange 1-cost Skill card (飄散的火花)");
     assert_eq!(skl1.kind, sugar_core::combat::CardKind::Skill);
     assert_eq!(skl1.cost, Some(1));
+
+    // Lowered cyan-glow-tinted pastel rose `3` (~RGB(205, 160, 195) over cyan glow
+    // ~RGB(100, 160, 240), e.g. 片鱗：暗 at slot 5 of 6-card hand expected (911, 647)).
+    let mut cyan_rose_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut cyan_rose_raw, 878..=904, 620..=642, [100, 160, 240]);
+    paint_rect(&mut cyan_rose_raw, 907..=917, 637..=647, [175, 65, 85]);
+    paint_rect(&mut cyan_rose_raw, 910..=914, 640..=644, [245, 220, 230]);
+    const CYAN_ROSE: [u8; 3] = [205, 160, 195];
+    paint_rect(&mut cyan_rose_raw, 888..=900, 622..=624, CYAN_ROSE);
+    paint_rect(&mut cyan_rose_raw, 898..=900, 624..=638, CYAN_ROSE);
+    paint_rect(&mut cyan_rose_raw, 891..=899, 628..=630, CYAN_ROSE);
+    paint_rect(&mut cyan_rose_raw, 888..=900, 636..=638, CYAN_ROSE);
+    paint_rect(&mut cyan_rose_raw, 892..=930, 655..=690, [55, 50, 60]);
+    paint_rect(&mut cyan_rose_raw, 902..=920, 662..=684, [215, 200, 195]);
+    let cyan_rose_hand = super::cards::hand(
+        RgbaFrame::new(cyan_rose_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        6,
+    );
+    let cyan_rose = cyan_rose_hand[5].expect("lowered cyan-tinted rose 3-cost Attack (片鱗：暗)");
+    assert_eq!(cyan_rose.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(cyan_rose.cost, Some(3));
 }
