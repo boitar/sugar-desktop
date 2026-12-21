@@ -504,4 +504,27 @@ fn glowing_power_discounted_green_zero_and_breakdown_status_cards_are_detected()
     let curse = curse_hand[1].expect("lowered dark-purple Curse Status card");
     assert_eq!(curse.kind, CardKind::Status);
     assert_eq!(curse.cost, None);
+
+    // Lowered prism/gold-foil 2-cost Attack card: fiery coral-orange badge
+    // (~RGB(250, 144, 75)) + amber-gold cost digit `2` (~RGB(235, 175, 110)).
+    let mut foil_raw = vec![0; FRAME_BYTES];
+    // 6-card hand slot 2 expected x=551, y=558 + 69 = 627
+    paint_rect(&mut foil_raw, 545..=557, 621..=633, [248, 142, 76]);
+    paint_rect(&mut foil_raw, 549..=553, 624..=630, [252, 248, 232]);
+    // Amber-gold `2` centered near (532, 616)
+    const AMBER: [u8; 3] = [235, 175, 110];
+    paint_rect(&mut foil_raw, 526..=538, 608..=610, AMBER);
+    paint_rect(&mut foil_raw, 535..=538, 610..=615, AMBER);
+    paint_rect(&mut foil_raw, 526..=538, 615..=617, AMBER);
+    paint_rect(&mut foil_raw, 526..=529, 617..=623, AMBER);
+    paint_rect(&mut foil_raw, 526..=538, 622..=624, AMBER);
+    paint_rect(&mut foil_raw, 531..=571, 642..=688, [120, 130, 80]);
+    paint_rect(&mut foil_raw, 541..=561, 650..=678, [220, 210, 170]);
+    let foil_hand = super::cards::hand(
+        RgbaFrame::new(foil_raw).unwrap().view(Rotation::Normal, None),
+        6,
+    );
+    let foil = foil_hand[2].expect("lowered prism/gold-foil 2-cost Attack card");
+    assert_eq!(foil.kind, CardKind::Attack);
+    assert_eq!(foil.cost, Some(2));
 }

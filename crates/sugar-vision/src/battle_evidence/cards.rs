@@ -32,6 +32,16 @@ fn backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
 
 fn backing_glow([r, g, b]: [i32; 3]) -> Option<CardKind> {
     backing([r, g, b]).or_else(|| {
+        // Golden/prism foil shifts an Attack square into fiery coral-orange
+        // (~RGB(220..255, 108..155, 65..95)) with r > 226 and g > 106.
+        let attack_glow = (175..=255).contains(&r)
+            && (65..=160).contains(&g)
+            && (45..=115).contains(&b)
+            && r >= g + 80
+            && r >= b + 110;
+        if attack_glow {
+            return Some(CardKind::Attack);
+        }
         // Golden playable halo over a green Power badge brightens green into
         // g=135..=215 while staying clearly green-dominant (disjoint from Skill/teal).
         let power_glow = (25..=98).contains(&r)
@@ -233,6 +243,7 @@ fn badge_with(
 enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
+    GoldFoil,
 }
 
 impl CostInk {
@@ -248,6 +259,9 @@ impl CostInk {
             Self::DiscountedGreen { dimmed: true } => {
                 r >= 135 && g >= 180 && b >= 90 && g >= b + 25
             }
+            // Prism/gold-foil cards tint cost numerals warm amber-gold
+            // (~RGB(185..255, 115..210, 85..140)), dropping blue below White(152).
+            Self::GoldFoil => r >= 185 && g >= 115 && b <= 145 && r >= g + 35 && g >= b + 20,
         }
     }
 }
@@ -259,10 +273,12 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         }
         // Global zh-TW / 1080p->720p dense cards shift cost digits up ~3 px,
         // unplayable lowered cards dim white cost numerals to ~170, 6-card
-        // hands can still render full-width (8x10) hollow `0` numerals, and
-        // discounted costs render in bright lime-green.
+        // hands can still render full-width (8x10) hollow `0` numerals,
+        // discounted costs render in bright lime-green, and prism/gold-foil
+        // cards tint lowered cost digits amber-gold.
         let white = CostInk::White(if dimmed { 152 } else { 214 });
         let green = CostInk::DiscountedGreen { dimmed };
+        let gold = CostInk::GoldFoil;
         cost_pass(pixels, x, y, false, dense, white, -5..=4)
             .or_else(|| {
                 dense
@@ -273,6 +289,12 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
             .or_else(|| {
                 dense
                     .then(|| cost_pass(pixels, x, y, false, false, green, -5..=4))
+                    .flatten()
+            })
+            .or_else(|| cost_pass(pixels, x, y, false, dense, gold, -5..=4))
+            .or_else(|| {
+                dense
+                    .then(|| cost_pass(pixels, x, y, false, false, gold, -5..=4))
                     .flatten()
             })
     })
