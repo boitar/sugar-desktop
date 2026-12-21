@@ -122,7 +122,10 @@ fn breakdown_card(
 fn status_backing([r, g, b]: [i32; 3]) -> Option<CardKind> {
     let lo = r.min(g).min(b);
     let hi = r.max(g).max(b);
-    ((50..=105).contains(&lo)
+    // Allow anti-aliased outer edge pixels (~RGB(42, 40, 42)) on slightly rotated
+    // lowered Status (`狀態異常`, e.g. 出血) badges while keeping strict dark-gray
+    // neutrality and staying well above the dark card background (`lo <= 25`).
+    ((40..=105).contains(&lo)
         && hi <= 118
         && (r - g).abs() <= 10
         && b >= g - 6

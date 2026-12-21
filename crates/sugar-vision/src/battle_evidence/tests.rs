@@ -1073,4 +1073,24 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let curse = curse_hand[2].expect("lowered dimmed-skull Curse card (苦行)");
     assert_eq!(curse.kind, sugar_core::combat::CardKind::Status);
     assert_eq!(curse.cost, None);
+
+    // Lowered anti-aliased Status (`狀態異常`, e.g. 出血 at slot 2 of a 6-card hand,
+    // expected (551, 627)): solid `(68, 68, 68)` square whose right/top subpixel edge
+    // blends to `(44, 42, 44)` and carries dimmed cost `1`.
+    let mut bleed_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut bleed_raw, 544..=553, 622..=631, [68, 68, 68]);
+    paint_rect(&mut bleed_raw, 544..=554, 621..=621, [44, 42, 44]);
+    paint_rect(&mut bleed_raw, 554..=554, 622..=631, [44, 42, 44]);
+    paint_rect(&mut bleed_raw, 547..=551, 624..=628, [245, 245, 245]);
+    paint_rect(&mut bleed_raw, 526..=531, 608..=610, [185, 185, 185]);
+    paint_rect(&mut bleed_raw, 529..=531, 610..=624, [185, 185, 185]);
+    paint_rect(&mut bleed_raw, 532..=568, 648..=688, [65, 25, 35]);
+    paint_rect(&mut bleed_raw, 542..=560, 656..=680, [190, 55, 65]);
+    let bleed_hand = super::cards::hand(
+        RgbaFrame::new(bleed_raw).unwrap().view(Rotation::Normal, None),
+        6,
+    );
+    let bleed = bleed_hand[2].expect("lowered anti-aliased 1-cost Status card (出血)");
+    assert_eq!(bleed.kind, sugar_core::combat::CardKind::Status);
+    assert_eq!(bleed.cost, Some(1));
 }
