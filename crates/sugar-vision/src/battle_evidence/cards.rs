@@ -265,6 +265,7 @@ enum CostInk {
     White(i32),
     DiscountedGreen { dimmed: bool },
     IncreasedRed { dimmed: bool },
+    IncreasedRoseFoil,
 }
 
 impl CostInk {
@@ -286,12 +287,16 @@ impl CostInk {
                 r >= 240 && g >= 162 && b >= 118 && r >= b + 45
             }
             // Lowered/dimmed cost-increased numerals render in rose-red
-            // (~RGB(141, 73, 83)), and over prism/gold/pastel foil shift across
-            // rose-pink (~RGB(178, 132, 158)), salmon-coral (~RGB(190, 107, 95)),
-            // and amber-gold (~RGB(235, 175, 110)) while staying red-dominant
-            // (disjoint from violet/blue card frames where b >= r).
+            // (~RGB(141, 73, 83)), salmon-coral (~RGB(190, 107, 95)), or
+            // amber-gold (~RGB(235, 175, 110)). Keep strict r-g >= 45 & r-b >= 48
+            // so warm tan/pink foil art behind amber numerals never fills hollow gaps.
             Self::IncreasedRed { dimmed: true } => {
-                r >= 132 && g >= 50 && b <= 175 && r >= g + 35 && r >= b + 14
+                r >= 132 && g >= 50 && b <= 145 && r >= g + 45 && r >= b + 48
+            }
+            // Fallback for lowered prism-rose foil numerals (e.g. 承諾VOW ~RGB(178, 132, 158)
+            // over violet frames where b > r) when the stricter red/amber pass returns None.
+            Self::IncreasedRoseFoil => {
+                r >= 160 && g >= 92 && b <= 175 && r >= g + 40 && r >= b + 14
             }
         }
     }
@@ -365,12 +370,21 @@ fn cost(pixels: Pixels<'_>, x: i32, y: i32, large: bool, dense: bool, dimmed: bo
         } else {
             &[COST_NORMAL, COST_WIDE, COST_TALL]
         };
-        let inks = [
-            CostInk::White(if dimmed { 152 } else { 214 }),
-            CostInk::DiscountedGreen { dimmed },
-            CostInk::IncreasedRed { dimmed },
-        ];
-        for ink in inks {
+        let inks: &[CostInk] = if dimmed {
+            &[
+                CostInk::White(152),
+                CostInk::DiscountedGreen { dimmed: true },
+                CostInk::IncreasedRed { dimmed: true },
+                CostInk::IncreasedRoseFoil,
+            ]
+        } else {
+            &[
+                CostInk::White(214),
+                CostInk::DiscountedGreen { dimmed: false },
+                CostInk::IncreasedRed { dimmed: false },
+            ]
+        };
+        for &ink in inks {
             for &geom in geoms {
                 if let Some(n) = cost_pass(pixels, x, y, false, geom, ink, -5..=4) {
                     return Some(n);

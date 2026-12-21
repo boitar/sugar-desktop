@@ -879,4 +879,30 @@ fn zero_ap_ignores_brighter_neutral_card_art_inside_hollow_center() {
     let prism_rose = prism_rose_hand[1].expect("lowered prism-rose foil 2-cost Attack card");
     assert_eq!(prism_rose.kind, sugar_core::combat::CardKind::Attack);
     assert_eq!(prism_rose.cost, Some(2));
+
+    // Lowered amber-gold foil `2` over warm pink/tan art (e.g. 掠食者之刃 in 4-card hand
+    // slot 1 expected x=523, y=626): strict IncreasedRed rejects pink (161,96,144) and
+    // tan (193,155,115) inside the hollow gaps while reading amber (224,160,104).
+    let mut amber_bg_raw = vec![0; FRAME_BYTES];
+    paint_rect(&mut amber_bg_raw, 490..=500, 608..=616, [161, 96, 144]);
+    paint_rect(&mut amber_bg_raw, 500..=510, 616..=622, [193, 155, 115]);
+    paint_rect(&mut amber_bg_raw, 515..=527, 621..=632, [216, 101, 64]);
+    paint_rect(&mut amber_bg_raw, 519..=523, 624..=629, [255, 255, 250]);
+    const AMBER2: [u8; 3] = [224, 160, 104];
+    paint_rect(&mut amber_bg_raw, 492..=506, 606..=608, AMBER2);
+    paint_rect(&mut amber_bg_raw, 504..=506, 608..=614, AMBER2);
+    paint_rect(&mut amber_bg_raw, 496..=502, 615..=617, AMBER2);
+    paint_rect(&mut amber_bg_raw, 492..=494, 618..=624, AMBER2);
+    paint_rect(&mut amber_bg_raw, 492..=506, 624..=626, AMBER2);
+    paint_rect(&mut amber_bg_raw, 500..=540, 642..=688, [120, 70, 75]);
+    paint_rect(&mut amber_bg_raw, 510..=530, 650..=678, [225, 165, 130]);
+    let amber_bg_hand = super::cards::hand(
+        RgbaFrame::new(amber_bg_raw)
+            .unwrap()
+            .view(Rotation::Normal, None),
+        4,
+    );
+    let amber_bg = amber_bg_hand[1].expect("lowered amber-gold 2 over warm pink/tan art");
+    assert_eq!(amber_bg.kind, sugar_core::combat::CardKind::Attack);
+    assert_eq!(amber_bg.cost, Some(2));
 }
