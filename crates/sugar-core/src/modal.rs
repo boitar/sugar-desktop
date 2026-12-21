@@ -118,7 +118,8 @@ impl ModalCause {
             | (Shop, _, LeaveShop)
             | (Escape, _, EscapeConfirm)
             | (ExplorationResult, _, ExplorationResultContinue)
-            | (Workshop, _, WorkshopLeave) => Self::Continue,
+            | (Workshop, _, WorkshopLeave)
+            | (Battle, _, BattleEndTurn) => Self::Continue,
             _ => return None,
         })
     }
@@ -1047,6 +1048,7 @@ mod tests {
                 Action::PromiseConfirm,
                 ModalCause::RewardConfirm,
             ),
+            (Page::Battle, Action::BattleEndTurn, ModalCause::Continue),
         ] {
             assert_eq!(ModalCause::from_trigger(page, None, action), Some(cause));
             assert_eq!(ModalCause::from_trigger(Page::Dice, None, action), None);
