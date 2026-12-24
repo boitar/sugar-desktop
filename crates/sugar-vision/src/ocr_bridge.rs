@@ -5,6 +5,7 @@ use sugar_core::{GoalKind, GoalName, PageId, round::RoundObservation};
 
 use crate::{
     OcrLine, OcrProbe, OcrProvider, OcrResult, Pixels, Rect,
+    item_ocr::MEMORY_NAMES,
     m3_evidence::RoundVisionContext,
     mask_ocr_patterns::PATTERNS,
     power_evidence::{latest_mask_receipt, mark_slots},
@@ -153,26 +154,12 @@ fn memory_title(
             engraving_text(&simplified)
         })
         .collect();
-    let pairs: &[(&str, &str)] = &[
-        ("丧失", "丧失"),
-        ("强制", "强制"),
-        ("强迫", "强制"),
-        ("压抑", "压抑"),
-        ("王国", "王国"),
-        ("金色", "金色"),
-        ("金光", "金色"),
-        ("渴望", "渴望"),
-        ("女子", "女子"),
-        ("贪婪", "贪婪"),
-        ("万花筒", "万花筒"),
-        ("埋怨", "埋怨"),
-        ("怨怼", "埋怨"),
-        ("约定", "约定"),
-    ];
-    let mut names = pairs
-        .iter()
+    let mut names = MEMORY_NAMES
+        .into_iter()
+        .map(|name| (name, name))
+        .chain([("强迫", "强制"), ("金光", "金色"), ("怨怼", "埋怨")])
         .filter(|(visible, _)| words.contains(&engraving_text(&format!("记忆：{visible}"))))
-        .map(|(_, canon)| *canon)
+        .map(|(_, canon)| canon)
         .collect::<BTreeSet<_>>()
         .into_iter();
     let name = names.next()?;
