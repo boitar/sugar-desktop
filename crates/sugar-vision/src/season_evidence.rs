@@ -120,6 +120,12 @@ impl Recognizer<'_> {
                 .markers
                 .get("s6SaveMaterialsReady")
                 .and_then(Value::as_bool);
+            evidence.s6.direct_pick = result
+                .frame
+                .markers
+                .get("s6DirectPick")
+                .and_then(Value::as_bool)
+                == Some(true);
         }
         if page == Some(PageId::BossChoice) {
             evidence.s5.boss_ready = result

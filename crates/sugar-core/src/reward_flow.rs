@@ -52,6 +52,7 @@ pub struct RewardReadback {
     /// keeps its receipt alive; an unread card does not grant a mask.
     pub unread_equipped_mask_actor: Option<GoalActor>,
     pub notice_name: Option<GoalName>,
+    pub card_receipt_heading: bool,
     pub purchase_gear: Option<(crate::GearSlot, GoalName)>,
     pub equipment_receipt_text: Option<EquipmentReceiptText>,
     pub free_gear_selection: Option<FreeGearSelection>,
@@ -89,6 +90,7 @@ impl RewardReadback {
             .notice_name
             .take()
             .or_else(|| evidence.notice_name.clone());
+        self.card_receipt_heading |= evidence.card_receipt_heading;
         self.purchase_gear = self
             .purchase_gear
             .take()
@@ -242,6 +244,7 @@ enum ShopFitting {
 pub(crate) enum FreeGearNotice {
     AwaitingTitle(crate::PageVisit),
     UnnamedAward(crate::PageVisit),
+    SiblingCardNotice(crate::PageVisit),
     Conflict,
 }
 
@@ -641,6 +644,27 @@ impl RewardFollowup {
             {
                 return Some(ReceiptMatch::Credit);
             }
+            // Multi-reward event options (e.g. S6 進化的最後分裂 -> 移除細胞) grant both an
+            // equipment piece and a sibling card (e.g. curse card 汙染徵兆). The card notice
+            // only appears after EquipmentRecipient has committed and closed, right before
+            // Settlement; allow it to bridge to Settlement cleanly.
+            if frame.page == Notice
+                && self.actor.is_some()
+                && readback.card_receipt_heading
+                && readback.purchase_gear.is_none()
+                && readback.fact.is_none()
+                && !readback.removal_complete
+                && readback.removal_count.is_none()
+                && !readback.copy_notice
+                && (!released
+                    || matches!(
+                        *notice,
+                        Some(AwaitingTitle(v) | SiblingCardNotice(v)) if v == visit
+                    ))
+            {
+                *notice = Some(SiblingCardNotice(visit));
+                return None;
+            }
             if readback.purchase_gear.is_some()
                 || readback.notice_name.is_some()
                 || readback.fact.is_some()
@@ -666,7 +690,7 @@ impl RewardFollowup {
                         AwaitingTitle(visit)
                     },
                 );
-            } else if *notice != Some(UnnamedAward(visit)) {
+            } else if !matches!(*notice, Some(UnnamedAward(v) | SiblingCardNotice(v)) if v == visit) {
                 *notice = None;
             }
             return None;
@@ -674,11 +698,11 @@ impl RewardFollowup {
         if !released && frame.page != origin.page && pages.contains(&frame.page) {
             return Some(ReceiptMatch::Credit);
         }
-        let unnamed = matches!(*notice, Some(UnnamedAward(_)));
+        let bridged = matches!(*notice, Some(UnnamedAward(_) | SiblingCardNotice(_)));
         if frame.page != Loading {
             *notice = None;
         }
-        (unnamed && frame.page == Settlement && pages.contains(&Settlement))
+        (bridged && frame.page == Settlement && pages.contains(&Settlement))
             .then_some(ReceiptMatch::EquipmentBody)
     }
 

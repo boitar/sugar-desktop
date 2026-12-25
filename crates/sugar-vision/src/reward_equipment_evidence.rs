@@ -205,6 +205,7 @@ impl Recognizer<'_> {
                     || items.is_some_and(|items| items.card_receipt_heading(pixels));
                 if result.frame.page_id == PageId::Notice.raw() && (receipt || tw_card_receipt) {
                     // This glyph says 获得卡牌. Gear has a separate heading.
+                    recipient.readback.card_receipt_heading = true;
                     if let Some(items) = items {
                         let area = rect(566, 170, 198, 35);
                         recipient.readback.notice_name = if config.season == Some(4) {

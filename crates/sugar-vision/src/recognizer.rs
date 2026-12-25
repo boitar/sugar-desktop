@@ -1538,6 +1538,8 @@ impl<'a> Recognizer<'a> {
             (86, 406, 1194, 430)
         } else if semantic == Some("owner-fate-notice") {
             (540, 402, 746, 496)
+        } else if title == "获得道具提示" {
+            (320, 280, 960, 500)
         } else if semantic.is_some() || title == "法典坐标提示" {
             (345, 390, 935, 477)
         } else {
@@ -2024,6 +2026,18 @@ impl<'a> Recognizer<'a> {
                     .mark("s6SaveMaterialsReady", json!(right_confirm_orange)),
                 );
             }
+            if joined.contains("请选择功能") && !right_confirm_orange {
+                return Some(
+                    Recognition::page(
+                        77,
+                        Some(5),
+                        pixels,
+                        "S6 选择功能",
+                        "tw-ocr-s6-direct-pick",
+                    )
+                    .mark("s6DirectPick", json!(true)),
+                );
+            }
             if joined.contains("记忆工坊")
                 || (joined.contains("记忆雕琢") && !self.bottom_confirm(pixels))
             {
@@ -2140,22 +2154,32 @@ impl<'a> Recognizer<'a> {
         };
         let notice_loot_area = Rect {
             x: 480,
-            y: 210,
+            y: 175,
             w: 320,
-            h: 60,
+            h: 95,
         };
-        if read_norm_site(crate::OcrSite::EntryList, notice_bottom_area)
-            .or_else(|| read_norm(notice_bottom_area))
-            .is_some_and(|text| {
-                text.contains("点击画面可关闭")
-                    || text.contains("点击画面即可关闭")
-                    || text.contains("点击画面关闭")
-                    || text.contains("点击空白")
-            })
-            || read_norm_site(crate::OcrSite::EntryList, notice_loot_area)
-                .or_else(|| read_norm(notice_loot_area))
-                .is_some_and(|text| text.contains("获得道具"))
+        let is_loot_notice = read_norm_site(crate::OcrSite::EntryList, notice_loot_area)
+            .or_else(|| read_norm(notice_loot_area))
+            .is_some_and(|text| text.contains("获得道具"));
+        if is_loot_notice
+            || read_norm_site(crate::OcrSite::EntryList, notice_bottom_area)
+                .or_else(|| read_norm(notice_bottom_area))
+                .is_some_and(|text| {
+                    text.contains("点击画面可关闭")
+                        || text.contains("点击画面即可关闭")
+                        || text.contains("点击画面关闭")
+                        || text.contains("点击空白")
+                })
         {
+            if is_loot_notice {
+                return Some(Recognition::page(
+                    8,
+                    None,
+                    pixels,
+                    "获得道具提示",
+                    "tw-ocr-notice-close",
+                ));
+            }
             let title = header.as_deref().unwrap_or("");
             if title.contains("纯白记忆") {
                 return Some(Recognition::page(
@@ -2175,9 +2199,9 @@ impl<'a> Recognizer<'a> {
                     "card-flash-result",
                 ));
             }
-            if title.contains("获得卡牌") {
+            if title.contains("获得卡牌") || title.contains("获得诅咒卡牌") {
                 return Some(
-                    Recognition::page(8, None, pixels, "通知提示", "tw-ocr-notice-close")
+                    Recognition::page(8, None, pixels, "获得卡牌提示", "tw-ocr-notice-close")
                         .mark("cardReceiptNotice", json!(true)),
                 );
             }

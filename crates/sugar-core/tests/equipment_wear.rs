@@ -303,6 +303,76 @@ fn free_gear_verified_banner_can_credit_the_body_after_settlement_without_credit
 }
 
 #[test]
+fn s6_free_gear_followed_by_sibling_card_notice_then_settlement_credits_worn_body() {
+    for case in ["immediate", "delayed_heading", "flicker", "plain_notice_blocked"] {
+        let mut round = game(true);
+        send_assignment(
+            &mut round,
+            0,
+            view(BEST, EngravingRead::Known(MARK.into())),
+            DeliveryReport::Sent,
+        );
+        // Simulate S6 進化的最後分裂 -> 移除細胞:
+        // EquipmentRecipient (初生的細胞) -> Notice (獲得卡牌 · 汙染徵兆) -> Unknown fade -> Settlement.
+        for (idx, t) in [1250_u64, 1500, 1750, 2000].into_iter().enumerate() {
+            let mut notice = RoundObservation::default();
+            match case {
+                "immediate" => {
+                    notice.recipient.readback.card_receipt_heading = true;
+                    notice.recipient.readback.notice_name = Some("污染征兆".into());
+                }
+                "delayed_heading" if idx >= 2 => {
+                    notice.recipient.readback.card_receipt_heading = true;
+                    notice.recipient.readback.notice_name = Some("污染征兆".into());
+                }
+                "flicker" if idx == 0 || idx == 1 => {
+                    notice.recipient.readback.card_receipt_heading = true;
+                    notice.recipient.readback.notice_name = Some("污染征兆".into());
+                }
+                "plain_notice_blocked" => {
+                    notice.recipient.readback.notice_name = Some("污染征兆".into());
+                }
+                _ => {}
+            }
+            step(&mut round, t, PageId::Notice, &notice, DeliveryReport::Sent);
+            assert!(round.goals.worn_gear(SLOT).is_none(), "{case} @{t}");
+        }
+        // Unknown transition frames (like the 1.6s fade between Notice and Settlement) must not break the bridge.
+        for t in [2200, 2600, 3000, 3400, 3800] {
+            let s = round.on_frame(t, FrameSnapshot::unknown(t + 1, None), &RoundObservation::default());
+            assert!(!matches!(s.engine, EngineStep::Act(_)), "{case} @{t}");
+        }
+        for t in [4000, 4250, 4500] {
+            step(
+                &mut round,
+                t,
+                PageId::Settlement,
+                &RoundObservation::default(),
+                DeliveryReport::Sent,
+            );
+        }
+        let should_credit = case != "plain_notice_blocked";
+        assert_eq!(round.goals.worn_gear(SLOT).is_some(), should_credit, "{case}");
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Gear(SLOT), &BEST.into()),
+            u32::from(should_credit),
+            "{case}"
+        );
+        // Bridging across a sibling card notice only credits the gear body, never an unverified engraving mark.
+        assert_eq!(
+            round
+                .goals
+                .target_receipt_count(GoalKind::Engraving, &MARK.into()),
+            0,
+            "{case}"
+        );
+        assert_eq!(round.goals.slot_engraving(SLOT), None, "{case}");
+    }
+}
+
+#[test]
 fn free_gear_banner_does_not_bridge_conflicts_or_a_different_flow() {
     use sugar_core::reward_flow::EquipmentReceiptText;
     use sugar_core::{ReceiptEvidence, TransactionId};

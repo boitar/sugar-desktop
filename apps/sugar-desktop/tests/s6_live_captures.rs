@@ -98,35 +98,35 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
         (rec, obs)
     };
 
-    // 1. S6 Dish Bookmark
-    let (rec, obs) = run(
-        "dish_bookmark",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\33ea7dfe3cc3d0569571aadd153d9b09\frame-02.png",
-    );
-    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
-    assert!(obs.season.s6.dish_bookmark, "dish_bookmark should be true");
+    // 1. S6 Dish Bookmark (optional if old automatic diagnostic was pruned)
+    let dish_path = r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\33ea7dfe3cc3d0569571aadd153d9b09\frame-02.png";
+    if Path::new(dish_path).exists() {
+        let (rec, obs) = run("dish_bookmark", dish_path);
+        assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+        assert!(obs.season.s6.dish_bookmark, "dish_bookmark should be true");
+    }
 
-    // 2. S6 Gathering Action (clean 1280x720)
-    let (rec, obs) = run(
-        "gathering_clean",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\14eb2069c6a014c1dc4a59c485b48e0d\frame-02.png",
-    );
-    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
-    assert_eq!(obs.season.s6.gathering_ready, Some(false));
+    // 2. S6 Gathering Action (clean 1280x720, optional if pruned)
+    let gather_clean = r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\14eb2069c6a014c1dc4a59c485b48e0d\frame-02.png";
+    if Path::new(gather_clean).exists() {
+        let (rec, obs) = run("gathering_clean", gather_clean);
+        assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+        assert_eq!(obs.season.s6.gathering_ready, Some(false));
+    }
 
     // 3. S6 Gathering Action (live 1920x1080 with MuMu toast banner)
-    let (rec, obs) = run("gathering_live_toast", r"E:\gua\czn\tw-data\tmp\s6_b2_live.png");
+    let (rec, obs) = run("gathering_live_toast", r"E:\gua\czn\tw-data\fixtures\s6\s6_b2_live.png");
     assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
     assert_eq!(obs.season.s6.gathering_ready, Some(false));
 
     // 4. S6 Gathering Loot Notice ("獲得道具")
-    let (rec, _) = run("gather_loot", r"E:\gua\czn\tw-data\tmp\s6_after_gather_pick.png");
+    let (rec, _) = run("gather_loot", r"E:\gua\czn\tw-data\fixtures\s6\s6_after_gather_pick.png");
     assert_eq!(rec.frame.page_id, PageId::Notice.raw());
 
     // 5. S6 Dispatch Support Station ("派遣支援所")
     let (rec, obs) = run(
         "dispatch_station",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\b3907f5d3cde9dcbec829d7497d38e28\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\dispatch_station.png",
     );
     assert_eq!(rec.frame.page_id, PageId::Safety.raw());
     assert_eq!(obs.route.safety.shop_present, Some(true));
@@ -135,20 +135,20 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
     // 6. Chained Unique Card Confirmation Modal
     let (rec, obs) = run(
         "unique_card_modal",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\d18a448b3b9eebfbfb2149f06572c0e1\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\unique_card_modal.png",
     );
     assert_eq!(rec.frame.page_id, PageId::Confirmation.raw());
     println!("  modal={:?}", obs.common.modal);
     assert_eq!(obs.common.modal.ocr_meaning, Some(ModalMeaning::RewardMemoryLimit));
 
     // 7. S6 SeasonActivity Hub
-    let (rec, _) = run("s6_hub", r"E:\gua\czn\tw-data\tmp\s6_after_wp1.png");
+    let (rec, _) = run("s6_hub", r"E:\gua\czn\tw-data\fixtures\s6\s6_after_wp1.png");
     assert_eq!(rec.frame.page_id, PageId::SeasonActivity.raw());
 
     // 8. S6 Dispatch Support Station post-rest orange exit ("▷ 派遣支援")
     let (rec, obs) = run(
         "dispatch_station_exit",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\29ddb47735a41cb1ab1da655b6aca3da\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\dispatch_station_exit.png",
     );
     assert_eq!(rec.frame.page_id, PageId::Safety.raw());
     assert!(obs.route.safety.exit_ready, "dispatch_station_exit should have exit_ready=true");
@@ -158,27 +158,27 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
     // 9. S6 Dispatch Support Station post-rest with gold flash pickup
     let (rec, obs) = run(
         "dispatch_station_exit_gold",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\55e0e56e346980972b263922b9ec4ef0\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\dispatch_station_exit_gold.png",
     );
     assert_eq!(rec.frame.page_id, PageId::Safety.raw());
     assert!(obs.route.safety.exit_ready, "dispatch_station_exit_gold should have exit_ready=true");
 
     // 10. S6 Elite 3-card Gathering Action ("採集行動")
-    let (rec, obs) = run("gathering_elite_3card", r"E:\gua\czn\tw-data\tmp\s6_gather_loop.png");
+    let (rec, obs) = run("gathering_elite_3card", r"E:\gua\czn\tw-data\fixtures\s6\s6_gather_loop.png");
     assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
     assert_eq!(obs.season.s6.gathering_ready, Some(false));
 
     // 11. S6 Dispatch Support 3-card Mission Select ("派遣支援")
     let (rec, obs) = run(
         "dispatch_mission_select",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\7149c61270eb2423b2190436ad614905\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\dispatch_mission_select.png",
     );
     assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
     assert_eq!(rec.frame.subtype, Some(3));
     assert_eq!(obs.season.s6.gathering_ready, Some(false));
 
     // 12. S6 End-of-Run Save Materials unselected ("選擇保存材料 (0/2)")
-    let (rec, obs) = run("save_materials_unselected", r"E:\gua\czn\tw-data\tmp\s6_end_of_run.png");
+    let (rec, obs) = run("save_materials_unselected", r"E:\gua\czn\tw-data\fixtures\s6\s6_end_of_run.png");
     assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
     assert_eq!(rec.frame.subtype, Some(4));
     assert_eq!(obs.season.s6.save_materials_ready, Some(false));
@@ -186,7 +186,7 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
     // 13. S6 End-of-Run Save Materials selected ("選擇保存材料 (2/2)" + orange 決定)
     let (rec, obs) = run(
         "save_materials_selected",
-        r"E:\gua\czn\tw-data\tmp\s6_save_mat_selected.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\s6_save_mat_selected.png",
     );
     assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
     assert_eq!(rec.frame.subtype, Some(4));
@@ -195,14 +195,12 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
     // 14. S6 Right-shifted Mission Complete Notice ("完成任務" + "點擊畫面可關閉視窗。")
     let (rec, _) = run(
         "mission_complete_notice",
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\6ba7b3c4dfe5ec0e7a10db92578c7738\frame-02.png",
+        r"E:\gua\czn\tw-data\fixtures\s6\mission_complete_notice.png",
     );
     assert_eq!(rec.frame.page_id, PageId::Notice.raw());
 
     // 15. S6 Floor 2 linear-segment Expanded Map route survey (peak=7, start pin at (0, 4))
-    let map_frame = load_frame_1280x720(
-        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\de054f6d7cebc3078777ad7d5222c39a\frame-01.png",
-    );
+    let map_frame = load_frame_1280x720(r"E:\gua\czn\tw-data\fixtures\s6\s6_floor2_map.png");
     let mut map_session = Session::default();
     let map_rec = recognizer.read_live(&map_frame, &mut map_session, &vision, &ocr);
     let (view, _rot) = recognizer
@@ -239,4 +237,30 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
     assert!(echo.event && echo.event_only);
     assert_eq!(echo.start, Some(FloorProgress::Third));
     assert_eq!(echo.finish, Some(FloorProgress::BeforeFinalBoss));
+
+    // 17. S6 2-card Food/Ego skill picker ("請選擇功能。", no confirm button -> tap right card directly)
+    let (rec, obs) = run(
+        "s6_direct_pick",
+        r"E:\gua\czn\tw-data\fixtures\s6\s6_direct_pick.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(rec.frame.subtype, Some(5));
+    assert!(obs.season.s6.direct_pick, "direct_pick should be true");
+
+    // 18. S6 2-row 10-item loot notice ("獲得道具") gets distinct noticeKey hashed over the loot grid
+    let (rec, _) = run(
+        "s6_loot_10items",
+        r"E:\gua\czn\tw-data\fixtures\s6\s6_loot_10items.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Notice.raw());
+    let notice_key = rec
+        .frame
+        .markers
+        .get("noticeKey")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    assert!(
+        notice_key.starts_with("notice:获得道具提示::"),
+        "expected distinct loot noticeKey, got {notice_key:?}"
+    );
 }

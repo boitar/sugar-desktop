@@ -85,6 +85,7 @@ pub struct S6Evidence {
     pub dish_bookmark: bool,
     pub gathering_ready: Option<bool>,
     pub save_materials_ready: Option<bool>,
+    pub direct_pick: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +257,14 @@ impl SeasonState {
                     return Some(tap(
                         ActionTag::SimpleRewardConfirm,
                         [1140, 672],
+                        Completion::Departed,
+                    ));
+                }
+                if ev.s6.direct_pick {
+                    // S6 2-card Ego/Food skill choice ("請選擇功能。"): tap right card directly.
+                    return Some(tap(
+                        ActionTag::SelectCard,
+                        [770, 360],
                         Completion::Departed,
                     ));
                 }

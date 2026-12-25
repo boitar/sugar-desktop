@@ -434,17 +434,25 @@ impl<'a> ItemReader<'a> {
 
     pub(crate) fn card_receipt_heading(self, pixels: Pixels<'_>) -> bool {
         let heading = Rect {
-            x: 540,
-            y: 52,
-            w: 200,
-            h: 56,
+            x: 520,
+            y: 56,
+            w: 240,
+            h: 54,
         };
-        title(pixels, self.provider, heading)
+        entry_ocr::lines(pixels, self.provider, OcrSite::EntryList, heading)
+            .map(|lines| {
+                lines
+                    .iter()
+                    .map(|line| normalize(&line.text))
+                    .collect::<String>()
+            })
+            .filter(|text| !text.is_empty())
+            .or_else(|| title(pixels, self.provider, heading))
             .or_else(|| {
                 entry_ocr::line(pixels, self.provider, OcrSite::EntryTitle, heading)
                     .map(|text| normalize(&text))
             })
-            .is_some_and(|text| text == "获得卡牌")
+            .is_some_and(|text| text.contains("获得卡牌") || text.contains("获得诅咒卡牌"))
     }
 
     pub(crate) fn equipment_receipt(self, pixels: Pixels<'_>) -> Option<EquipmentReceiptReading> {
@@ -2094,15 +2102,20 @@ mod tests {
     #[test]
     fn tw_card_receipt_heading_matches_traditional_chinese() {
         let heading = Rect {
-            x: 540,
-            y: 52,
-            w: 200,
-            h: 56,
+            x: 520,
+            y: 56,
+            w: 240,
+            h: 54,
         };
         let frame = RgbaFrame::new(vec![0; FRAME_BYTES]).unwrap();
         let pixels = frame.view(Rotation::Normal, None);
         let catalog = ItemCatalog::default();
-        for (text, expected) in [("獲得卡牌", true), ("获得卡牌", true), ("獲得裝備", false)] {
+        for (text, expected) in [
+            ("獲得卡牌", true),
+            ("获得卡牌", true),
+            ("獲得詛咒卡牌", true),
+            ("獲得裝備", false),
+        ] {
             let provider = ReadsByCrop(vec![(heading, vec![boxed(text, [20., 10., 180., 46.])])]);
             let reader = ItemReader {
                 catalog: &catalog,
