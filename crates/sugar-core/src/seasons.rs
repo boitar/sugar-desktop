@@ -273,14 +273,17 @@ impl SeasonState {
                     });
                 }
                 return match ev.s6.gathering_ready {
-                    Some(false) => Some(tap(
-                        ActionTag::SelectCard,
-                        // [570, 340] lands cleanly on Card 1 in 1-/2-card layouts
-                        // (x=385..625) and on Card 2 in 3-card elite / dispatch layouts
-                        // (x=475..805 / x=518..762).
-                        [570, 340],
-                        Completion::SamePage,
-                    )),
+                    Some(false) => {
+                        // Dispatch Support (subtype 3) lists 1-3 clickable enemy icons at y=315..390
+                        // that open Enemy Info; tap its upper description area [640, 200] instead.
+                        // Gathering Action (subtype 2) has 1-3 art cards where [570, 340] always hits a card.
+                        let point = if ctx.frame.subtype == Some(3) {
+                            [640, 200]
+                        } else {
+                            [570, 340]
+                        };
+                        Some(tap(ActionTag::SelectCard, point, Completion::SamePage))
+                    }
                     Some(true) => Some(tap(
                         ActionTag::SimpleRewardConfirm,
                         [1140, 672],
