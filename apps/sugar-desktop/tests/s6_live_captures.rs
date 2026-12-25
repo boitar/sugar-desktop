@@ -1,0 +1,242 @@
+use std::{fs, path::Path, sync::Arc};
+
+use image::imageops::FilterType;
+use sha2::{Digest, Sha256};
+use sugar_assets::Assets;
+use sugar_core::{
+    EventQuotas, GearSlot, GoalActor, GoalConfig, GoalLedger, GoalName, GoalSection, LogicalPoint,
+    PageId, modal::ModalMeaning, round::RoundConfig, route_map::FloorProgress,
+};
+use sugar_ocr_onnx::{
+    DETECTOR_FILE, DICTIONARY_FILE, LocalOcr, ModelConfig, ModelHashes, RECOGNIZER_FILE,
+    RUNTIME_FILE,
+};
+use sugar_vision::{
+    Config, OcrProvider, Recognizer, RgbaFrame, Session, m3_evidence::RoundVisionContext,
+};
+
+fn sha256_file(path: &Path) -> [u8; 32] {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    Sha256::digest(&bytes).into()
+}
+
+fn load_frame_1280x720(path: &str) -> RgbaFrame {
+    let img = image::open(path).unwrap_or_else(|e| panic!("open {path}: {e}"));
+    let rgba = if img.width() == 1280 && img.height() == 720 {
+        img.to_rgba8()
+    } else {
+        img.resize_exact(1280, 720, FilterType::Triangle).to_rgba8()
+    };
+    RgbaFrame::new(rgba.into_raw()).expect("1280x720 rgba")
+}
+
+#[test]
+#[ignore = "requires local E:\\gua\\czn\\Sugar-TW-dev ONNX models and S6 live captures"]
+fn verify_s6_live_captures_with_real_onnx_ocr() {
+    let model_dir = Path::new(r"E:\gua\czn\Sugar-TW-dev\models\ppocr");
+    let model_cfg = ModelConfig::from_directory(
+        model_dir,
+        ModelHashes {
+            detector: sha256_file(&model_dir.join(DETECTOR_FILE)),
+            recognizer: sha256_file(&model_dir.join(RECOGNIZER_FILE)),
+            dictionary: sha256_file(&model_dir.join(DICTIONARY_FILE)),
+            runtime: sha256_file(&model_dir.join(RUNTIME_FILE)),
+        },
+    );
+    let ocr = LocalOcr::load(&model_cfg);
+    assert!(
+        ocr.available(),
+        "OCR failed to load: {:?}",
+        ocr.unavailable_reason()
+    );
+    println!("OCR loaded: {:?}", ocr.backend_name());
+
+    let zip_bytes = fs::read(r"E:\gua\czn\tw-data\out\runtime-data.zip").expect("runtime zip");
+    let assets = Arc::new(Assets::from_runtime_zip(&zip_bytes).expect("parse runtime zip"));
+    let recognizer = Recognizer::from_shared(assets, None).expect("recognizer");
+    let vision = Config {
+        locale: Some("zh-TW".into()),
+        farming_mode: true,
+        season: Some(6),
+    };
+    let mut round_cfg = RoundConfig::default();
+    recognizer.configure_round(&mut round_cfg);
+    let goals = GoalLedger::new(GoalConfig {
+        actor: GoalActor::Middle,
+        section: GoalSection::default(),
+        opening_chapter: false,
+        linked_s3: false,
+        targets: Vec::new(),
+        quotas: EventQuotas::default(),
+    });
+
+    let run = |name: &str, path: &str| {
+        let frame = load_frame_1280x720(path);
+        let mut session = Session::default();
+        let rec = recognizer.read_live(&frame, &mut session, &vision, &ocr);
+        let obs = recognizer.round_observation(
+            &frame,
+            &vision,
+            &rec,
+            RoundVisionContext {
+                config: &round_cfg,
+                goals: &goals,
+                generation: 1,
+                ocr: Some(&ocr),
+                skip_confirmation_ocr: false,
+                expects_free_equipment: false,
+            },
+        );
+        println!(
+            "[{name}] page={} ({:?}) subtype={:?} proof={:?} markers={}",
+            rec.frame.page_id,
+            PageId::from_raw(rec.frame.page_id),
+            rec.frame.subtype,
+            rec.proof,
+            serde_json::to_string(&rec.frame.markers).unwrap_or_default()
+        );
+        (rec, obs)
+    };
+
+    // 1. S6 Dish Bookmark
+    let (rec, obs) = run(
+        "dish_bookmark",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\33ea7dfe3cc3d0569571aadd153d9b09\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert!(obs.season.s6.dish_bookmark, "dish_bookmark should be true");
+
+    // 2. S6 Gathering Action (clean 1280x720)
+    let (rec, obs) = run(
+        "gathering_clean",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\14eb2069c6a014c1dc4a59c485b48e0d\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(obs.season.s6.gathering_ready, Some(false));
+
+    // 3. S6 Gathering Action (live 1920x1080 with MuMu toast banner)
+    let (rec, obs) = run("gathering_live_toast", r"E:\gua\czn\tw-data\tmp\s6_b2_live.png");
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(obs.season.s6.gathering_ready, Some(false));
+
+    // 4. S6 Gathering Loot Notice ("獲得道具")
+    let (rec, _) = run("gather_loot", r"E:\gua\czn\tw-data\tmp\s6_after_gather_pick.png");
+    assert_eq!(rec.frame.page_id, PageId::Notice.raw());
+
+    // 5. S6 Dispatch Support Station ("派遣支援所")
+    let (rec, obs) = run(
+        "dispatch_station",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\b3907f5d3cde9dcbec829d7497d38e28\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Safety.raw());
+    assert_eq!(obs.route.safety.shop_present, Some(true));
+    assert_eq!(obs.route.safety.shop_point, Some(LogicalPoint::new(465, 97)));
+
+    // 6. Chained Unique Card Confirmation Modal
+    let (rec, obs) = run(
+        "unique_card_modal",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\d18a448b3b9eebfbfb2149f06572c0e1\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Confirmation.raw());
+    println!("  modal={:?}", obs.common.modal);
+    assert_eq!(obs.common.modal.ocr_meaning, Some(ModalMeaning::RewardMemoryLimit));
+
+    // 7. S6 SeasonActivity Hub
+    let (rec, _) = run("s6_hub", r"E:\gua\czn\tw-data\tmp\s6_after_wp1.png");
+    assert_eq!(rec.frame.page_id, PageId::SeasonActivity.raw());
+
+    // 8. S6 Dispatch Support Station post-rest orange exit ("▷ 派遣支援")
+    let (rec, obs) = run(
+        "dispatch_station_exit",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\29ddb47735a41cb1ab1da655b6aca3da\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Safety.raw());
+    assert!(obs.route.safety.exit_ready, "dispatch_station_exit should have exit_ready=true");
+    assert_eq!(obs.route.safety.shop_present, Some(true));
+    assert_eq!(obs.route.safety.shop_point, Some(LogicalPoint::new(465, 97)));
+
+    // 9. S6 Dispatch Support Station post-rest with gold flash pickup
+    let (rec, obs) = run(
+        "dispatch_station_exit_gold",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\55e0e56e346980972b263922b9ec4ef0\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Safety.raw());
+    assert!(obs.route.safety.exit_ready, "dispatch_station_exit_gold should have exit_ready=true");
+
+    // 10. S6 Elite 3-card Gathering Action ("採集行動")
+    let (rec, obs) = run("gathering_elite_3card", r"E:\gua\czn\tw-data\tmp\s6_gather_loop.png");
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(obs.season.s6.gathering_ready, Some(false));
+
+    // 11. S6 Dispatch Support 3-card Mission Select ("派遣支援")
+    let (rec, obs) = run(
+        "dispatch_mission_select",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\7149c61270eb2423b2190436ad614905\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(rec.frame.subtype, Some(3));
+    assert_eq!(obs.season.s6.gathering_ready, Some(false));
+
+    // 12. S6 End-of-Run Save Materials unselected ("選擇保存材料 (0/2)")
+    let (rec, obs) = run("save_materials_unselected", r"E:\gua\czn\tw-data\tmp\s6_end_of_run.png");
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(rec.frame.subtype, Some(4));
+    assert_eq!(obs.season.s6.save_materials_ready, Some(false));
+
+    // 13. S6 End-of-Run Save Materials selected ("選擇保存材料 (2/2)" + orange 決定)
+    let (rec, obs) = run(
+        "save_materials_selected",
+        r"E:\gua\czn\tw-data\tmp\s6_save_mat_selected.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::S6Overlay.raw());
+    assert_eq!(rec.frame.subtype, Some(4));
+    assert_eq!(obs.season.s6.save_materials_ready, Some(true));
+
+    // 14. S6 Right-shifted Mission Complete Notice ("完成任務" + "點擊畫面可關閉視窗。")
+    let (rec, _) = run(
+        "mission_complete_notice",
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\6ba7b3c4dfe5ec0e7a10db92578c7738\frame-02.png",
+    );
+    assert_eq!(rec.frame.page_id, PageId::Notice.raw());
+
+    // 15. S6 Floor 2 linear-segment Expanded Map route survey (peak=7, start pin at (0, 4))
+    let map_frame = load_frame_1280x720(
+        r"E:\gua\czn\Sugar-TW-dev\diagnostics\automatic\de054f6d7cebc3078777ad7d5222c39a\frame-01.png",
+    );
+    let mut map_session = Session::default();
+    let map_rec = recognizer.read_live(&map_frame, &mut map_session, &vision, &ocr);
+    let (view, _rot) = recognizer
+        .route_survey_view(&map_frame, &map_rec, Some(6), &mut map_session)
+        .expect("S6 Floor 2 linear route survey should decode");
+    println!(
+        "[s6_floor2_map] start={:?} cols={} links={}",
+        view.start,
+        view.columns.len(),
+        view.links.len()
+    );
+    assert_eq!(view.start, Some((0, 4)));
+    assert!(view.columns.len() >= 5);
+
+    // 16. Verify S6 event-exclusive GearRouteProfiles are loaded from runtime-data.zip
+    let profiles = &round_cfg.routes.gear_profiles.items;
+    let ember = profiles
+        .get(&(GearSlot::Weapon, GoalName::from("不熄之余烬")))
+        .expect("不熄之余烬 profile");
+    assert!(ember.event && ember.event_only);
+    assert_eq!(ember.start, Some(FloorProgress::Second));
+    assert_eq!(ember.finish, Some(FloorProgress::Third));
+
+    let cell = profiles
+        .get(&(GearSlot::Armor, GoalName::from("初生的细胞")))
+        .expect("初生的细胞 profile");
+    assert!(cell.event && cell.event_only);
+    assert_eq!(cell.start, Some(FloorProgress::Third));
+    assert_eq!(cell.finish, Some(FloorProgress::BeforeFinalBoss));
+
+    let echo = profiles
+        .get(&(GearSlot::Accessory, GoalName::from("森林回声")))
+        .expect("森林回声 profile");
+    assert!(echo.event && echo.event_only);
+    assert_eq!(echo.start, Some(FloorProgress::Third));
+    assert_eq!(echo.finish, Some(FloorProgress::BeforeFinalBoss));
+}

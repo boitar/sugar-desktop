@@ -694,11 +694,13 @@ fn mode(round: &Round) -> &'static str {
         (Chapter::Zero, Season::S3) => "零式 · S3",
         (Chapter::Zero, Season::S4) => "零式 · S4",
         (Chapter::Zero, Season::S5) => "零式 · S5",
+        (Chapter::Zero, Season::S6) => "零式 · S6",
         (_, Season::Unspecified) => "当前赛季",
         (_, Season::S1) => "S1",
         (_, Season::S3) => "S3",
         (_, Season::S4) => "S4",
         (_, Season::S5) => "S5",
+        (_, Season::S6) => "S6",
     }
 }
 

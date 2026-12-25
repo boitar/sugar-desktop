@@ -265,7 +265,7 @@ fn category(page: PageId) -> Option<&'static str> {
         Shop | Safety | Waypoint44 | Waypoint45 | Waypoint46 | Waypoint47 | Waypoint48
         | Waypoint49 | Waypoint50 | Clinic | ClinicReport => "商店休整",
         TabooOffer | MaskOffer | MaskEngraving | DesireReward | MemoryOffer | PromiseOffer
-        | Workshop | MemoryReplacement | MemoryUpgrade | BossChoice => "赛季玩法",
+        | Workshop | MemoryReplacement | MemoryUpgrade | BossChoice | S6Overlay => "赛季玩法",
         Confirmation | NetworkDialog | Notice | ItemReceipt | Announcement | CollapseNotice
         | PowerNotice => "通知弹窗",
         Settlement | CheckpointNotice | Escape | ExplorationResult | StorageList => "结算仓库",
@@ -364,7 +364,7 @@ mod tests {
         let mut samples = Sampler::default();
         let image = frame();
         let mut groups = std::collections::HashSet::new();
-        for id in 1..=76 {
+        for id in 1..=77 {
             let page = PageId::from_raw(id).unwrap();
             let mut view = diagnosis(3 * u64::from(id), page);
             assert!(samples.observe(true, &view, &image).is_none());

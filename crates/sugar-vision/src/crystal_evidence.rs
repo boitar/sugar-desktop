@@ -200,7 +200,9 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
                 body.strip_suffix("模糊的记忆").unwrap_or(&body),
                 "选择奖励时模糊记忆将超出模糊记忆超出时部分存储数据会发生变化"
                     | "选择奖励时模糊的记忆将超过上限模糊的记忆超过上限时部分存档资料将发生变异"
-            ) {
+            ) || (normalized_body.contains("确定要获得唯一卡牌吗")
+                && normalized_body.contains("唯一卡牌无法复制"))
+            {
                 return Some((ModalMeaning::RewardMemoryLimit, point));
             }
             let stripped_hide = normalized_body

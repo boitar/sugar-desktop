@@ -154,6 +154,7 @@ impl PlanView {
             Season::S3 => "S3",
             Season::S4 => "S4",
             Season::S5 => "S5",
+            Season::S6 => "S6",
         };
         Self {
             character: plan.character,

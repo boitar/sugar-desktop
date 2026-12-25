@@ -103,6 +103,24 @@ impl Recognizer<'_> {
                 break;
             }
         }
+        if page == Some(PageId::S6Overlay) {
+            evidence.s6.dish_bookmark = result
+                .frame
+                .markers
+                .get("s6DishBookmark")
+                .and_then(Value::as_bool)
+                == Some(true);
+            evidence.s6.gathering_ready = result
+                .frame
+                .markers
+                .get("s6GatheringReady")
+                .and_then(Value::as_bool);
+            evidence.s6.save_materials_ready = result
+                .frame
+                .markers
+                .get("s6SaveMaterialsReady")
+                .and_then(Value::as_bool);
+        }
         if page == Some(PageId::BossChoice) {
             evidence.s5.boss_ready = result
                 .frame

@@ -1828,17 +1828,29 @@ impl<'a> Recognizer<'a> {
         // When Delang Shop is present, the bottom-right hint wraps into two lines
         // ("請選擇1種想要在安全區域使用的功能。\n使用商店並不會消耗次數。"),
         // shifting the first line upward above y=568.
+        // Global TW Safe Zone & S6 Dispatch Support Station ("派遣支援所") recognition.
         if eval.top_season_mark() == Some(1)
-            && [(1130, 671), (1150, 671)]
+            && [(1090, 650), (1120, 650), (1090, 684), (1120, 684)]
                 .into_iter()
                 .all(|(x, y)| rgb_is(pixels, x, y, |rgb| rgb.into_iter().min().unwrap() >= 220))
-            && read_norm(Rect {
-                x: 1120,
-                y: 644,
-                w: 145,
-                h: 52,
+            && let Some(skip_text) = read_norm_site(
+                crate::OcrSite::EntryList,
+                Rect {
+                    x: 1085,
+                    y: 644,
+                    w: 180,
+                    h: 52,
+                },
+            )
+            .or_else(|| {
+                read_norm(Rect {
+                    x: 1085,
+                    y: 644,
+                    w: 180,
+                    h: 52,
+                })
             })
-            .is_some_and(|text| text.contains("跳过"))
+            && (skip_text.contains("跳过") || skip_text.contains("派遣支援"))
             && (read_norm_site(
                 crate::OcrSite::EntryList,
                 Rect {
@@ -1848,25 +1860,68 @@ impl<'a> Recognizer<'a> {
                     h: 96,
                 },
             )
-            .is_some_and(|text| text.contains("安全区域") || text.contains("使用商店"))
+            .is_some_and(|text| {
+                text.contains("安全区域")
+                    || text.contains("使用商店")
+                    || text.contains("派遣支援")
+            })
                 || read_norm(Rect {
                     x: 850,
                     y: 568,
                     w: 420,
                     h: 48,
                 })
-                .is_some_and(|text| text.contains("安全区域") || text.contains("使用商店"))
+                .is_some_and(|text| {
+                    text.contains("安全区域")
+                        || text.contains("使用商店")
+                        || text.contains("派遣支援")
+                })
                 || read_norm(Rect {
                     x: 840,
                     y: 526,
                     w: 430,
                     h: 46,
                 })
-                .is_some_and(|text| text.contains("安全区域")))
+                .is_some_and(|text| {
+                    text.contains("安全区域") || text.contains("派遣支援")
+                }))
         {
+            let is_dispatch = skip_text.contains("派遣支援");
             return Some(
                 Recognition::page(21, None, pixels, "安全区界面", "tw-safety-skip-button")
-                    .mark("safetyExitReady", json!(false)),
+                    .mark("safetyExitReady", json!(false))
+                    .mark("safetyDispatchStation", json!(is_dispatch)),
+            );
+        }
+        // Post-rest / post-service S6 Dispatch Support Station ("派遣支援所"):
+        // bottom-right pill turns orange ("▷ 派遣支援") and the 2-line hint disappears.
+        if eval.top_season_mark() == Some(1)
+            && [(1090, 660), (1120, 660), (1090, 684), (1120, 684)]
+                .into_iter()
+                .all(|(x, y)| rgb_is(pixels, x, y, rgb_orange))
+            && read_norm_site(
+                crate::OcrSite::EntryList,
+                Rect {
+                    x: 1085,
+                    y: 644,
+                    w: 180,
+                    h: 52,
+                },
+            )
+            .or_else(|| {
+                read_norm(Rect {
+                    x: 1085,
+                    y: 644,
+                    w: 180,
+                    h: 52,
+                })
+            })
+            .is_some_and(|text| text.contains("派遣支援"))
+        {
+            return Some(
+                Recognition::page(21, None, pixels, "安全区界面", "tw-safety-dispatch-exit")
+                    .mark("safetyExitReady", json!(true))
+                    .mark("safetyDispatchStation", json!(true)),
             );
         }
         // Season Activity hub ("銀河系災害").
@@ -1905,13 +1960,70 @@ impl<'a> Recognizer<'a> {
             ));
         }
         let header_area = Rect {
-            x: 420,
+            x: 350,
             y: 28,
-            w: 440,
+            w: 580,
             h: 88,
         };
-        let header = read_norm(header_area);
+        let right_confirm_orange = [(1090, 660), (1120, 660), (1090, 684), (1120, 684)]
+            .into_iter()
+            .filter(|&(x, y)| rgb_is(pixels, x, y, rgb_orange))
+            .count()
+            >= 3;
+        // S6 Dispatch Support mission select ("派遣支援" footer title + 3 mission cards + gray/orange confirm).
+        let dispatch_footer_area = Rect {
+            x: 520,
+            y: 640,
+            w: 240,
+            h: 64,
+        };
+        if [(60, 650), (120, 650), (60, 684), (120, 684)]
+            .into_iter()
+            .all(|(x, y)| rgb_is(pixels, x, y, |rgb| rgb.into_iter().min().unwrap() >= 220))
+            && read_norm_site(crate::OcrSite::EntryList, dispatch_footer_area)
+                .or_else(|| read_norm(dispatch_footer_area))
+                .is_some_and(|text| text.contains("派遣支援"))
+        {
+            return Some(
+                Recognition::page(
+                    77,
+                    Some(3),
+                    pixels,
+                    "S6 派遣支援",
+                    "tw-ocr-s6-dispatch-select",
+                )
+                .mark("s6GatheringReady", json!(right_confirm_orange)),
+            );
+        }
+        let header = read_norm_site(crate::OcrSite::EntryList, header_area)
+            .or_else(|| read_norm(header_area));
         if let Some(ref joined) = header {
+            if (joined.contains("料理加入书签") || (joined.contains("料理") && joined.contains("书签")))
+                && right_confirm_orange
+            {
+                return Some(
+                    Recognition::page(77, Some(1), pixels, "S6 料理书签", "tw-ocr-s6-dish-bookmark")
+                        .mark("s6DishBookmark", json!(true)),
+                );
+            }
+            if joined.contains("采集行动") {
+                return Some(
+                    Recognition::page(77, Some(2), pixels, "S6 采集行动", "tw-ocr-s6-gathering")
+                        .mark("s6GatheringReady", json!(right_confirm_orange)),
+                );
+            }
+            if joined.contains("选择保存材料") || joined.contains("保存材料") {
+                return Some(
+                    Recognition::page(
+                        77,
+                        Some(4),
+                        pixels,
+                        "S6 保存材料",
+                        "tw-ocr-s6-save-materials",
+                    )
+                    .mark("s6SaveMaterialsReady", json!(right_confirm_orange)),
+                );
+            }
             if joined.contains("记忆工坊")
                 || (joined.contains("记忆雕琢") && !self.bottom_confirm(pixels))
             {
@@ -2018,19 +2130,32 @@ impl<'a> Recognizer<'a> {
                 ));
             }
         }
-        // Global TW full-screen notice overlays ("點擊畫面可關閉視窗。").
-        if read_norm(Rect {
+        // Global TW full-screen notice overlays ("點擊畫面可關閉視窗。" / S6 "獲得道具").
+        // Widen horizontally to x=420..1020 so right-aligned S6 "完成任務" banners also match.
+        let notice_bottom_area = Rect {
+            x: 420,
+            y: 635,
+            w: 600,
+            h: 70,
+        };
+        let notice_loot_area = Rect {
             x: 480,
-            y: 646,
+            y: 210,
             w: 320,
-            h: 52,
-        })
-        .is_some_and(|text| {
-            text.contains("点击画面可关闭")
-                || text.contains("点击画面即可关闭")
-                || text.contains("点击画面关闭")
-                || text.contains("点击空白")
-        }) {
+            h: 60,
+        };
+        if read_norm_site(crate::OcrSite::EntryList, notice_bottom_area)
+            .or_else(|| read_norm(notice_bottom_area))
+            .is_some_and(|text| {
+                text.contains("点击画面可关闭")
+                    || text.contains("点击画面即可关闭")
+                    || text.contains("点击画面关闭")
+                    || text.contains("点击空白")
+            })
+            || read_norm_site(crate::OcrSite::EntryList, notice_loot_area)
+                .or_else(|| read_norm(notice_loot_area))
+                .is_some_and(|text| text.contains("获得道具"))
+        {
             let title = header.as_deref().unwrap_or("");
             if title.contains("纯白记忆") {
                 return Some(Recognition::page(

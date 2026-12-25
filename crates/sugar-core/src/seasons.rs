@@ -21,6 +21,7 @@ pub enum Season {
     S3,
     S4,
     S5,
+    S6,
 }
 
 impl Season {
@@ -30,6 +31,7 @@ impl Season {
             3 => Self::S3,
             4 => Self::S4,
             5 => Self::S5,
+            6 => Self::S6,
             _ => Self::Unspecified,
         }
     }
@@ -78,12 +80,20 @@ pub struct SeasonOption {
     pub memory_later: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct S6Evidence {
+    pub dish_bookmark: bool,
+    pub gathering_ready: Option<bool>,
+    pub save_materials_ready: Option<bool>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SeasonEvidence {
     pub s1: S1Evidence,
     pub s3: S3Evidence,
     pub s4: S4Evidence,
     pub s5: S5Evidence,
+    pub s6: S6Evidence,
     // Same ordering as the verified EventEvidence options, from their pinned catalog rows.
     pub event: Vec<SeasonOption>,
     pub floor: Option<FloorProgress>,
@@ -174,7 +184,7 @@ impl SeasonState {
             Season::S3 => Some(&mut self.s3),
             Season::S4 => Some(&mut self.s4),
             Season::S5 => Some(&mut self.s5),
-            Season::Unspecified => None,
+            Season::S6 | Season::Unspecified => None,
         }
     }
 
@@ -241,6 +251,44 @@ impl SeasonState {
         match ctx.frame.page {
             PageId::ExpandedMap => return self.s1.decide(ctx, cfg, ev, ledger, tx),
             PageId::DesireReward => return self.s4.decide(ctx, cfg, ev, ledger, tx),
+            PageId::S6Overlay => {
+                if ev.s6.dish_bookmark {
+                    return Some(tap(
+                        ActionTag::SimpleRewardConfirm,
+                        [1140, 672],
+                        Completion::Departed,
+                    ));
+                }
+                if let Some(ready) = ev.s6.save_materials_ready {
+                    return Some(if ready {
+                        tap(
+                            ActionTag::SimpleRewardConfirm,
+                            [1140, 672],
+                            Completion::Departed,
+                        )
+                    } else {
+                        // Tap "自動選擇" (Auto Select) at bottom-center; once ingredients are
+                        // selected the right "決定" button turns orange.
+                        tap(ActionTag::SelectCard, [675, 672], Completion::SamePage)
+                    });
+                }
+                return match ev.s6.gathering_ready {
+                    Some(false) => Some(tap(
+                        ActionTag::SelectCard,
+                        // [570, 340] lands cleanly on Card 1 in 1-/2-card layouts
+                        // (x=385..625) and on Card 2 in 3-card elite / dispatch layouts
+                        // (x=475..805 / x=518..762).
+                        [570, 340],
+                        Completion::SamePage,
+                    )),
+                    Some(true) => Some(tap(
+                        ActionTag::SimpleRewardConfirm,
+                        [1140, 672],
+                        Completion::Departed,
+                    )),
+                    None => None,
+                };
+            }
             _ => {}
         }
         if ctx.frame.page == PageId::Route

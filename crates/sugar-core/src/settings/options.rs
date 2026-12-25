@@ -791,7 +791,7 @@ impl SeasonSettings {
         let season = decimal(raw.get("season").unwrap_or(&Value::Null), "season")?;
         let mask = decimal(raw.get("mask").unwrap_or(&Value::Null), "mask")?;
         let memory = decimal(raw.get("memory").unwrap_or(&Value::Null), "memory")?;
-        if !(3..=5).contains(&season)
+        if !(3..=6).contains(&season)
             || !S3_INDICES.contains(&mask)
             || !S5_INDICES.contains(&memory)
             || season == 3 && selected != mask
@@ -816,11 +816,12 @@ impl SeasonSettings {
             || !routes.contains_key("5")
             || routes
                 .keys()
-                .any(|key| !matches!(key.as_str(), "3" | "4" | "5"))
+                .any(|key| !matches!(key.as_str(), "3" | "4" | "5" | "6"))
         {
             return Err(SettingsError::Invalid("season route priorities"));
         }
         routes.entry("4").or_insert(json!([]));
+        routes.entry("6").or_insert(json!([]));
         let s3 = S3Settings::read(raw.get("s3"), values, mask, catalog)?;
         raw.insert("s3".into(), json!(s3));
         // Older settings stored both powers in the same dropdown.
@@ -849,14 +850,14 @@ impl SeasonSettings {
         if out
             .route_weights
             .keys()
-            .any(|season| !(1..=5).contains(season))
+            .any(|season| !(1..=6).contains(season))
         {
             return Err(SettingsError::Invalid("season route weights"));
         }
         check_weights(out.route_weights.values())?;
         if out
             .codex_season
-            .is_some_and(|value| !(3..=5).contains(&value))
+            .is_some_and(|value| !(3..=6).contains(&value))
         {
             return Err(SettingsError::Invalid("codexSeason"));
         }

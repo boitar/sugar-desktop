@@ -523,7 +523,7 @@ pub struct MapConfig {
     pub route_order: Vec<RouteNode>,
     pub season_order: Vec<RouteNode>,
     pub general_weights: Option<[u8; 8]>,
-    pub season_weights: [Option<[u8; 8]>; 5],
+    pub season_weights: [Option<[u8; 8]>; 6],
     pub route_element: Option<u8>,
     pub order_mode: RouteOrderMode,
     pub use_saved_order: bool,
@@ -541,7 +541,7 @@ impl Default for MapConfig {
             route_order: Vec::new(),
             season_order: Vec::new(),
             general_weights: None,
-            season_weights: [None; 5],
+            season_weights: [None; 6],
             route_element: None,
             order_mode: RouteOrderMode::default(),
             use_saved_order: true,
@@ -558,7 +558,7 @@ impl MapConfig {
             return None;
         }
         if self.order_mode != RouteOrderMode::General {
-            if let Some(season @ 1..=5) = self.route_element
+            if let Some(season @ 1..=6) = self.route_element
                 && let Some(weights) = self.season_weights[usize::from(season - 1)]
             {
                 return Some((RouteWeightSource::Season(season), weights));

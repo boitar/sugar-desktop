@@ -55,6 +55,7 @@ pub struct EntryConfig {
     pub registered_formation: Option<RegisteredFormation>,
     pub enabled: bool,
     pub chapter: Chapter,
+    pub season: crate::seasons::Season,
     pub mode: TeamMode,
     pub reconnect: ReconnectPolicy,
     pub difficulty: SeasonDifficulty,
@@ -675,7 +676,12 @@ impl EntryState {
             SeasonActivity
                 if cfg.enabled && cfg.chapter == Chapter::Season && !self.home_required =>
             {
-                tap(EnterSeason, [391, 408], Completion::Departed)
+                let point = if cfg.season == crate::seasons::Season::S6 {
+                    [118, 608]
+                } else {
+                    [391, 408]
+                };
+                tap(EnterSeason, point, Completion::Departed)
             }
             SeasonActivity => back(),
             SeasonList => self.season_list(ctx, cfg, view),

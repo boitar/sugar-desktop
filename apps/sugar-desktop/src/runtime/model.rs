@@ -944,7 +944,7 @@ fn transition_name(transition: Option<SceneTransition>) -> Option<&'static str> 
 }
 
 pub(super) fn page_name(page: PageId) -> &'static str {
-    const NAMES: [&str; 76] = [
+    const NAMES: [&str; 77] = [
         "加载",
         "确认弹窗",
         "网络提示",
@@ -1021,6 +1021,7 @@ pub(super) fn page_name(page: PageId) -> &'static str {
         "展开地图",
         "独立出击",
         "主战员详情",
+        "赛季界面",
     ];
     NAMES[usize::from(page.raw() - 1)]
 }
@@ -1030,6 +1031,7 @@ pub(super) fn page_name(page: PageId) -> &'static str {
 fn notices_and_announcements_have_distinct_names() {
     assert_eq!(page_name(PageId::Notice), "提示");
     assert_eq!(page_name(PageId::Announcement), "公告");
+    assert_eq!(page_name(PageId::S6Overlay), "赛季界面");
 }
 
 #[derive(Clone, Debug, Serialize)]

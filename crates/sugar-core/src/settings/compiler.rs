@@ -143,7 +143,7 @@ impl SugarSettings {
         let season_cohorts = if chapter.season_chapter {
             Vec::new()
         } else {
-            [None, Some(1), Some(3), Some(4), Some(5)]
+            [None, Some(1), Some(3), Some(4), Some(5), Some(6)]
                 .into_iter()
                 .map(|element| {
                     if element == chapter.effective {
@@ -183,6 +183,9 @@ impl SugarSettings {
             } else {
                 Chapter::Zero
             },
+            season: chapter
+                .effective
+                .map_or(Season::Unspecified, Season::from_element),
             mode: if controls.index(24) == 0 {
                 TeamMode::Normal
             } else {
@@ -572,10 +575,11 @@ impl SugarSettings {
         let values = self.controls();
         let settings = self.season();
         if values.index(22) == 0 {
+            let live_season = if settings.season == 6 { 6 } else { 5 };
             return ChapterSettings {
                 season_chapter: true,
-                effective: Some(5),
-                event_season: Some(5),
+                effective: Some(live_season),
+                event_season: Some(live_season),
                 map: None,
             };
         }
@@ -597,7 +601,7 @@ impl SugarSettings {
             None
         };
         let effective = match element {
-            Some(index) => Some(index).filter(|value| (3..=5).contains(value)),
+            Some(index) => Some(index).filter(|value| (3..=6).contains(value)),
             None => Some(settings.codex_season.unwrap_or(settings.season)),
         };
         ChapterSettings {

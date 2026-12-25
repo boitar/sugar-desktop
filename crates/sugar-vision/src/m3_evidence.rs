@@ -1191,42 +1191,64 @@ impl Recognizer<'_> {
                     after_meditation || out.route.safety.rest_unavailable == Some(true);
                 out.route.safety.exit_ready = (flag("safetyExitReady") || after_meditation)
                     && (!needs_unlock || safety_controls_ready(pixels));
+                let dispatch_station = flag("safetyDispatchStation");
                 let rule_shop = self.rule_safety_shop(pixels);
-                out.route.safety.shop_present = if rule_shop == Some(true) {
-                    Some(true)
-                } else if tw_ocr.is_some() {
-                    let sign_area = private
-                        .safety_shop_title
-                        .get("rect")
-                        .and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok())
-                        .map_or(
-                            Rect {
-                                x: 370,
-                                y: 65,
-                                w: 200,
-                                h: 60,
-                            },
-                            |[x, y, w, h]| Rect {
-                                x: (x - 40).max(0),
-                                y: (y - 14).max(0),
-                                w: w + 86,
-                                h: h + 24,
-                            },
-                        );
-                    let sign_present = read_tw(sign_area)
-                        .is_some_and(|t| t.contains("德朗") || t.contains("商店"));
-                    let hint_present = !sign_present
-                        && read_tw(Rect {
-                            x: 840,
-                            y: 568,
-                            w: 430,
-                            h: 48,
+                if dispatch_station {
+                    let s6_shop = read_tw(Rect {
+                        x: 320,
+                        y: 68,
+                        w: 300,
+                        h: 64,
+                    })
+                    .is_some_and(|t| t.contains("德朗") || t.contains("商店"))
+                        || read_tw(Rect {
+                            x: 830,
+                            y: 524,
+                            w: 440,
+                            h: 96,
                         })
                         .is_some_and(|t| t.contains("使用商店"));
-                    Some(sign_present || hint_present)
+                    out.route.safety.shop_present = Some(s6_shop);
+                    if s6_shop {
+                        out.route.safety.shop_point = Some(LogicalPoint::new(465, 97));
+                    }
                 } else {
-                    rule_shop
-                };
+                    out.route.safety.shop_present = if rule_shop == Some(true) {
+                        Some(true)
+                    } else if tw_ocr.is_some() {
+                        let sign_area = private
+                            .safety_shop_title
+                            .get("rect")
+                            .and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok())
+                            .map_or(
+                                Rect {
+                                    x: 370,
+                                    y: 65,
+                                    w: 200,
+                                    h: 60,
+                                },
+                                |[x, y, w, h]| Rect {
+                                    x: (x - 40).max(0),
+                                    y: (y - 14).max(0),
+                                    w: w + 86,
+                                    h: h + 24,
+                                },
+                            );
+                        let sign_present = read_tw(sign_area)
+                            .is_some_and(|t| t.contains("德朗") || t.contains("商店"));
+                        let hint_present = !sign_present
+                            && read_tw(Rect {
+                                x: 840,
+                                y: 568,
+                                w: 430,
+                                h: 48,
+                            })
+                            .is_some_and(|t| t.contains("使用商店"));
+                        Some(sign_present || hint_present)
+                    } else {
+                        rule_shop
+                    };
+                }
                 out.route.safety.meditation_credits = read(shop_credit_rect(pixels), false);
                 out.route.safety.gold = gold_state(pixels, &json!(private.safety_gold_flash), None);
             }

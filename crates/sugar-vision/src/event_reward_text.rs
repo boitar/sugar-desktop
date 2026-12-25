@@ -118,19 +118,26 @@ fn catalog_feature(line: &str) -> Option<Feature<'_>> {
 
 fn seen_feature(line: &str) -> Option<Feature<'_>> {
     use Feature::*;
-    if let Some(value) = line.strip_prefix("信用点不足") {
+    if let Some(value) = line
+        .strip_prefix("信用点数不足")
+        .or_else(|| line.strip_prefix("信用点不足"))
+    {
         return Some(CreditRequirement(number(value)?));
     }
-    if let Some(value) = line.strip_prefix("信用点") {
+    if let Some(value) = line
+        .strip_prefix("信用点数")
+        .or_else(|| line.strip_prefix("信用点"))
+    {
         return Some(Credits(metric(value)?));
     }
-    if let Some(value) = line
-        .strip_prefix("消耗")
-        .and_then(|value| value.strip_suffix("信用点"))
-    {
+    if let Some(value) = line.strip_prefix("消耗").and_then(|value| {
+        value
+            .strip_suffix("信用点数")
+            .or_else(|| value.strip_suffix("信用点"))
+    }) {
         return Some(Credits(-i16::try_from(number(value)?).ok()?));
     }
-    for prefix in ["所有主战员", "己方", ""] {
+    for prefix in ["所有主战员", "所有战斗员", "全体战斗员", "己方", "友军", ""] {
         if let Some(value) = line
             .strip_prefix(prefix)
             .and_then(|line| line.strip_prefix("压力"))
@@ -138,10 +145,16 @@ fn seen_feature(line: &str) -> Option<Feature<'_>> {
             return Some(Pressure(metric(value)?));
         }
     }
-    if let Some(value) = line.strip_prefix("最大生命值") {
+    if let Some(value) = line
+        .strip_prefix("最大生命值")
+        .or_else(|| line.strip_prefix("最大HP"))
+    {
         return Some(MaxHealth(metric(value.strip_suffix('%')?)?));
     }
-    if let Some(value) = line.strip_prefix("生命值") {
+    if let Some(value) = line
+        .strip_prefix("生命值")
+        .or_else(|| line.strip_prefix("HP"))
+    {
         return Some(Health(metric(value.strip_suffix('%')?)?));
     }
     if let Some(name) = bracketed(line, "获得装备[") {
@@ -171,6 +184,7 @@ fn seen_feature(line: &str) -> Option<Feature<'_>> {
         ("随机", false),
         ("选择", true),
         ("移除", false),
+        ("删除", false),
         ("复制", false),
     ] {
         if let Some((count, rest)) = line
@@ -179,9 +193,9 @@ fn seen_feature(line: &str) -> Option<Feature<'_>> {
         {
             let count = number(count)?;
             return match (prefix, rest) {
-                ("移除", "所选卡牌") => Some(Remove(count)),
-                ("复制", "所选卡牌") => Some(Copy(count)),
-                (_, "卡牌闪光") if matches!(prefix, "随机" | "选择") => {
+                ("移除" | "删除", "所选卡牌" | "选择的卡牌" | "选定卡牌") => Some(Remove(count)),
+                ("复制", "所选卡牌" | "选择的卡牌" | "选定卡牌") => Some(Copy(count)),
+                (_, "卡牌闪光" | "卡牌灵光一闪") if matches!(prefix, "随机" | "选择") => {
                     Some(Flash("普通", selected, count))
                 }
                 _ => None,
@@ -190,14 +204,25 @@ fn seen_feature(line: &str) -> Option<Feature<'_>> {
     }
     let (count, target) = line
         .strip_prefix("赋予")?
-        .strip_suffix("闪光")?
+        .strip_suffix("灵光一闪")
+        .or_else(|| line.strip_prefix("赋予")?.strip_suffix("闪光"))?
         .split_once('张')?;
     let (kind, selected) = if let Some(kind) = target.strip_prefix("随机卡牌") {
         (kind, false)
     } else {
-        (target.strip_prefix("所选卡牌")?, true)
+        (
+            target
+                .strip_prefix("所选卡牌")
+                .or_else(|| target.strip_prefix("选择的卡牌"))
+                .or_else(|| target.strip_prefix("选定卡牌"))?,
+            true,
+        )
     };
-    let kind = if kind.is_empty() { "普通" } else { kind };
+    let kind = match kind {
+        "" => "普通",
+        "赛克瑞德" => "瑟克洛斯",
+        other => other,
+    };
     matches!(kind, "普通" | "瑟克洛斯" | "卡利戈" | "维托尔").then_some(Flash(
         kind,
         selected,
@@ -230,7 +255,10 @@ pub(super) fn dice_named_gear(body: &str) -> impl Iterator<Item = &str> {
     ["成功时", "失败时"]
         .into_iter()
         .filter_map(move |condition| {
-            let dice = body.strip_prefix("滚动骰子")?;
+            let dice = body
+                .strip_prefix("滚动骰子")
+                .or_else(|| body.strip_prefix("投掷骰子"))
+                .or_else(|| body.strip_prefix("掷骰子"))?;
             if !dice.starts_with(|c: char| c.is_ascii_digit()) {
                 return None;
             }

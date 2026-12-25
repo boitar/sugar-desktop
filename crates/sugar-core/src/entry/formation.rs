@@ -117,6 +117,7 @@ const ROSTER: &[(&str, FormationJob)] = &[
     ("蕾伊", FormationJob::Controller),
     ("蒂菲拉", FormationJob::Controller),
     ("布蕾兹贝尔", FormationJob::Controller),
+    ("伊瑟雅", FormationJob::Controller),
 ];
 
 impl CultivationTarget {

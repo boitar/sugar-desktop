@@ -2145,7 +2145,7 @@ mod tests {
         );
         assert_eq!(
             round.routes.map.season_weights,
-            [Some([1; 8]), Some([2; 8]), None, None, Some([0; 8])]
+            [Some([1; 8]), Some([2; 8]), None, None, Some([0; 8]), None]
         );
         assert_eq!(
             round.season.s3.stage_weights.get(&S3Stage::HuntOctopus),

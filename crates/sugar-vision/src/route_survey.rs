@@ -164,7 +164,7 @@ fn centers(pixels: Pixels<'_>) -> Option<Vec<i32>> {
         // The short final floor can contain only two regular nodes. Use
         // its start pin and three visible links instead of the grid density.
         let [start, next, last] = [178, 342, 506];
-        return ROWS.into_iter().find_map(|y| {
+        if let Some(short) = ROWS.into_iter().find_map(|y| {
             if !start_pin(pixels, start, y) {
                 return None;
             }
@@ -173,7 +173,15 @@ fn centers(pixels: Pixels<'_>) -> Option<Vec<i32>> {
                 && connected(pixels, next, y, y) == Some(true)
                 && connected(pixels, last, y, boss_y) == Some(true))
             .then(|| vec![start, next, last])
-        });
+        }) {
+            return Some(short);
+        }
+        // S6 Floor 2 can open with a linear single-path chain where only 6-7 active
+        // colored nodes sit in the viewport (peak 5..=8). Accept the phase grid only
+        // when a confirmed start pin sits on one of its first two columns.
+        if peak < 5 {
+            return None;
+        }
     }
     let phase = counts.iter().position(|&count| count == peak)? as i32;
     let adjacent: Vec<_> = (-3..=3)
@@ -181,14 +189,21 @@ fn centers(pixels: Pixels<'_>) -> Option<Vec<i32>> {
         .collect();
     let shift =
         (f64::from(adjacent.iter().sum::<i32>()) / adjacent.len() as f64).round_ties_even() as i32;
-    Some(
-        ((phase + shift).rem_euclid(STRIDE as i32)..WIDTH)
-            .step_by(STRIDE)
-            // The fade starts before the physical screen edge and can hide a single node
-            // while leaving the other rows visible. Leave those columns to the next view.
-            .filter(|x| (90..1150).contains(x))
-            .collect(),
-    )
+    let cols: Vec<i32> = ((phase + shift).rem_euclid(STRIDE as i32)..WIDTH)
+        .step_by(STRIDE)
+        // The fade starts before the physical screen edge and can hide a single node
+        // while leaving the other rows visible. Leave those columns to the next view.
+        .filter(|x| (90..1150).contains(x))
+        .collect();
+    if peak < 9
+        && !cols
+            .iter()
+            .take(2)
+            .any(|&x| ROWS.into_iter().any(|y| start_pin(pixels, x, y)))
+    {
+        return None;
+    }
+    Some(cols)
 }
 
 fn start_pin(pixels: Pixels<'_>, x: i32, y: i32) -> bool {

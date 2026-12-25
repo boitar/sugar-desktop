@@ -171,7 +171,7 @@ impl BuildPlan {
                 Season::S3 => masks(round, &upgrades),
                 Season::S4 => desire(round, &upgrades),
                 Season::S5 => memory(round, &upgrades),
-                Season::Unspecified => general(round, &upgrades),
+                Season::S6 | Season::Unspecified => general(round, &upgrades),
             }
         };
         let character = round.config.entry.auto_character;
@@ -195,8 +195,15 @@ impl BuildPlan {
             }
         });
         let map = round.config.run_map().or_else(|| {
-            (round.config.entry.chapter == Chapter::Season && season == Season::S5)
-                .then_some("天幕")
+            if round.config.entry.chapter == Chapter::Season {
+                match season {
+                    Season::S6 => Some("播种进化"),
+                    Season::S5 => Some("天幕"),
+                    _ => None,
+                }
+            } else {
+                None
+            }
         });
         Self {
             character,

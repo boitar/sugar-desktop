@@ -45,6 +45,7 @@ pub struct SafetyEvidence {
     pub escaping: bool,
     pub boss_shop_checkpoint_exit: bool,
     pub shop_present: Option<bool>,
+    pub shop_point: Option<LogicalPoint>,
     pub arrival: Option<SafetyArrival>,
     pub returned_from_shop: bool,
     pub meditation_allowed: bool,
@@ -199,6 +200,7 @@ impl RouteSafety {
                     .map(|arrival| arrival.has_shop)
                     .or(view.shop_present)
             };
+            let shop = view.shop_point.unwrap_or(SHOP);
             if present.is_none() && self.shop_probe.is_none() {
                 self.shop_probe = Some(Probe {
                     sequence: ctx.frame.sequence,
@@ -206,7 +208,7 @@ impl RouteSafety {
                 });
                 return offer(
                     ActionTag::SafetyShopProbe,
-                    SHOP,
+                    shop,
                     Completion::Page(PageId::Shop),
                 );
             }
@@ -215,7 +217,7 @@ impl RouteSafety {
                 self.shop_arrival = arrival;
                 return offer(
                     ActionTag::OpenSafetyShop,
-                    SHOP,
+                    shop,
                     Completion::Page(PageId::Shop),
                 );
             }
