@@ -60,8 +60,8 @@ TW_README_TEMPLATE = """友纪战力巡查终端 · 国际服繁中版 ({tag})
 3. 推荐双击「启动-繁中版.cmd」启动：数据与设置会自动隔离保存在本目录下的 data\\，不会与国服版 %LOCALAPPDATA% 中的旧配置冲突。
 
 本发布包已内置：
-- {exe_name}（含国际服繁中 UI/OCR 识别规则、S5 卡厄思连刷与常规出击全流程适配）
-- resources/runtime-data.zip（双服资源 + 国际服繁中文本投影库）
+- {exe_name}（含国际服繁中 UI/OCR 识别规则、S5/S6 银河系灾害卡厄思连刷与常规出击全流程适配）
+- resources/runtime-data.zip（双服资源 + 国际服繁中 S6 文本投影库与装备路线档案）
 - models/ppocr/（上游 PP-OCRv5 18,383 字符模型 + DirectML 加速库，完整覆盖繁中游戏字库）
 
 源码与问题反馈：
@@ -362,8 +362,8 @@ def render_release_notes(
    - 会自动将数据目录隔离至本目录下的 `data\\`，避免与国服版 `%LOCALAPPDATA%` 中的旧配置互相覆盖。
 
 ### 本包内置内容
-- **`{EXE_NAME}`**：国际服繁中全流程适配版本（提交 `{short_commit}`），涵盖主界面、常规出击（战斗/事件/结算）、S5 卡厄思连刷（编队、路线、商店、核心层、记忆工坊、治疗中心、最终首领与结算）及繁中 OCR/UI 规则。
-- **`resources/runtime-data.zip`**：双服运行资源 + 国际服繁中文本投影库。
+- **`{EXE_NAME}`**：国际服繁中全流程适配版本（提交 `{short_commit}`），涵盖主界面、常规出击（战斗/事件/结算）、**S6 银河系灾害（播种进化 / 伊瑟雅 / 派遣支援所 / 採集行動 / 派遣支援 / 保存材料 / 伴生卡牌装备核销）**、S5 卡厄思连刷及繁中 OCR/UI 规则。
+- **`resources/runtime-data.zip`**：双服运行资源 + 国际服繁中 S6 官方文本投影库与 17 件 S6 装备路线档案。
 - **`models/ppocr/`**：上游 PP-OCRv5 18,383 字符识别模型 + DirectML 加速库，完整覆盖繁中游戏字库。
 
 ### SHA-256 校验值
