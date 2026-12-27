@@ -114,7 +114,7 @@ pub(crate) fn classify(lines: &[OcrLine]) -> DialogText {
         } else if ["再次观测", "重新观测"]
             .iter()
             .any(|word| dialog_body.contains(word))
-            && ["词条", "170", "重新", "难度", "PT"]
+            && ["词条", "170", "180", "重新", "难度", "PT", "pt", "进行再次观测", "消耗"]
                 .iter()
                 .any(|word| dialog_body.contains(word))
         {

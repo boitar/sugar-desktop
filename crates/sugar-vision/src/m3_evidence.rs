@@ -483,6 +483,12 @@ impl Recognizer<'_> {
             && dialog_lines
                 .as_deref()
                 .is_some_and(crate::codex_evidence::god_modal_from_dialog);
+        let observation_modal = text.crystal.is_none()
+            && !text.mentions_premium_currency
+            && text.confirm.is_some()
+            && dialog_lines
+                .as_deref()
+                .is_some_and(crate::codex_evidence::observation_modal_from_dialog);
         out.dialog_ocr_lines = dialog_lines
             .iter()
             .flatten()
@@ -542,6 +548,16 @@ impl Recognizer<'_> {
             context.ocr,
             |_| god_no_storage,
         );
+        if out.codex.modal.is_none()
+            && observation_modal
+            && result.frame.markers.get("networkRetry") != Some(&Value::Bool(true))
+            && matches!(
+                PageId::from_raw(result.frame.page_id),
+                Some(PageId::Confirmation | PageId::NetworkDialog | PageId::Unknown) | None
+            )
+        {
+            out.codex.modal = Some(sugar_core::codex_entry::CodexModal::Observation);
+        }
         if result.frame.known && !result.frame.incomplete {
             out.route.safety.meditation_allowed = context.config.routes.safety.prefer_meditation
                 && !context.config.routes.safety.collecting;

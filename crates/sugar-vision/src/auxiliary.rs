@@ -131,13 +131,7 @@ pub(crate) fn storage_pt(
                     h: row.h + 6,
                 },
             )?;
-            let text = text
-                .trim_start_matches(['·', '•', '・', '.', '-'])
-                .to_ascii_lowercase();
-            let digits = text.strip_prefix("存储数据保存上限")?.strip_suffix("pt")?;
-            (digits.len() >= 3 && digits.bytes().all(|ch| ch.is_ascii_digit()))
-                .then(|| digits.parse::<u16>().ok())
-                .flatten()
+            storage_pt_from_text(&text)
         });
         if let Some(value) = value
             && verified.replace(value).is_some()
@@ -146,6 +140,24 @@ pub(crate) fn storage_pt(
         }
     }
     verified
+}
+
+pub(crate) fn storage_pt_from_text(text: &str) -> Option<u16> {
+    let normalized: String = text
+        .trim_start_matches(['·', '•', '・', '‧', '∙', '.', '-'])
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(crate::item_ocr::simplified_char)
+        .collect();
+    let lowered = normalized.to_ascii_lowercase();
+    let body = lowered
+        .strip_prefix("存储数据保存上限")
+        .or_else(|| lowered.strip_prefix("存档资料储存上限"))
+        .or_else(|| lowered.strip_prefix("存档资料保存上限"))?;
+    let digits = body.trim_end_matches(['。', '.']).strip_suffix("pt")?;
+    (digits.len() >= 3 && digits.bytes().all(|ch| ch.is_ascii_digit()))
+        .then(|| digits.parse::<u16>().ok())
+        .flatten()
 }
 
 fn pt_glyph_value(sample: &Glyph, entry: &Entry) -> Option<u16> {
@@ -1143,5 +1155,25 @@ pub fn route_link(
         None
     } else {
         Some(0)
+    }
+}
+
+#[cfg(test)]
+mod pt_tests {
+    use super::storage_pt_from_text;
+
+    #[test]
+    fn storage_pt_from_text_accepts_cn_and_tw_prefixes() {
+        for (raw, expected) in [
+            ("·存储数据保存上限170pt", Some(170)),
+            ("· 存檔資料儲存上限160pt", Some(160)),
+            ("·存檔資料儲存上限 180 PT", Some(180)),
+            ("•存档资料保存上限150pt", Some(150)),
+            ("·稀有命運觸發率增加50%", None),
+            ("·存檔資料儲存上限90pt", None),
+            ("無法獲得存檔資料", None),
+        ] {
+            assert_eq!(storage_pt_from_text(raw), expected, "{raw}");
+        }
     }
 }

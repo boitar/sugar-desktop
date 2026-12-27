@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use sugar_assets::Assets;
 use sugar_core::{
     EventQuotas, GearSlot, GoalActor, GoalConfig, GoalLedger, GoalName, GoalSection, LogicalPoint,
-    PageId, modal::ModalMeaning, round::RoundConfig, route_map::FloorProgress,
+    PageId,
+    codex_affixes::{AffixExclusions, AffixFamily, VisibleAffix},
+    modal::ModalMeaning,
+    round::RoundConfig,
+    route_map::FloorProgress,
 };
 use sugar_ocr_onnx::{
     DETECTOR_FILE, DICTIONARY_FILE, LocalOcr, ModelConfig, ModelHashes, RECOGNIZER_FILE,
@@ -263,4 +267,68 @@ fn verify_s6_live_captures_with_real_onnx_ocr() {
         notice_key.starts_with("notice:获得道具提示::"),
         "expected distinct loot noticeKey, got {notice_key:?}"
     );
+
+    // 19. S6 SeasonList Difficulty VIII with PT minimum + affix exclusions enabled:
+    // verifies TW storage_pt (160pt), plain-text S6 modifiers (4 affixes, 0 unread, bottom_clear),
+    // and TW 再次觀測 purple refresh button readiness.
+    let mut s6_filter_cfg = round_cfg.clone();
+    s6_filter_cfg.codex.season_minimum_pt = 170;
+    s6_filter_cfg.codex.season_exclusions = AffixExclusions::new([(AffixFamily::Careless, 1)]);
+    let diff8_frame = load_frame_1280x720(r"E:\gua\czn\tw-data\fixtures\s6\s6_diff8.png");
+    let mut diff8_session = Session::default();
+    let diff8_rec = recognizer.read_live(&diff8_frame, &mut diff8_session, &vision, &ocr);
+    let diff8_obs = recognizer.round_observation(
+        &diff8_frame,
+        &vision,
+        &diff8_rec,
+        RoundVisionContext {
+            config: &s6_filter_cfg,
+            goals: &goals,
+            generation: 1,
+            ocr: Some(&ocr),
+            skip_confirmation_ocr: false,
+            expects_free_equipment: false,
+        },
+    );
+    println!(
+        "[s6_diff8] page={} pt={:?} refresh={:?} affixes={:?}",
+        diff8_rec.frame.page_id,
+        diff8_obs.codex.season_pt,
+        diff8_obs.codex.season_refresh_ready,
+        diff8_obs.codex.season_affixes,
+    );
+    assert_eq!(diff8_rec.frame.page_id, PageId::SeasonList.raw());
+    assert_eq!(diff8_obs.codex.season_pt, Some(160));
+    assert_eq!(diff8_obs.codex.season_refresh_ready, Some(true));
+    let affixes = diff8_obs
+        .codex
+        .season_affixes
+        .as_ref()
+        .expect("S6 plain-text season affixes should be parsed");
+    assert!(affixes.bottom_clear, "bottom_clear should be true");
+    assert_eq!(affixes.unread_rows, 0, "expected 0 unread affix rows");
+    for expected in [
+        VisibleAffix {
+            family: AffixFamily::Tyrant,
+            tier: 4,
+        },
+        VisibleAffix {
+            family: AffixFamily::Decay,
+            tier: 1,
+        },
+        VisibleAffix {
+            family: AffixFamily::Careless,
+            tier: 1,
+        },
+        VisibleAffix {
+            family: AffixFamily::Revenge,
+            tier: 2,
+        },
+    ] {
+        assert!(
+            affixes.visible.contains(&expected),
+            "missing expected affix {expected:?} in {:?}",
+            affixes.visible
+        );
+    }
 }

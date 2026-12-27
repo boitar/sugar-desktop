@@ -79,7 +79,7 @@ impl Recognizer<'_> {
                 page,
                 Some(PageId::Confirmation | PageId::NetworkDialog | PageId::Unknown) | None
             )
-            && season_refresh(pixels, entry, true) == Some(true)
+            && season_refresh(pixels, entry, true, None) == Some(true)
         {
             out.modal = Some(CodexModal::Observation);
             return out;
@@ -128,9 +128,11 @@ impl Recognizer<'_> {
                             pixels,
                             entry,
                             entry_ocr::for_site(ocr, OcrSite::AffixTag),
+                            None,
                             // The empty footer below y=568 does not belong to
                             // the scroll viewport and cannot prove its end.
                             rect(899, 270, 345, 298),
+                            false,
                         );
                     }
                 }
@@ -289,22 +291,26 @@ impl Recognizer<'_> {
                     .first()
                     .and_then(|row| rect_json(&row["rect"]))
                 {
-                    // The amount has descenders on some mainland captures.
+                    // The amount has descenders on some mainland captures and
+                    // slightly wider glyph metrics on Global TW fonts.
                     let area = Rect {
+                        w: area.w + 16,
                         h: area.h + 4,
                         ..area
                     };
                     out.season_pt = storage_pt(pixels, entry, area, 897, provider);
                 }
                 if settings.checks_season_entry() {
-                    out.season_refresh_ready = season_refresh(pixels, entry, false);
+                    out.season_refresh_ready = season_refresh(pixels, entry, false, ocr);
                 }
                 if settings.checks_season_affixes() {
                     out.season_affixes = detail_affixes(
                         pixels,
                         entry,
                         entry_ocr::for_site(ocr, OcrSite::AffixTag),
+                        entry_ocr::for_site(ocr, OcrSite::EntryList),
                         rect(900, 345, 345, 201),
+                        true,
                     );
                 }
             }
@@ -867,7 +873,12 @@ fn season_fingerprint(pixels: Pixels<'_>) -> Option<BoardFingerprint> {
     bits.contains(&1).then(|| hash(bits))
 }
 
-fn season_refresh(pixels: Pixels<'_>, entry: &Entry, confirm: bool) -> Option<bool> {
+fn season_refresh(
+    pixels: Pixels<'_>,
+    entry: &Entry,
+    confirm: bool,
+    ocr: Option<&dyn OcrProvider>,
+) -> Option<bool> {
     let matches = |key: &str, x: i32, y: i32| {
         let model = entry.season_refresh.get(key)?;
         let [left, top, _, _] = coords::<4>(&model["rect"])?;
@@ -891,6 +902,65 @@ fn season_refresh(pixels: Pixels<'_>, entry: &Entry, confirm: bool) -> Option<bo
                 return Some(true);
             }
         }
+        // Global TW ("再次觀測") differs slightly in glyph stroke at (1012, 572).
+        // Verify active purple button borders, non-red cost text, and OCR text.
+        let purple_button = [
+            (922, 561),
+            (967, 561),
+            (1012, 561),
+            (922, 583),
+            (967, 583),
+            (1012, 583),
+        ]
+        .into_iter()
+        .all(|(x, y)| {
+            pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+                b >= 180 && i16::from(b) > i16::from(r) + 45 && i16::from(r) > i16::from(g) + 12
+            })
+        });
+        if purple_button {
+            let mut red_cost_pixels = 0usize;
+            for y in 560..=585 {
+                for x in 1195..=1245 {
+                    if pixels.absolute(x, y).is_some_and(|[r, g, b]| {
+                        r >= 180
+                            && i16::from(r) > i16::from(g) + 50
+                            && i16::from(r) > i16::from(b) + 50
+                    }) {
+                        red_cost_pixels += 1;
+                    }
+                }
+            }
+            if red_cost_pixels < 6 {
+                let label_area = rect(920, 554, 145, 38);
+                let label_matches = entry_ocr::for_site(ocr, OcrSite::EntryList)
+                    .and_then(|provider| {
+                        entry_ocr::lines(pixels, provider, OcrSite::EntryList, label_area)
+                    })
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .flat_map(|line| entry_ocr::normalize(&line.text).chars().collect::<Vec<_>>())
+                            .map(crate::item_ocr::simplified_char)
+                            .collect::<String>()
+                    })
+                    .or_else(|| {
+                        entry_ocr::for_site(ocr, OcrSite::EntryTitle)
+                            .and_then(|provider| {
+                                entry_ocr::line(pixels, provider, OcrSite::EntryTitle, label_area)
+                            })
+                            .map(|text| {
+                                text.chars()
+                                    .map(crate::item_ocr::simplified_char)
+                                    .collect::<String>()
+                            })
+                    })
+                    .is_some_and(|text| text.contains("再次观测"));
+                if label_matches {
+                    return Some(true);
+                }
+            }
+        }
         return Some(false);
     }
     if matches("dialog", 0, 0)? {
@@ -906,6 +976,29 @@ fn season_refresh(pixels: Pixels<'_>, entry: &Entry, confirm: bool) -> Option<bo
         }
     }
     Some(true)
+}
+
+pub(crate) fn observation_modal_from_dialog(lines: &[OcrLine]) -> bool {
+    let text: String = lines
+        .iter()
+        .filter(|line| {
+            line.rect.is_none_or(|[left, top, right, bottom]| {
+                left >= 0.0
+                    && right <= f64::from(DIALOG.w)
+                    && top >= 50.0
+                    && bottom <= 280.0
+            })
+        })
+        .flat_map(|line| line.text.chars())
+        .filter(|ch| !ch.is_whitespace())
+        .map(crate::item_ocr::simplified_char)
+        .collect();
+    let mentions_refresh =
+        text.contains("进行再次观测") || (text.contains("再次观测") && text.contains("消耗"));
+    let forbidden = ["不足", "无法", "购买", "水晶", "晶石", "晶钻", "埃忒耳"]
+        .iter()
+        .any(|word| text.contains(word));
+    mentions_refresh && !forbidden
 }
 
 pub(crate) fn god_modal_from_dialog(lines: &[OcrLine]) -> bool {
@@ -986,7 +1079,9 @@ fn detail_affixes(
     pixels: Pixels<'_>,
     entry: &Entry,
     ocr: Option<&dyn OcrProvider>,
+    list_ocr: Option<&dyn OcrProvider>,
     area: Rect,
+    allow_plain_desc: bool,
 ) -> Option<AffixEvidence> {
     let crop = pixels.crop(area)?;
     let height = usize::try_from(crop.height()).ok()?;
@@ -1104,9 +1199,104 @@ fn detail_affixes(
     .filter(|(lo, hi)| hi - lo >= 4)
     .count();
     let unread = unmatched + usize::from(ocr.is_some() && obscured_tag_column(crop));
+    if allow_plain_desc && regions.is_empty() && unmatched == 0 {
+        if let Some(provider) = list_ocr
+            && let Some(plain) = plain_season_affixes(pixels, provider, area)
+        {
+            return Some(plain);
+        }
+    }
     evidence.unread_rows += unread;
     evidence.unread_full_rows += unread;
     evidence.bottom_clear = !evidence.visible.is_empty()
+        && !(height - 3..height)
+            .any(|y| (0..area.w).any(|x| crop.rgb(x, y as i32).into_iter().any(|c| c < 188)));
+    Some(evidence)
+}
+
+fn plain_season_affixes(
+    pixels: Pixels<'_>,
+    provider: &dyn OcrProvider,
+    area: Rect,
+) -> Option<AffixEvidence> {
+    let crop = pixels.crop(area)?;
+    let height = usize::try_from(crop.height()).ok()?;
+    let mut lines = entry_ocr::lines(pixels, provider, OcrSite::EntryList, area)?;
+    lines.retain(|line| !entry_ocr::normalize(&line.text).is_empty());
+    if lines.is_empty() {
+        return None;
+    }
+    lines.sort_by(|a, b| {
+        let at = a.rect.map_or(0.0, |r| r[1]);
+        let bt = b.rect.map_or(0.0, |r| r[1]);
+        let al = a.rect.map_or(0.0, |r| r[0]);
+        let bl = b.rect.map_or(0.0, |r| r[0]);
+        at.total_cmp(&bt).then_with(|| al.total_cmp(&bl))
+    });
+    // Reorder same-row horizontal fragments strictly left-to-right.
+    let mut row_start = 0usize;
+    while row_start < lines.len() {
+        let base_top = lines[row_start].rect.map_or(0.0, |r| r[1]);
+        let mut row_end = row_start + 1;
+        while row_end < lines.len() {
+            let top = lines[row_end].rect.map_or(0.0, |r| r[1]);
+            if (top - base_top).abs() <= 8.0 {
+                row_end += 1;
+            } else {
+                break;
+            }
+        }
+        lines[row_start..row_end].sort_by(|a, b| {
+            let al = a.rect.map_or(0.0, |r| r[0]);
+            let bl = b.rect.map_or(0.0, |r| r[0]);
+            al.total_cmp(&bl)
+        });
+        row_start = row_end;
+    }
+
+    // Group wrapped lines belonging to the same bullet item using either an OCR'd
+    // leading bullet character or dark bullet-dot pixels in rel_x = 0..=8 for left-aligned boxes.
+    let mut bullets: Vec<String> = Vec::new();
+    for line in &lines {
+        let trimmed = line.text.trim();
+        let starts_with_bullet = trimmed.starts_with(['·', '•', '・', '‧', '∙', '-']);
+        let has_bullet_dot = line.rect.is_some_and(|[left, top, _, bottom]| {
+            left <= 24.0 && {
+                let y0 = (top.floor() as i32).clamp(0, area.h - 1);
+                let y1 = (bottom.ceil() as i32).clamp(0, area.h - 1);
+                (y0..=y1).any(|y| {
+                    (0..=8.min(area.w - 1))
+                        .any(|x| crop.rgb(x, y).into_iter().any(|c| c < 185))
+                })
+            }
+        });
+        if bullets.is_empty() || starts_with_bullet || has_bullet_dot {
+            bullets.push(trimmed.to_owned());
+        } else if let Some(prev) = bullets.last_mut() {
+            prev.push_str(trimmed);
+        }
+    }
+
+    let mut evidence = AffixEvidence::default();
+    let mut recognized = 0usize;
+    for bullet in &bullets {
+        match entry_ocr::classify_plain_season_modifier(bullet) {
+            entry_ocr::PlainSeasonModifier::Affix(tag) => {
+                if !evidence.visible.contains(&tag) {
+                    evidence.visible.push(tag);
+                }
+                recognized += 1;
+            }
+            entry_ocr::PlainSeasonModifier::OtherKnown => {
+                recognized += 1;
+            }
+            entry_ocr::PlainSeasonModifier::Unknown => {
+                evidence.unread_rows += 1;
+                evidence.unread_full_rows += 1;
+            }
+        }
+    }
+    evidence.bottom_clear = recognized > 0
         && !(height - 3..height)
             .any(|y| (0..area.w).any(|x| crop.rgb(x, y as i32).into_iter().any(|c| c < 188)));
     Some(evidence)
@@ -1230,5 +1420,35 @@ mod confirmation_tests {
             question,
             line("消耗水晶", 220.0),
         ]));
+    }
+
+    #[test]
+    fn tw_observation_modal_matches_reroll_prompt_and_rejects_crystal_or_insufficient() {
+        let line = |text: &str, top: f64| OcrLine {
+            text: text.into(),
+            rect: Some([180.0, top, 560.0, top + 24.0]),
+        };
+        assert!(observation_modal_from_dialog(&[
+            line("再次觀測", 80.0),
+            line("確定要消耗10個混沌結晶進行再次觀測嗎？", 160.0),
+            line("取消", 330.0),
+            line("確認", 330.0),
+        ]));
+        assert!(observation_modal_from_dialog(&[
+            line("確定要消耗10個混沌結晶進行再次觀測嗎？", 140.0),
+            line("目前觀測到的卡厄思為播種進化。", 170.0),
+            line("啟用夢境模式時，最多可獲得180 pt的存檔資料。", 200.0),
+        ]));
+        for blocked in [
+            "混沌結晶不足，無法再次觀測。",
+            "確定要消耗100水晶進行再次觀測嗎？",
+            "確定要購買水晶進行再次觀測嗎？",
+            "確定要離開目前畫面嗎？",
+        ] {
+            assert!(
+                !observation_modal_from_dialog(&[line(blocked, 160.0)]),
+                "{blocked}"
+            );
+        }
     }
 }
